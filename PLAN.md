@@ -31,6 +31,8 @@ slm-server/
     results/        # committed benchmark outputs, append-only
   dashboard/
     index.html      # single page, polls /metrics
+  examples/
+    chat.py         # demo REPL client with auto-compaction (side quest)
   tests/
   NOTES.md          # predictions written down BEFORE measuring
   PLAN.md           # this file
@@ -64,6 +66,16 @@ Every phase ends with: a commit, updated benchmark numbers where relevant, and o
 - Client disconnect cancels generation server-side and frees the engine immediately.
 
 **Done when:** `stream=True` works from the OpenAI client, and killing the client stops generation (verify via logs).
+
+### Side quest — chat client with auto-compaction (unlocked after Phase 1, ~1 evening)
+
+- examples/chat.py: a terminal REPL client for the server. It keeps the messages history entirely client-side — the server stays stateless; compaction is a client feature, never a server one.
+- Auto-compaction: when history exceeds a token budget (v1 may use a simple turn count), send the transcript to the same server as an ordinary completion request asking for a 100-150 TOKEN summary that preserves names, facts, and decisions. Replace the old turns with a single system message containing the summary; always keep the last 2 turns verbatim.
+- Compaction is lossy by design (context cost vs. fidelity). When a compact visibly loses a detail mid-conversation, record it in NOTES.md.
+- Phase 6 tie-in: compaction rewrites the prompt prefix and defeats prefix caching. Once the prefix cache exists, measure that tension.
+- After Phase 2 ships, upgrade the client to streaming display.
+
+**Done when:** a 10+ turn conversation runs against the server with compaction firing at least once, visible in a debug printout of the messages array before and after.
 
 ### Phase 3 — Load harness and honest baseline (3–4 evenings)
 
