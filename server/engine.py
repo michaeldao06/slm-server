@@ -226,38 +226,42 @@ def build_engine(config: Config) -> EngineBase:
     raise ValueError(f"unknown engine {config.engine!r} (expected 'llama' or 'mock')")
 
 
-async def astream(
-    engine: EngineBase, messages: list[Message], params: GenParams
-) -> AsyncIterator[Event]:
-    """Run engine.generate_stream() in a worker thread and yield its events on
+class Generation:
+    """One generate_stream() call running in a worker thread, consumed from
     the event loop.
 
-    Closing this generator early (aclose() or task cancellation) stops
-    generation after the token in flight and waits for the worker to exit, so
-    the engine is idle by the time control returns to the caller.
+    `finished` resolves when the worker thread has exited, which is the moment
+    the engine is actually idle. cancel() makes the worker stop after the
+    token in flight; it cannot interrupt a llama.cpp call that is under way,
+    so a request cancelled during prefill stops once its prompt is evaluated.
     """
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue = asyncio.Queue()
-    cancel = threading.Event()
 
-    def worker() -> None:
+    def __init__(self, engine: EngineBase, messages: list[Message], params: GenParams) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._cancel = threading.Event()
+        self.finished = self._loop.run_in_executor(None, self._work, engine, messages, params)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def _work(self, engine: EngineBase, messages: list[Message], params: GenParams) -> None:
+        def put(item) -> None:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
+
         try:
             with closing(engine.generate_stream(messages, params)) as events:
                 for event in events:
-                    if cancel.is_set():
+                    if self._cancel.is_set():
                         break
-                    loop.call_soon_threadsafe(queue.put_nowait, event)
+                    put(event)
         except Exception as exc:
-            loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
+            put(("error", exc))
         finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
+            put(None)
 
-    done = loop.run_in_executor(None, worker)
-    try:
-        while (event := await queue.get()) is not None:
+    async def events(self) -> AsyncIterator[Event]:
+        while (event := await self._queue.get()) is not None:
             if event[0] == "error":
                 raise event[1]
             yield event
-    finally:
-        cancel.set()
-        await done

@@ -3,21 +3,25 @@
 Phase 1 baseline, on purpose: a single asyncio.Lock serializes the engine, so
 requests are served strictly one at a time in arrival order. Requests waiting
 for the lock are what /metrics reports as queue_depth.
+
+Streaming responses are cancelled when the client disconnects, whether the
+request is still queued or already generating.
 """
 
 import asyncio
+import json
 import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .config import Config
-from .engine import EngineBase, Event, GenParams, GenResult, Message, astream, build_engine
+from .engine import EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
 from .metrics import Metrics
 from .schemas import (
     ChatCompletionRequest,
@@ -27,10 +31,23 @@ from .schemas import (
     ModelList,
     ResponseMessage,
     Usage,
+    chunk_body,
     error_body,
 )
 
 log = logging.getLogger("slm.api")
+
+
+def sse(body: dict) -> str:
+    return f"data: {json.dumps(body, separators=(',', ':'), ensure_ascii=False)}\n\n"
+
+
+def usage_of(result: GenResult) -> Usage:
+    return Usage(
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
+        total_tokens=result.prompt_tokens + result.completion_tokens,
+    )
 
 
 class APIError(Exception):
@@ -106,61 +123,156 @@ def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
     async def serve(
         request_id: str, messages: list[Message], params: GenParams, received: float
     ) -> AsyncIterator[Event]:
-        """Wait for the engine, then yield its events, keeping metrics current."""
-        metrics.queue_depth += 1
+        """Wait for the engine, then yield its events, keeping metrics current.
+
+        The lock is released when the worker thread exits, not when this
+        coroutine does, so a cancelled request can never hand the engine to
+        the next one while llama.cpp is still busy with it.
+        """
+        metrics.requests_active += 1
+        generation = None
+        cancelled_at = None
+        completed = False
+        deltas = 0
         try:
-            await engine_lock.acquire()
-        finally:
-            metrics.queue_depth -= 1
-        try:
+            metrics.queue_depth += 1
+            try:
+                await engine_lock.acquire()
+            finally:
+                metrics.queue_depth -= 1
+
+            def release(_) -> None:
+                engine_lock.release()
+                if cancelled_at is not None:
+                    log.info(
+                        "%s engine released %.0f ms after cancel",
+                        request_id,
+                        (time.monotonic() - cancelled_at) * 1000,
+                    )
+
+            generation = Generation(engine, messages, params)
+            generation.finished.add_done_callback(release)
             acquired = time.monotonic()
             first_delta = None
-            async with aclosing(astream(engine, messages, params)) as events:
-                async for kind, payload in events:
-                    if kind == "delta":
-                        if first_delta is None:
-                            first_delta = time.monotonic()
-                            metrics.ttft_ms_last = round((first_delta - received) * 1000, 1)
-                        metrics.record_delta()
-                    else:
-                        metrics.tokens_generated_total += payload.completion_tokens
-                        log.info(
-                            "%s done finish=%s prompt_tokens=%d completion_tokens=%d "
-                            "queued_ms=%.0f ttft_ms=%.0f total_ms=%.0f",
-                            request_id,
-                            payload.finish_reason,
-                            payload.prompt_tokens,
-                            payload.completion_tokens,
-                            (acquired - received) * 1000,
-                            ((first_delta or time.monotonic()) - received) * 1000,
-                            (time.monotonic() - received) * 1000,
-                        )
-                    yield kind, payload
+            async for kind, payload in generation.events():
+                if kind == "delta":
+                    deltas += 1
+                    if first_delta is None:
+                        first_delta = time.monotonic()
+                        metrics.ttft_ms_last = round((first_delta - received) * 1000, 1)
+                    metrics.record_delta()
+                else:
+                    completed = True
+                    metrics.tokens_generated_total += payload.completion_tokens
+                    log.info(
+                        "%s done finish=%s prompt_tokens=%d completion_tokens=%d "
+                        "queued_ms=%.0f ttft_ms=%.0f total_ms=%.0f",
+                        request_id,
+                        payload.finish_reason,
+                        payload.prompt_tokens,
+                        payload.completion_tokens,
+                        (acquired - received) * 1000,
+                        ((first_delta or time.monotonic()) - received) * 1000,
+                        (time.monotonic() - received) * 1000,
+                    )
+                yield kind, payload
+        except (asyncio.CancelledError, GeneratorExit):
+            if not completed:
+                cancelled_at = time.monotonic()
+                metrics.requests_cancelled += 1
+                metrics.tokens_generated_total += deltas
+                log.info(
+                    "%s cancelled while %s after %d deltas",
+                    request_id,
+                    "generating" if generation else "queued",
+                    deltas,
+                )
+            raise
         finally:
-            engine_lock.release()
+            metrics.requests_active -= 1
+            if generation is not None:
+                generation.cancel()
+
+    def stream_response(
+        request: Request,
+        request_id: str,
+        messages: list[Message],
+        params: GenParams,
+        received: float,
+        include_usage: bool,
+    ) -> StreamingResponse:
+        """SSE response. Generation runs in its own task so that a client
+        disconnect can cancel it at any point, including while queued."""
+        created = int(time.time())
+        out: asyncio.Queue[str | None] = asyncio.Queue()
+
+        def emit(**chunk) -> None:
+            body = chunk_body(request_id, created, engine.model_id, include_usage=include_usage, **chunk)
+            out.put_nowait(sse(body))
+
+        async def produce() -> None:
+            try:
+                emit(delta={"role": "assistant", "content": ""})
+                async with aclosing(serve(request_id, messages, params, received)) as events:
+                    async for kind, payload in events:
+                        if kind == "delta":
+                            emit(delta={"content": payload})
+                        else:
+                            emit(delta={}, finish_reason=payload.finish_reason)
+                            if include_usage:
+                                emit(usage=usage_of(payload))
+                out.put_nowait("data: [DONE]\n\n")
+            except Exception:
+                log.exception("%s failed mid-stream", request_id)
+                out.put_nowait(sse(error_body("Internal server error.", type="server_error")))
+            finally:
+                out.put_nowait(None)
+
+        async def cancel_on_disconnect() -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+            producer.cancel()
+
+        async def body() -> AsyncIterator[str]:
+            try:
+                while (data := await out.get()) is not None:
+                    yield data
+            finally:
+                watcher.cancel()
+                producer.cancel()
+
+        producer = asyncio.create_task(produce())
+        watcher = asyncio.create_task(cancel_on_disconnect())
+        return StreamingResponse(
+            body(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+        )
 
     @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
-    async def chat_completions(req: ChatCompletionRequest):
-        if req.stream:
-            raise APIError(400, "Streaming is not supported yet.", param="stream")
+    async def chat_completions(req: ChatCompletionRequest, request: Request):
+        if req.stream_options is not None and not req.stream:
+            raise APIError(
+                400,
+                "The 'stream_options' parameter is only allowed when 'stream' is enabled.",
+                param="stream_options",
+            )
         received = time.monotonic()
         request_id = f"chatcmpl-{uuid.uuid4().hex}"
         metrics.requests_total += 1
-        metrics.requests_active += 1
-        try:
-            messages = [m.model_dump() for m in req.messages]
-            prompt_tokens = await asyncio.to_thread(engine.count_tokens, messages)
-            params = gen_params(req, prompt_tokens)
-            text = []
-            result: GenResult | None = None
-            async with aclosing(serve(request_id, messages, params, received)) as events:
-                async for kind, payload in events:
-                    if kind == "delta":
-                        text.append(payload)
-                    else:
-                        result = payload
-        finally:
-            metrics.requests_active -= 1
+        messages = [m.model_dump() for m in req.messages]
+        prompt_tokens = await asyncio.to_thread(engine.count_tokens, messages)
+        params = gen_params(req, prompt_tokens)
+        if req.stream:
+            include_usage = req.stream_options is not None and req.stream_options.include_usage
+            return stream_response(request, request_id, messages, params, received, include_usage)
+
+        text = []
+        result: GenResult | None = None
+        async with aclosing(serve(request_id, messages, params, received)) as events:
+            async for kind, payload in events:
+                if kind == "delta":
+                    text.append(payload)
+                else:
+                    result = payload
         return ChatCompletionResponse(
             id=request_id,
             created=int(time.time()),
@@ -171,11 +283,7 @@ def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
                     finish_reason=result.finish_reason,
                 )
             ],
-            usage=Usage(
-                prompt_tokens=result.prompt_tokens,
-                completion_tokens=result.completion_tokens,
-                total_tokens=result.prompt_tokens + result.completion_tokens,
-            ),
+            usage=usage_of(result),
         )
 
     @app.get("/v1/models", response_model=ModelList)

@@ -1,4 +1,6 @@
 import asyncio
+import json
+import time
 
 import httpx
 import pytest
@@ -21,10 +23,16 @@ def anyio_backend():
     return "asyncio"
 
 
-def make_client(**engine_kwargs) -> httpx.AsyncClient:
-    engine = MockEngine(**engine_kwargs)
-    app = create_app(Config(engine="mock"), engine)
+def make_app(**engine_kwargs):
+    return create_app(Config(engine="mock"), MockEngine(**engine_kwargs))
+
+
+def client_for(app) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+def make_client(**engine_kwargs) -> httpx.AsyncClient:
+    return client_for(make_app(**engine_kwargs))
 
 
 @pytest.fixture
@@ -136,7 +144,7 @@ async def test_context_overflow_is_400():
         ({"messages": MESSAGES, "max_tokens": 0}, "max_tokens"),
         ({"messages": MESSAGES, "n": 2}, "n"),
         ({"messages": MESSAGES, "stop": ["a", "b", "c", "d", "e"]}, "stop"),
-        ({"messages": MESSAGES, "stream": True}, "stream"),
+        ({"messages": MESSAGES, "stream_options": {"include_usage": True}}, "stream_options"),
     ],
 )
 async def test_validation_errors_are_400(client, body, param):
@@ -195,3 +203,152 @@ async def test_engine_is_serialized_and_waiters_are_queue_depth():
         metrics = (await client.get("/metrics")).json()
         assert metrics["requests_active"] == 0
         assert metrics["queue_depth"] == 0
+
+
+def parse_sse(resp) -> list[dict]:
+    """Chunks of a complete SSE body, checking framing and the [DONE] terminator."""
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = resp.text.split("\n\n")
+    assert events[-1] == ""
+    assert all(e.startswith("data: ") for e in events[:-1])
+    assert events[-2] == "data: [DONE]"
+    return [json.loads(e[len("data: "):]) for e in events[:-2]]
+
+
+def streamed_text(chunks) -> str:
+    return "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
+
+
+async def test_stream_chunk_sequence(client):
+    chunks = parse_sse(await chat(client, stream=True))
+    assert len({c["id"] for c in chunks}) == 1
+    assert chunks[0]["id"].startswith("chatcmpl-")
+    for c in chunks:
+        assert set(c) == {"id", "object", "created", "model", "choices"}
+        assert c["object"] == "chat.completion.chunk"
+        assert c["model"] == "mock"
+        assert len(c["choices"]) == 1 and c["choices"][0]["index"] == 0
+
+    first, *content, last = [c["choices"][0] for c in chunks]
+    assert first == {"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": None, "finish_reason": None}
+    assert [c["delta"] for c in content] == [{"content": "w0"}] + [{"content": f" w{i}"} for i in range(1, 8)]
+    assert all(c["finish_reason"] is None for c in content)
+    assert last == {"index": 0, "delta": {}, "logprobs": None, "finish_reason": "stop"}
+
+
+async def test_stream_include_usage(client):
+    chunks = parse_sse(await chat(client, stream=True, stream_options={"include_usage": True}))
+    assert all("usage" in c for c in chunks)
+    assert all(c["usage"] is None for c in chunks[:-1])
+    assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
+    assert chunks[-1]["choices"] == []
+    assert chunks[-1]["usage"] == {
+        "prompt_tokens": PROMPT_TOKENS,
+        "completion_tokens": 8,
+        "total_tokens": PROMPT_TOKENS + 8,
+    }
+    assert streamed_text(chunks) == "w0 w1 w2 w3 w4 w5 w6 w7"
+
+
+async def test_stream_without_include_usage_has_no_usage_chunk(client):
+    chunks = parse_sse(await chat(client, stream=True, stream_options={"include_usage": False}))
+    assert all("usage" not in c and c["choices"] for c in chunks)
+
+
+async def test_stream_stop_sequence_never_leaks(client):
+    chunks = parse_sse(await chat(client, stream=True, stop="w2 w3"))
+    assert streamed_text(chunks) == "w0 w1 "
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+async def test_stream_finish_reason_length(client):
+    chunks = parse_sse(await chat(client, stream=True, max_tokens=3))
+    assert streamed_text(chunks) == "w0 w1 w2"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+
+
+async def test_stream_context_overflow_is_plain_400():
+    async with make_client(n_ctx=32) as client:
+        resp = await chat(client, stream=True, max_tokens=64)
+        assert_error(resp, param="messages", code="context_length_exceeded")
+
+
+async def stream_until_disconnect(app, body: dict, disconnect_after_chunks: int) -> bytes:
+    """Drive the app the way an ASGI server would for a client that goes away
+    after receiving N body chunks. Returns what the client got."""
+    payload = json.dumps(body).encode()
+    request_delivered = False
+    disconnected = asyncio.Event()
+    received = []
+
+    async def receive():
+        nonlocal request_delivered
+        if not request_delivered:
+            request_delivered = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if disconnected.is_set():
+            return
+        if message["type"] == "http.response.body" and message.get("body"):
+            received.append(message["body"])
+            if len(received) == disconnect_after_chunks:
+                disconnected.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(payload)).encode())],
+        "client": ("127.0.0.1", 50000),
+        "server": ("test", 80),
+    }
+    await app(scope, receive, send)
+    return b"".join(received)
+
+
+async def test_disconnect_mid_stream_cancels_generation_and_frees_engine():
+    app = make_app(reply_tokens=300, token_delay_s=0.01)  # 3 s if it ran to completion
+    started = time.monotonic()
+    got = await stream_until_disconnect(app, {"messages": MESSAGES, "stream": True}, disconnect_after_chunks=4)
+    assert b"[DONE]" not in got
+
+    async with client_for(app) as client:
+        resp = await chat(client, max_tokens=2)  # needs the engine
+        assert resp.json()["choices"][0]["message"]["content"] == "w0 w1"
+        metrics = (await client.get("/metrics")).json()
+    assert time.monotonic() - started < 1.0
+    assert metrics["requests_cancelled"] == 1
+    assert metrics["requests_active"] == 0
+    assert metrics["queue_depth"] == 0
+    assert metrics["tokens_generated_total"] < 30
+
+
+async def test_disconnect_while_queued_never_reaches_engine():
+    app = make_app(reply_tokens=30, token_delay_s=0.01)
+    async with client_for(app) as client:
+        running = asyncio.create_task(chat(client))
+        await asyncio.sleep(0.05)
+        # The role chunk is sent while still queued; the client leaves right after it.
+        got = await stream_until_disconnect(app, {"messages": MESSAGES, "stream": True}, disconnect_after_chunks=1)
+        assert got.count(b"data: ") == 1
+
+        metrics = (await client.get("/metrics")).json()
+        assert metrics["requests_cancelled"] == 1
+        assert metrics["requests_active"] == 1
+        assert metrics["queue_depth"] == 0
+
+        body = (await running).json()
+        assert body["usage"]["completion_tokens"] == 30
+        metrics = (await client.get("/metrics")).json()
+        assert metrics["tokens_generated_total"] == 30
+        assert metrics["requests_active"] == 0

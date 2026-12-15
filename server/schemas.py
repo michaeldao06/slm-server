@@ -20,6 +20,10 @@ class ChatMessage(BaseModel):
         return v if isinstance(v, str) else "".join(p.text for p in v)
 
 
+class StreamOptions(BaseModel):
+    include_usage: bool = False
+
+
 class ChatCompletionRequest(BaseModel):
     model: str | None = None
     messages: list[ChatMessage] = Field(min_length=1)
@@ -29,6 +33,7 @@ class ChatCompletionRequest(BaseModel):
     max_completion_tokens: int | None = Field(None, ge=1)
     stop: list[str] = Field(default_factory=list, max_length=4)
     stream: bool = False
+    stream_options: StreamOptions | None = None
     n: int = Field(1, ge=1, le=1)
     seed: int | None = None
 
@@ -79,6 +84,32 @@ class ModelCard(BaseModel):
 class ModelList(BaseModel):
     object: Literal["list"] = "list"
     data: list[ModelCard]
+
+
+def chunk_body(
+    request_id: str,
+    created: int,
+    model: str,
+    delta: dict | None = None,
+    finish_reason: str | None = None,
+    include_usage: bool = False,
+    usage: Usage | None = None,
+) -> dict:
+    """One chat.completion.chunk. With include_usage, every chunk carries a
+    usage key: null until the last chunk, which has no choices (delta=None)
+    and the real usage."""
+    body = {
+        "id": request_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": []
+        if delta is None
+        else [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": finish_reason}],
+    }
+    if include_usage:
+        body["usage"] = usage.model_dump() if usage else None
+    return body
 
 
 def error_body(
