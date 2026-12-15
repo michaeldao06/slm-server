@@ -1,0 +1,6 @@
+llama-cpp-python==0.3.35
+fastapi==0.168.1
+uvicorn==0.57.0
+httpx==0.29.0
+openai==3.69.1
+pytest==9.2.0
