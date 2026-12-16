@@ -439,3 +439,26 @@ My prediction (within 1%) was wrong for all three, and in the direction a memory
 One more run separates the two: the 4096 replay again, now, under the conditions of the control. Claude's prediction: the repeat lands within 1.5% of the 2048 control on each policy (about 116 s for consecutive ids), which is 1 to 3% slower than its own first run. The rule, with a direction this time: if the 4096 repeat is more than 2% slower than the 2048 control on consecutive ids, the policy the engine uses, the limit at 16 sequences becomes 2048; otherwise it stays 4096.
 
 Conditions at 04:32: AC power, no other model process, GPU 2 to 20% busy with no model loaded (WindowServer and this session's own terminal are the busiest processes), and the trackpad or keyboard was touched at about 04:21 and 04:29 (`pmset -g assertions`), so the laptop may not be unattended.
+
+## 2026-12-16 — Phase 5, step 2: seq-id fragmentation measured; running sequences keep consecutive ids
+
+Measured with `bench/kv_layout.py` (`bench/results/kv_layout.md`, AC power, 03:47 to 04:09). Median ms per decode step:
+
+| arrangement | 8 seq, streams | 8 seq, shared | 16 seq, streams | 16 seq, shared |
+|---|---:|---:|---:|---:|
+| full | 140.8 | 140.2 | 97.4 | 97.8 |
+| one hole | 119.0 | 129.0 | 271.2 | 97.5 |
+| a third gone | 86.0 | 95.9 | 183.8 | 93.2 |
+| a third gone, compacted | 96.1 | | 91.6 | |
+
+Replay of baseline_mix's 48 requests, total seconds: at 8 sequences 182.3 (slot ids), 182.3 (consecutive ids), 184.5 (shared buffer); at 16 sequences 120.3, 113.9, 118.4. A move of one sequence costs about 12 ms (30 moves per replay).
+
+The cost of fragmentation: none at 8 sequences (a gap splits a pass of 4 to 8 tokens, the expensive band, into cheaper ones), and at 16 a single gap makes a step 2.8 times as long. With continuous admission gaps are refilled quickly, so over the replay it is 5.6% of the total at 16; gaps that persist, as in static mode, pay the full 2 to 2.8 times.
+
+The choice, by the rule written down before measuring: **consecutive ids**. At 16 the shared buffer is 3.95% slower than consecutive ids, outside the 3% band; at 8 the two are within 1.2%. Because the shared buffer was not chosen, `python -m bench.batch_check --kv-unified` was not run: kv_unified stays unverified on Phi-4-mini, an open item for Phase 6.
+
+Against my prediction: step times were right to within a few percent, except the compacted step at 8 (89 predicted, 96.1 measured). A move was predicted at about 60 ms and costs 12; the shared buffer's extra cost at 16 was predicted at about +22 ms per step and is about +6. Replay tok/s predicted 37 / 36.5 / 35.5 at 8 (measured 37.0 / 37.0 / 36.6) and 59 / 61 / 56 at 16 (56.1 / 59.3 / 57.0).
+
+The engine: running requests hold seq ids 0..n-1, a new request takes the next id, and a retirement moves the request with the highest id into the gap. It differs from the replayed policy in one respect: the replay let a joiner fill a gap first, the engine always compacts and puts the joiner on top. A step that fails half-way now fails every request holding a slot and empties the context. 207 tests pass. Mutation check: 13 of 14 seq-id mutants caught (the survivor is equivalent) and 6 of 6 for the failure handling.
+
+Not done: the repeat of the 4096 replay announced in the previous entry. Its prediction stands unmeasured, so the 4096 limit at 16 sequences rests on the first run alone (prefill as fast as at 8 sequences, no step of 16 above 99.6 ms against a median of 96.4, swap not growing) and on the 2048 control being slower, not faster. The work stopped here on a usage limit, before steps 3 to 5.
