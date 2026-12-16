@@ -115,8 +115,9 @@ async def drive(engine, *generations, limit: int = 2000) -> None:
     raise AssertionError("the engine did not finish")
 
 
-def decodes_and_clears(llm, since: int) -> list:
-    return [(kind, sorted(arg) if kind == "decode" else arg) for kind, arg in llm.calls[since:]]
+def model_calls(llm, since: int) -> list:
+    """What the engine has asked of the model since; a decode is shown by its seq ids."""
+    return [(call[0], sorted(call[1])) if call[0] == "decode" else call for call in llm.calls[since:]]
 
 
 @pytest.mark.parametrize("static", [False, True])
@@ -130,18 +131,28 @@ async def test_each_tick_does_what_the_scheduler_plans_for_that_step(static, max
     llm = Toy(slots)
     engine = manual_engine(llm, static)
     generations = start_all(engine, prompts, max_new)
+    ids: list[int] = []  # the request under each seq id: the running ones always hold 0..n-1
     for step in plan.run():
         seen = len(llm.calls)
         engine.tick()
+        expected = []
+        for i, _ in step.retired:
+            gap = ids.index(i)
+            expected.append(("clear", gap))
+            last = ids.pop()
+            if last != i:  # the request with the highest id takes the place of the retired one
+                expected.append(("move", len(ids), gap))
+                ids[gap] = last
+        for i, _ in step.admitted:  # each prompt in a llama_decode() of its own, under the next id
+            expected.append(("decode", {len(ids): prompts[i]}))
+            ids.append(i)
         joined = {i for i, _ in step.admitted}
-        together = sorted(slot for i, slot in step.advanced if i not in joined)
-        assert decodes_and_clears(llm, seen) == (
-            [("clear", slot) for _, slot in step.retired]
-            + [("decode", [slot]) for _, slot in step.admitted]  # each prompt in a llama_decode() of its own
-            + ([("decode", together)] if together else [])  # then one for everything already running
-        )
-        prefills = [feed for kind, feed in llm.calls[seen:] if kind == "decode"][: len(step.admitted)]
-        assert prefills == [{slot: prompts[i]} for i, slot in step.admitted]
+        together = sorted(ids.index(i) for i, _ in step.advanced if i not in joined)
+        assert together == list(range(len(together)))  # so llama.cpp computes them in one pass
+        calls = llm.calls[seen:]
+        assert calls[: len(expected)] == expected
+        # then one llama_decode() for everything that was already running
+        assert model_calls(llm, seen + len(expected)) == ([("decode", together)] if together else [])
 
     seen = len(llm.calls)
     engine.tick()
@@ -171,6 +182,24 @@ async def test_a_request_generates_the_same_tokens_alone_and_in_any_company(stat
     assert alone.finish_reasons.count("stop") == 2
 
 
+async def test_a_retired_request_is_replaced_by_the_one_with_the_highest_seq_id():
+    prompts = prompts_of(2, 3, 4, 5)
+    max_new = [2, 9, 9, 9]
+    alone = generate_static(FakeLlama(1), prompts, max_new, 1).outputs
+    llm = Toy(3)
+    engine = manual_engine(llm)
+    a, b, c, d = start_all(engine, prompts, max_new)
+    engine.tick()  # a, b and c take ids 0, 1 and 2
+    engine.tick()  # a has its two tokens
+    seen = len(llm.calls)
+    engine.tick()
+    # a is retired and c moves from id 2 into its place; d, which was waiting, takes id 2; b and c go on together
+    assert model_calls(llm, seen) == [("clear", 0), ("move", 2, 0), ("decode", [2]), ("decode", [0, 1])]
+    assert llm.calls[seen + 2] == ("decode", {2: prompts[3]})
+    await drive(engine, a, b, c, d)
+    assert [tokens_of((await reply(g))[0]) for g in (a, b, c, d)] == alone
+
+
 async def test_end_of_turn_frees_the_slot_for_the_next_request_at_the_next_step():
     prompts = prompts_of(3, 3, 3)
     llm = Toy(2, ends=lambda held: held[0] == prompts[1][0] and len(held) == 5)  # the second ends after two tokens
@@ -183,7 +212,7 @@ async def test_end_of_turn_frees_the_slot_for_the_next_request_at_the_next_step(
     assert not b.finished.done()  # it keeps its slot until the next step
     seen = len(llm.calls)
     engine.tick()
-    assert decodes_and_clears(llm, seen) == [("clear", 1), ("decode", [1]), ("decode", [0])]
+    assert model_calls(llm, seen) == [("clear", 1), ("decode", [1]), ("decode", [0])]
     assert llm.calls[seen + 1] == ("decode", {1: prompts[2]})
     await drive(engine, a, b, c)
     assert (await reply(b))[1] == GenResult(3, 2, "stop")
@@ -206,9 +235,9 @@ async def test_cancelling_a_running_request_drops_its_kv_and_leaves_the_others_a
     await asyncio.sleep(0)
     assert b.finished.done()
     if static:  # the slot is free, but the batch is not over
-        assert decodes_and_clears(llm, seen) == [("clear", 1), ("decode", [0])]
+        assert model_calls(llm, seen) == [("clear", 1), ("decode", [0])]
     else:  # the waiting request takes the slot in the same step
-        assert decodes_and_clears(llm, seen) == [("clear", 1), ("decode", [1]), ("decode", [0])]
+        assert model_calls(llm, seen) == [("clear", 1), ("decode", [1]), ("decode", [0])]
     await drive(engine, a, c)
     text, result = await reply(b)
     assert (len(tokens_of(text)), result) == (3, None)  # what it had produced; no "done"
@@ -257,10 +286,10 @@ async def test_a_request_cancelled_while_another_is_prefilled_gets_no_more_token
     llm.before_decode = lambda feed: a.cancel()  # a's client goes away while b's prompt is being decoded
     seen = len(llm.calls)
     engine.tick()
-    assert decodes_and_clears(llm, seen) == [("decode", [1]), ("decode", [1])]  # b's prompt, and no step for a
+    assert model_calls(llm, seen) == [("decode", [1]), ("decode", [1])]  # b's prompt, and no step for a
     llm.before_decode = lambda feed: None
     engine.tick()
-    assert decodes_and_clears(llm, seen)[2:] == [("clear", 0), ("decode", [1])]
+    assert model_calls(llm, seen)[2:] == [("clear", 0), ("move", 1, 0), ("decode", [0])]  # b takes over a's id
     text, result = await reply(a)
     assert (len(tokens_of(text)), result) == (2, None)
 
@@ -299,6 +328,31 @@ async def test_a_bug_in_a_step_fails_the_running_requests_instead_of_hanging_the
     (c,) = start_all(engine, prompts_of(4), [2])
     await drive(engine, a, b, c)
     assert (await reply(c))[1] == GenResult(4, 2, "length")
+
+
+async def test_after_a_step_that_fails_half_way_the_engine_starts_again_from_an_empty_context():
+    prompts = prompts_of(2, 3, 4, 5, 6)
+    max_new = [2, 9, 9, 9, 4]
+    alone = generate_static(FakeLlama(1), prompts, max_new, 1).outputs
+    llm = Toy(3)
+    engine = manual_engine(llm)
+    a, b, c, d = start_all(engine, prompts[:4], max_new[:4])
+    engine.tick()
+    engine.tick()
+    llm.move = lambda src, dst: 1 // 0
+    engine.tick()  # retires a and admits d, but fails while moving c into a's place
+    del llm.move
+    assert tokens_of((await reply(a))[0]) == alone[0]  # a had finished before
+    for generation in (b, c, d):  # d too, which the engine had not yet heard of
+        with pytest.raises(ZeroDivisionError):
+            await asyncio.wait_for(reply(generation), 5)
+    await asyncio.sleep(0)
+    assert all(g.admitted.done() and g.finished.done() for g in (a, b, c, d))
+    assert llm.held == [[], [], []]
+    (e,) = start_all(engine, prompts[4:], max_new[4:])
+    await drive(engine, e)
+    assert tokens_of((await reply(e))[0]) == alone[4]
+    assert llm.calls[-1] == ("clear", 0)
 
 
 async def test_a_request_too_long_for_a_sequence_is_refused_without_touching_the_model():
@@ -577,9 +631,13 @@ def sequential_replies(engine, params):
     return replies
 
 
-async def batched_replies(params, max_seqs: int, static: bool = False):
+async def batched_replies(params, max_seqs: int, static: bool = False, moved: list | None = None):
+    """The replies to CONVERSATIONS, all sent at once. `moved` collects the (from, to) of every seq id move."""
     engine = build_engine(replace(TINY_CONFIG, scheduler="static" if static else "continuous", max_seqs=max_seqs))
     await asyncio.to_thread(engine.load)
+    if moved is not None:
+        move = engine._llm.move
+        engine._llm.move = lambda src, dst: (moved.append((src, dst)), move(src, dst))[1]
     try:
         return await asyncio.gather(*[reply(engine.start(m, p)) for m, p in zip(CONVERSATIONS, params)])
     finally:
@@ -594,7 +652,11 @@ SEEDED = [GenParams(max_tokens=n, temperature=0.8, top_p=0.9, seed=1234 + i) for
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("max_seqs", [1, 2, 4])
 async def test_greedy_replies_match_the_sequential_engine(sequential, static, max_seqs):
-    assert await batched_replies(GREEDY, max_seqs, static) == sequential_replies(sequential, GREEDY)
+    moved = []
+    assert await batched_replies(GREEDY, max_seqs, static, moved) == sequential_replies(sequential, GREEDY)
+    # With 4 slots the 6-token reply ends first and the request on id 3 moves into its place. With 2
+    # slots that only happens in continuous batching, where a request joins before the long one is done.
+    assert bool(moved) == (max_seqs == 4 or (max_seqs == 2 and not static))
 
 
 @needs_tiny_model

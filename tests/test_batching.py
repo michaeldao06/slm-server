@@ -43,6 +43,11 @@ class FakeLlama:
         self.calls.append(("clear", slot))
         self.held[slot] = []
 
+    def move(self, src, dst):
+        self.calls.append(("move", src, dst))
+        assert not self.held[dst], "the target of a move must be empty"
+        self.held[dst], self.held[src] = self.held[src], []
+
     def is_eog(self, token):
         return token == EOG
 

@@ -754,6 +754,10 @@ class ToyServedLlama(ToyCheckLlama):
     def sample(self, seq):
         return int(self.rows[seq].argmax())
 
+    def move(self, src, dst):
+        self.held[dst], self.held[src] = self.held[src], []
+        self.rows[dst] = self.rows.pop(src, None)
+
     def piece(self, token, special=False):
         return f"{token} ".encode()
 

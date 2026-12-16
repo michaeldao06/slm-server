@@ -324,10 +324,10 @@ class BatchedLlama:
     """llama.cpp through llama-cpp-python's low-level API: one context that
     holds up to n_seq_max sequences and decodes them together.
 
-    A sequence lives under a llama.cpp seq id, 0..n_seq_max-1, which is the
-    scheduler's slot. decode() appends tokens to any number of sequences with
-    one llama_decode(); clear() drops a sequence's KV cells so that its id can
-    be reused.
+    A sequence lives under a llama.cpp seq id, 0..n_seq_max-1. decode()
+    appends tokens to any number of sequences with one llama_decode(); clear()
+    drops a sequence's KV cells so that its id can be reused; move() gives a
+    sequence another id.
 
     Sampling is per sequence: set_sampler() gives a seq id its own llama.cpp
     sampler chain and random stream, and sample() draws the sequence's next
@@ -342,7 +342,7 @@ class BatchedLlama:
     if their seq ids are consecutive and ascending in the batch and they
     bring the same number of tokens. decode() therefore lays the batch out in
     seq id order, and anything else costs extra passes inside the same
-    llama_decode(): a gap in the ids (an idle slot between two running
+    llama_decode(): a gap in the ids (an unused id between two running
     ones), or prompts of different lengths. With kv_unified on, all sequences
     share one buffer of n_ctx cells and there is no such rule, but every
     token then attends over a buffer that holds everyone's cells.
@@ -623,6 +623,9 @@ class MockBatched:
     def clear(self, seq: int) -> None:
         self._sampled[seq] = 0
 
+    def move(self, src: int, dst: int) -> None:
+        self._sampled[dst], self._sampled[src] = self._sampled[src], 0
+
 
 @dataclass(frozen=True)
 class BatchStep:
@@ -754,7 +757,7 @@ class BatchedGeneration:
         # The rest belongs to the engine thread.
         self.prompt: list[int] = []
         self.seq: Seq | None = None  # set once the scheduler has it
-        self.slot: int | None = None  # while it holds one
+        self.seq_id: int | None = None  # its llama.cpp seq id, while it holds a slot
         self.completion_tokens = 0
         self.last_token = -1
         self.ended = False  # its last event is sent; all that is left is to retire it
@@ -783,7 +786,7 @@ class BatchedEngine:
     BatchedLlama, or a stand-in with its interface) and a Scheduler, and
     does what each scheduler step plans:
 
-        retired   the slot's KV cells are dropped
+        retired   the sequence's KV cells are dropped
         admitted  pause-the-world prefill: the prompt goes through
                   llama_decode() calls of its own while every running
                   sequence waits, and its last logits give the first token
@@ -795,12 +798,20 @@ class BatchedEngine:
     counts itself; or when it is cancelled. Either way its slot is free from
     the next step. Stop sequences, max_tokens and usage follow _emit().
 
-    A slot is the llama.cpp seq id. Requests reach the engine thread through
-    an inbox and their events go back with call_soon_threadsafe(); the two
-    sides share nothing else, except that count_tokens() runs on the
-    caller's thread, which is safe because tokenizing only reads the
-    vocabulary. A request cancelled during its own prefill stops at the next
-    llama_decode() boundary, so within N_BATCH prompt tokens.
+    The scheduler's slots say how many requests run; their llama.cpp seq
+    ids are the engine's business. Running requests always hold the ids
+    0..n-1: a new request takes the next id, and when one is retired the
+    request with the highest id is moved into its place. llama.cpp computes
+    sequences in one pass over the model only while their ids are
+    consecutive, and with 16 running a gap makes a step up to three times as
+    long; a move costs about 12 ms (bench/results/kv_layout.md).
+
+    Requests reach the engine thread through an inbox and their events go
+    back with call_soon_threadsafe(); the two sides share nothing else,
+    except that count_tokens() runs on the caller's thread, which is safe
+    because tokenizing only reads the vocabulary. A request cancelled during
+    its own prefill stops at the next llama_decode() boundary, so within
+    N_BATCH prompt tokens.
 
     With manual=True there is no engine thread and nothing happens until the
     caller calls tick(): tests use that to place arrivals and cancellations
@@ -819,7 +830,7 @@ class BatchedEngine:
         self._inbox: queue.SimpleQueue = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
         self._stop = False
-        self._slots: dict[int, BatchedGeneration] = {}
+        self._seqs: list[BatchedGeneration] = []  # the running requests; the index is the seq id
         # For checks: called with (generation, logits row) before each token is chosen.
         self.on_logits: Callable | None = None
         # What the work cost, logged by close(): per number of sequences decoded together, [steps, seconds].
@@ -860,19 +871,27 @@ class BatchedEngine:
         one scheduler step if there is anything to do."""
         if not self._drain() or self._scheduler.idle:
             return
+        result = self._scheduler.step()
         try:
-            self._step()
+            self._step(result)
         except Exception as exc:
-            # A bug, not a refused batch: fail what is running instead of hanging its clients.
+            # A bug, not a refused batch. The step may have stopped half-way, so nothing the engine
+            # holds can be trusted: every request with a slot fails and the context starts empty.
             log.exception("engine step failed")
-            for generation in list(self._slots.values()):
-                self._drop(generation, exc)
+            for generation, _ in (*result.retired, *result.advanced):
+                generation.seq_id = None
+                self._drop(generation, exc)  # does nothing to a request that had already ended
+                generation._resolve(generation.admitted)
+                generation._resolve(generation.finished)
+            self._seqs = []
+            for seq_id in range(self._llm.n_seq_max):
+                self._llm.clear(seq_id)
 
     def _run(self) -> None:
         while self._drain(wait=self._scheduler.idle):
             self.tick()
         closed = RuntimeError("the engine was closed")
-        for generation in [*self._slots.values(), *(seq.id for seq in self._scheduler.waiting)]:
+        for generation in [*self._seqs, *(seq.id for seq in self._scheduler.waiting)]:
             self._drop(generation, closed)
             generation._resolve(generation.finished)  # no step will retire it now
 
@@ -913,20 +932,16 @@ class BatchedEngine:
         generation._send(None)
         if generation.seq is not None:
             self._scheduler.cancel(generation)
-        if generation.slot is None:  # there is nothing to retire
+        if generation.seq_id is None:  # there is nothing to retire
             generation._resolve(generation.admitted)
             generation._resolve(generation.finished)
 
-    def _step(self) -> None:
-        result = self._scheduler.step()
-        for generation, slot in result.retired:
-            self._llm.clear(slot)
-            del self._slots[slot]
-            generation.slot = None
-            generation._resolve(generation.finished)
-        for generation, slot in result.admitted:
-            self._slots[slot] = generation
-            generation.slot = slot
+    def _step(self, result: StepResult) -> None:
+        for generation, _ in result.retired:
+            self._retire(generation)
+        for generation, _ in result.admitted:
+            generation.seq_id = len(self._seqs)
+            self._seqs.append(generation)
             generation._resolve(generation.admitted)
         if result.admitted:
             log.info(
@@ -936,35 +951,48 @@ class BatchedEngine:
                 len(result.advanced),
                 len(self._scheduler.waiting),
             )
-        for generation, slot in result.admitted:
-            self._prefill(generation, slot)
+        for generation, _ in result.admitted:
+            self._prefill(generation)
         admitted = {generation for generation, _ in result.admitted}
         feed = {
-            slot: [generation.last_token]
-            for generation, slot in result.advanced
+            generation.seq_id: [generation.last_token]
+            for generation, _ in result.advanced
             if generation not in admitted and not generation.ended
         }
         started = time.perf_counter()
         if feed and (logits := self._decode(feed)) is not None:
-            for slot in feed:
-                self._next_token(self._slots[slot], slot, logits[slot])
+            for seq_id in feed:
+                self._next_token(self._seqs[seq_id], logits[seq_id])
             cost = self._decode_cost.setdefault(len(feed), [0, 0.0])
             cost[0] += 1
             cost[1] += time.perf_counter() - started
 
-    def _prefill(self, generation: BatchedGeneration, slot: int) -> None:
-        params = generation.params
-        self._llm.set_sampler(slot, params.temperature, params.top_p, params.seed)
+    def _retire(self, generation: BatchedGeneration) -> None:
+        """Drop the request's KV cells and close the gap its seq id leaves."""
+        if generation.seq_id is None:
+            return  # it was failed by a step that went wrong, and its cells went with it
+        seq_id, generation.seq_id = generation.seq_id, None
+        self._llm.clear(seq_id)
+        last = self._seqs.pop()
+        if last is not generation:
+            self._llm.move(last.seq_id, seq_id)
+            self._seqs[seq_id] = last
+            last.seq_id = seq_id
+        generation._resolve(generation.finished)
+
+    def _prefill(self, generation: BatchedGeneration) -> None:
+        params, seq_id = generation.params, generation.seq_id  # ids only change when a step retires
+        self._llm.set_sampler(seq_id, params.temperature, params.top_p, params.seed)
         started = time.perf_counter()
         logits = None
         for start in range(0, len(generation.prompt), N_BATCH):
             # Between the llama_decode()s of a long prompt, hear cancellations.
             if not self._drain() or generation.ended:
                 return
-            logits = self._decode({slot: generation.prompt[start : start + N_BATCH]})
+            logits = self._decode({seq_id: generation.prompt[start : start + N_BATCH]})
             if logits is None:
                 return
-        self._next_token(generation, slot, logits[slot])
+        self._next_token(generation, logits[seq_id])
         self._prefill_cost[0] += len(generation.prompt)
         self._prefill_cost[1] += time.perf_counter() - started
 
@@ -974,15 +1002,15 @@ class BatchedEngine:
         try:
             return self._llm.decode(feed)
         except Exception as exc:
-            log.exception("decode failed for slots %s", sorted(feed))
-            for slot in feed:
-                self._drop(self._slots[slot], exc)
+            log.exception("decode failed for seq ids %s", sorted(feed))
+            for seq_id in feed:
+                self._drop(self._seqs[seq_id], exc)
             return None
 
-    def _next_token(self, generation: BatchedGeneration, slot: int, row) -> None:
+    def _next_token(self, generation: BatchedGeneration, row) -> None:
         if self.on_logits is not None:
             self.on_logits(generation, row)
-        token = self._llm.sample(slot)
+        token = self._llm.sample(generation.seq_id)
         if self._llm.is_eog(token):
             return self._finish(generation, "stop")
         generation.completion_tokens += 1
