@@ -64,3 +64,4 @@ Same server and scenario as baseline.md with one change: flash_attn enabled (SLM
 - Each run starts against an idle server, so its first 8 requests (one per worker) see a shorter queue than the rest. They are included in every number above, which pulls the low end of the TTFT and latency distributions down.
 - Prefix reuse was checked in the server log (`SLM_VERBOSE=1`): every request across the three runs logged `1 prefix-match hit`, except the first after server start, which had nothing to reuse.
 - Compare with [baseline.md](baseline.md), measured immediately before on the same server with flash_attn disabled. The comparison is written up in NOTES.md.
+- From 2026-12-15, `flash_attn` is on by default and this run is the sequential baseline that Phase 5 is compared against: 31.5 tok/s aggregate, TTFT p50 31.7 s.

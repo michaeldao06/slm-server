@@ -12,7 +12,7 @@ class Config:
     model_id: str = ""  # empty -> model file stem
     n_ctx: int = 4096
     n_gpu_layers: int = -1
-    flash_attn: bool = False
+    flash_attn: bool = True
     verbose: bool = False  # llama.cpp load/perf logs on stderr
     host: str = "127.0.0.1"
     port: int = 8000
@@ -24,7 +24,7 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        """Read SLM_<FIELD> for each field, e.g. SLM_N_CTX=2048, SLM_FLASH_ATTN=1."""
+        """Read SLM_<FIELD> for each field, e.g. SLM_N_CTX=2048, SLM_FLASH_ATTN=0."""
         overrides = {}
         for f in fields(cls):
             raw = os.environ.get(f"SLM_{f.name.upper()}")

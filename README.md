@@ -12,7 +12,7 @@ python -m server                                      # http://127.0.0.1:8000
 pytest
 ```
 
-Configuration is by `SLM_*` environment variables (see `server/config.py`), e.g. `SLM_FLASH_ATTN=1`, `SLM_N_CTX=4096`, `SLM_ENGINE=mock`.
+Configuration is by `SLM_*` environment variables (see `server/config.py`), e.g. `SLM_FLASH_ATTN=0`, `SLM_N_CTX=4096`, `SLM_ENGINE=mock`.
 
 ```python
 from openai import OpenAI
@@ -33,7 +33,7 @@ python -m bench.loadgen bench/scenarios/baseline_mix.json --runs 3 --out <name> 
 python -m bench.prefill                                                  # prefill tok/s by prompt length
 ```
 
-Scenarios are JSON files in `bench/scenarios/`. Each run writes a markdown report, the raw per-request JSON and chart SVGs to `bench/results/`, and never overwrites an existing result. The sequential baseline that later phases are compared against is [bench/results/baseline.md](bench/results/baseline.md).
+Scenarios are JSON files in `bench/scenarios/`. Each run writes a markdown report, the raw per-request JSON and chart SVGs to `bench/results/`, and never overwrites an existing result. The sequential baseline that later phases are compared against is the flash_attn-on run, [bench/results/flash_attn.md](bench/results/flash_attn.md): 31.5 tok/s aggregate, TTFT p50 31.7 s. [bench/results/baseline.md](bench/results/baseline.md) is the same workload with flash_attn off (28.9 tok/s, TTFT p50 34.6 s), kept as the historical record.
 
 ## Changelog
 
@@ -44,3 +44,5 @@ Scenarios are JSON files in `bench/scenarios/`. Each run writes a markdown repor
 **Phase 2 — streaming.** `stream=true` returns SSE in OpenAI's chunk format: a role delta, content deltas, a finish chunk, then `data: [DONE]`. `stream_options: {"include_usage": true}` adds the usage chunk before `[DONE]`. A client disconnect cancels the request whether it is queued or generating. Generation runs in a worker thread, and the engine lock is released by that thread's exit rather than by the request coroutine, so a cancelled request cannot hand the engine over while llama.cpp is still working. Measured on Phi-4-mini: killing a client mid-stream freed the engine 19 ms later (one token). Known limit: cancellation lands on token boundaries, and the high-level llama-cpp-python API evaluates the whole prompt in one call, so a client that leaves during prefill holds the engine until prefill ends (6.1 s for a 3,230-token prompt).
 
 **Phase 3 — load harness and sequential baseline.** `bench/loadgen.py` is a closed-loop async load generator driven by JSON scenarios; `bench/stats.py` turns its per-request records into percentiles, tables and charts. Throughput is computed from the server's `usage.completion_tokens`, every prompt opens with a different word so llama-cpp-python's KV prefix reuse cannot flatter TTFT, and every prompt asks for a long answer so requests run to `max_tokens`. On the standard mix (48 requests, concurrency 8, prompts of ~50/500/1500 words, max_tokens 32/128/256) the sequential server delivers 28.9 tok/s aggregate with p50 TTFT 34.6 s and p99 latency 50.6 s, median of 3 runs on AC power; all requests ended at `max_tokens`. That is [bench/results/baseline.md](bench/results/baseline.md), the number every later phase is compared against. Enabling `flash_attn` measured 9.2% faster on the same mix (31.5 tok/s), with the caveats recorded in NOTES.md; it stays off by default.
+
+**Config — flash_attn on by default.** Phase 3 measured `flash_attn` 9.2% faster on the standard mix, so it is now the default (`SLM_FLASH_ATTN=0` turns it off). The sequential baseline Phase 5 is compared against is therefore the flash_attn-on run in [bench/results/flash_attn.md](bench/results/flash_attn.md): 31.5 tok/s aggregate, TTFT p50 31.7 s. The flash_attn-off numbers in [bench/results/baseline.md](bench/results/baseline.md) stay as the historical record.

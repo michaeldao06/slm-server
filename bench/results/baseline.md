@@ -1,5 +1,7 @@
 # baseline (baseline_mix)
 
+> **No longer the comparison baseline (2026-12-15).** `flash_attn` is now on by default, so the sequential baseline that Phase 5 is compared against is the flash_attn-on run in [flash_attn.md](flash_attn.md): 31.5 tok/s aggregate, TTFT p50 31.7 s. Everything below is the flash_attn-off run, unchanged, kept as the historical record.
+
 Sequential baseline: the Phase 1/2 server, one global engine lock, requests served strictly one at a time. Phi-4-mini Q4_K_M, n_ctx 4096, flash_attn disabled, all 33 layers on Metal, llama-cpp-python 0.3.35. Server code as of commit 3c9b895. Laptop on AC power and in normal use during the runs (editor and music player open).
 
 - Date: 2026-12-15T19:01:48-05:00

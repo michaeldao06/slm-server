@@ -136,3 +136,11 @@ Open questions:
 - [ ] Does the flash_attn gain hold with the two settings interleaved run by run?
 - [ ] Does flash_attn change prefill tok/s (`python -m bench.prefill` with `SLM_FLASH_ATTN=1`)?
 - [ ] Why is p50 TTFT for the max_tokens=128 bucket ~6 s higher than for 32 and 256 in both settings?
+
+## 2026-12-15 — Decision: flash_attn on by default
+
+Decided after reviewing the Phase 3 comparison: `flash_attn` now defaults to on in `server/config.py` (`SLM_FLASH_ATTN=0` turns it off). This supersedes the "stays off by default" paragraph of the entry above.
+
+From here on, the sequential baseline that Phase 5 is compared against is the flash_attn-on run in `bench/results/flash_attn.md`: 31.5 tok/s aggregate, TTFT p50 31.7 s. The flash_attn-off numbers in `bench/results/baseline.md` (28.9 tok/s, TTFT p50 34.6 s) stay as the historical record.
+
+Phase 0 and both single-stream re-checks above were measured with flash_attn off, so they are not directly comparable to runs made with the new default. The flash_attn open questions in the entry above (interleaved runs, effect on prefill) are still open.
