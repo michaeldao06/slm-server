@@ -183,6 +183,13 @@ def test_line_chart_labels_the_ends_and_the_reference_curve():
     assert stats.line_chart_svg("T", "S", [(8, 30.0)], "x", "{:.0f}").count("<circle") == 1  # one point still draws
 
 
+def test_line_chart_drops_an_x_label_that_would_run_into_the_previous_one():
+    points = [(8, 60.0), (9, 110.0), (32, 345.0), (33, 220.0), (64, 380.0)]
+    svg = stats.line_chart_svg("T", "S", points, "x", "{:.0f}")
+    assert svg.count("<circle") == 5  # every point keeps its marker
+    assert re.findall(r'text-anchor="middle" fill="#666666">([^<]+)<', svg) == ["8", "9", "32", "64", "x"]
+
+
 def uneven_tokenizer(conversation: list[dict]) -> list[int]:
     """Four tokens of template, then one per word and two per long word."""
     return [0] * (4 + sum(1 + (len(word) > 5) for word in conversation[0]["content"].split()))

@@ -277,9 +277,15 @@ def line_chart_svg(
             f'<line x1="{left}" y1="{py(tick):.1f}" x2="{width - right}" y2="{py(tick):.1f}" stroke="{_GRID}" stroke-width="1"/>',
             f'<text x="{left - 8}" y="{py(tick) + 4:.1f}" font-size="11" text-anchor="end" fill="{_TEXT_SECONDARY}">{_tick_label(tick)}</text>',
         ]
+    label_end = -math.inf
     for x, _ in points:
+        label = _tick_label(x)
+        half = 3.2 * len(label)  # about half the label's width at this font size
+        if px(x) - half < label_end + 4:
+            continue  # it would run into the previous label
+        label_end = px(x) + half
         body.append(
-            f'<text x="{px(x):.1f}" y="{height - bottom + 18}" font-size="11" text-anchor="middle" fill="{_TEXT_SECONDARY}">{_tick_label(x)}</text>'
+            f'<text x="{px(x):.1f}" y="{height - bottom + 18}" font-size="11" text-anchor="middle" fill="{_TEXT_SECONDARY}">{label}</text>'
         )
     body.append(
         f'<text x="{left + plot_w / 2:.1f}" y="{height - 8}" font-size="11" text-anchor="middle" fill="{_TEXT_SECONDARY}">{escape(x_label)}</text>'
