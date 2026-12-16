@@ -597,3 +597,7 @@ In Phi-4-mini's vocabulary (vocab-only load) 266 of 200,064 pieces are longer th
 - 58 are whitespace only, e.g. 35 spaces (id 3523) and 128 spaces (id 72056).
 - 103 are rules and other runs of one or two characters, e.g. 64 `-` (id 7535), 72 `*` (id 12217), 64 `=` (id 17686).
 - 105 are other text, mostly non-Latin, e.g. ` საქართველოს` (id 43652, 34 bytes), `ありがとうございました` (id 113862, 33 bytes), ` государственного` (id 179078, 33 bytes), and one ASCII piece, `("--------------------------------` (id 160255).
+
+## 2026-12-16 — Decision: Phase 5 gate closed
+
+Gate closed (Michael, 2026-12-16): continuous's 1.0% lower throughput than static (36.7 vs 37.1 tok/s) is accepted as equal, given short-request p99 of 17.09 vs 36.65 s.
