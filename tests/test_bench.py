@@ -1,17 +1,20 @@
 import json
 import re
 import sys
+import threading
+import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import httpx
 import numpy as np
 import pytest
 
-from bench import batch_check, batch_sweep, stats
+from bench import batch_check, batch_sweep, continuous_check, kv_layout, stats
 from bench.loadgen import INSTRUCTION, WORDS, Scenario, plan, run_once
 from server.api import create_app
 from server.config import Config
-from server.engine import BatchRun, BatchStep, MockEngine
+from server.engine import BatchedEngine, BatchRun, BatchStep, MockEngine
 from server.scheduler import StepResult
 
 
@@ -542,3 +545,302 @@ def test_batch_check_takes_the_sweep_prompts_and_refuses_batches_it_cannot_fill(
         with pytest.raises(SystemExit):
             batch_check.main()
         assert "cannot be filled" in capsys.readouterr().err
+
+
+def test_passes_are_the_runs_of_consecutive_seq_ids():
+    assert kv_layout.passes([0, 1, 2, 3]) == [4]
+    assert kv_layout.passes([7, 0, 2, 3, 5, 6]) == [1, 2, 3]
+    assert kv_layout.passes([]) == []
+
+
+class LayoutToy:
+    """Stands in for BatchedLlama in the layout measurement and writes down what it is asked."""
+
+    calls: list = []
+
+    def __init__(self, config, n_seq_max, kv_unified=False):
+        self.n_seq_max, self.kv_unified = n_seq_max, kv_unified
+        self.calls.append(("context", config.n_ctx, n_seq_max, kv_unified))
+
+    def load(self):
+        pass
+
+    def close(self):
+        pass
+
+    def tokenize(self, conversation):
+        return [1] * len(conversation[0]["content"].split())
+
+    def decode(self, feed):
+        self.calls.append(("decode", {seq: len(tokens) for seq, tokens in feed.items()}))
+        return {seq: np.array([0.0, 1.0]) for seq in feed}
+
+    def clear(self, seq):
+        self.calls.append(("clear", seq))
+
+    def move(self, src, dst):
+        self.calls.append(("move", src, dst))
+
+
+def test_layout_measurement_runs_each_arrangement_and_never_overwrites_results(monkeypatch, tmp_path, capsys):
+    LayoutToy.calls = []
+    monkeypatch.setattr(kv_layout, "BatchedLlama", LayoutToy)
+    monkeypatch.setattr(kv_layout, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(kv_layout, "environment", lambda: dict(date="d", platform="p", python="3", power="AC", commit="c"))
+    monkeypatch.setattr(kv_layout, "battery_percent", lambda: 80)
+    monkeypatch.setenv("SLM_N_CTX", "2048")
+    argv = ["kv_layout", "--seqs", "8", "--rounds", "2", "--steps", "3", "--replay", "12", "--out", "toy"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert kv_layout.main() == 0
+
+    streams, shared = json.loads((tmp_path / "toy.json").read_text())["results"]
+    assert (streams["layout"], shared["layout"]) == ("per-sequence streams", "shared buffer")
+    assert [c for c in LayoutToy.calls if c[0] == "context"] == [("context", 8 * 2048, 8, False), ("context", 8 * 2048, 8, True)]
+    assert {name: (a["active"], a["passes"]) for name, a in streams["summary"]["arrangements"].items()} == {
+        "full": (8, [8]),
+        "one hole": (7, [4, 3]),
+        "a third gone": (5, [1, 2, 2]),
+        "compacted": (5, [5]),
+        "with the joiner": (6, [6]),
+        "refilled": (8, [8]),
+    }
+    assert {name: (a["active"], a["passes"]) for name, a in shared["summary"]["arrangements"].items()} == {
+        "full": (8, [8]),
+        "one hole": (7, [7]),
+        "a third gone": (5, [5]),
+        "with the joiner": (6, [6]),
+        "refilled": (8, [8]),
+    }
+    assert streams["summary"]["moves"] == 2 and "moves" not in shared["summary"]
+    assert len(streams["rounds"]) == 2 and all(len(times) == 3 for times in streams["rounds"][0]["steps"].values())
+
+    # One round on per-sequence streams, as the model saw it.
+    start = LayoutToy.calls.index(("context", 8 * 2048, 8, False)) + 1
+    calls = LayoutToy.calls[start : LayoutToy.calls.index(("clear", 0), start + 8)]
+    kinds = [c if c[0] != "decode" else ("decode", sorted(c[1])) for c in calls]
+    everyone, survivors = list(range(8)), [0, 2, 3, 5, 6]
+    assert kinds == (
+        [("clear", seq) for seq in range(8)]
+        + [("decode", [seq]) for seq in range(8)]  # the prompts, one at a time
+        + [("decode", everyone)] * 3
+        + [("clear", 4)]
+        + [("decode", [0, 1, 2, 3, 5, 6, 7])] * 3
+        + [("clear", 1), ("clear", 7)]
+        + [("decode", survivors)] * 3
+        + [("move", 6, 1), ("move", 5, 4)]
+        + [("decode", [0, 1, 2, 3, 4])] * 4  # the step that carries the copies, then the timed ones
+        + [("decode", [5])]  # the joiner takes the next id
+        + [("decode", [0, 1, 2, 3, 4, 5])] * 3
+        + [("decode", [6]), ("decode", [7])]
+        + [("decode", everyone)] * 3
+    )
+    report = (tmp_path / "toy.md").read_text()
+    assert "| 8 | per-sequence streams | one hole | 7 | 4 + 3 |" in report
+    assert "| 8 | shared buffer | a third gone | 5 | 5 |" in report
+    assert "a context of N sequences x 2048 cells" in report
+
+    # The replay: both policies of per-sequence streams on that context, the third on the shared buffer.
+    assert list(streams["replays"]) == ["slot ids", "consecutive ids"] and list(shared["replays"]) == ["shared buffer"]
+    slots, consecutive, buffer = (r["summary"] for r in (*streams["replays"].values(), *shared["replays"].values()))
+    tokens = sum(r.max_tokens for r in plan(Scenario.load(kv_layout.SCENARIO))[1][:12])
+    for replayed in (slots, consecutive, buffer):
+        assert (replayed["requests"], replayed["output_tokens"]) == (12, tokens)
+    assert slots["moves"] == 0 and slots["split_steps"] > 0 and slots["ms_per_move"] is None
+    assert consecutive["moves"] > 0 and consecutive["split_steps"] == 0
+    assert buffer["moves"] == 0 and buffer["split_steps"] == 0
+    assert slots["decode_steps"] == consecutive["decode_steps"] == buffer["decode_steps"]  # the same schedule
+    assert "## Replay of the standard workload" in report and "| 8 | consecutive ids |" in report
+
+    assert kv_layout.main() == 1
+    assert "refusing to overwrite" in capsys.readouterr().err
+
+    # Without rounds there are no arrangements to report, only the replay.
+    monkeypatch.setattr(sys, "argv", ["kv_layout", "--seqs", "8", "--rounds", "0", "--replay", "9", "--out", "replay"])
+    assert kv_layout.main() == 0
+    report = (tmp_path / "replay.md").read_text()
+    assert "## Decode step time by arrangement" not in report and "| 8 | shared buffer |" in report
+
+
+def replay_calls(n_seqs: int, requests: list[tuple[int, int]], compact: bool) -> tuple[list, dict]:
+    """What the model is asked while (prompt length, max_tokens) requests are replayed, and the result."""
+    LayoutToy.calls = []
+    llm = LayoutToy(Config(), n_seqs)
+    run = kv_layout.replay(llm, [([1] * length, max_new) for length, max_new in requests], compact)
+    calls = [call if call[0] != "decode" else ("decode", call[1]) for call in LayoutToy.calls[1:]]
+    return calls, run
+
+
+def test_replay_retires_a_request_at_the_next_step_and_admits_the_client_again_one_step_later():
+    calls, run = replay_calls(2, [(3, 3), (2, 2), (4, 2)], compact=False)
+    assert calls == [
+        ("clear", 0),
+        ("clear", 1),
+        ("decode", {0: 3}),  # step 0: both clients' first requests, whose prefill gives their first token
+        ("decode", {1: 2}),
+        ("decode", {0: 1, 1: 1}),  # step 1: the second request now has its 2 tokens
+        ("clear", 1),  # step 2: it is retired, and its client's next request is not here yet
+        ("decode", {0: 1}),
+        ("clear", 0),  # step 3: the first request is retired and the third admitted, to the lowest free id
+        ("decode", {0: 4}),
+        ("decode", {0: 1}),
+        ("clear", 0),
+    ]
+    assert (run["requests"], run["output_tokens"], run["prefill_tokens"], run["moves"]) == (3, 7, 9, 0)
+    assert [step[:2] + step[3:] for step in run["steps"]] == [[2, [2], 0], [1, [1], 0], [1, [1], 0]]
+
+
+def test_replay_closes_gaps_by_moving_the_highest_id_only_when_asked_to():
+    requests = [(1, 4), (1, 2), (1, 4), (1, 2)]
+    calls, run = replay_calls(3, requests, compact=True)
+    assert calls == [
+        ("clear", 0),
+        ("clear", 1),
+        ("clear", 2),
+        ("decode", {0: 1}),
+        ("decode", {1: 1}),
+        ("decode", {2: 1}),
+        ("decode", {0: 1, 1: 1, 2: 1}),
+        ("clear", 1),  # the gap between ids 0 and 2
+        ("move", 2, 1),
+        ("decode", {0: 1, 1: 1}),  # this step carries the copy
+        ("decode", {2: 1}),  # the fourth request takes the id on top
+        ("decode", {0: 1, 1: 1}),
+        ("clear", 0),
+        ("clear", 1),
+        ("move", 2, 0),
+        ("decode", {0: 1}),
+        ("clear", 0),
+    ]
+    assert run["moves"] == 2
+    assert [step[:2] + step[3:] for step in run["steps"]] == [[3, [3], 0], [2, [2], 1], [2, [2], 0], [1, [1], 1]]
+
+    calls, run = replay_calls(3, requests, compact=False)
+    assert ("move", 2, 1) not in calls and run["moves"] == 0
+    assert [step[:2] + step[3:] for step in run["steps"]] == [[3, [3], 0], [2, [1, 1], 0], [2, [1, 1], 0], [1, [1], 0]]
+    summary = kv_layout.summarize_replay(run)
+    assert (summary["decode_steps"], summary["split_steps"], summary["ms_per_move"]) == (4, 2, None)
+    assert {n: at["steps"] for n, at in summary["by_running"].items()} == {1: 1, 2: 2, 3: 1}
+
+
+def test_replay_summary_charges_a_move_what_its_step_took_beyond_a_plain_step_of_that_size():
+    steps = [[4, [4], 0.100, 0], [4, [4], 0.102, 0], [4, [4], 0.162, 2], [3, [3], 0.080, 0], [3, [2, 1], 0.130, 0], [3, [3], 0.105, 1]]
+    run = dict(requests=2, output_tokens=40, prefill_tokens=600, prefill_s=1.0, moves=3, steps=steps)
+    summary = kv_layout.summarize_replay(run)
+    assert summary["ms_per_move"] == pytest.approx(((162 - 101) + (105 - 80)) / 3)
+    assert (summary["split_steps"], summary["split_step_ms_mean"]) == (1, pytest.approx(130))
+    assert summary["tok_s"] == pytest.approx(40 / (1.0 + 0.679)) and summary["prefill_tok_s"] == 600
+    assert summary["step_ms_mean"] == pytest.approx(679 / 6)
+
+
+class ToyServedLlama(ToyCheckLlama):
+    """ToyCheckLlama with the rest of what BatchedEngine asks of a model."""
+
+    def __init__(self, n_seq_max):
+        super().__init__(Config(n_ctx=256 * n_seq_max), n_seq_max)
+        self.hold = lambda: None
+
+    def tokenize(self, conversation):
+        if threading.current_thread().name == "engine":  # not when the API counts a prompt's tokens
+            self.hold()
+        return super().tokenize(conversation)
+
+    def decode(self, feed):
+        self.rows = super().decode(feed)
+        return self.rows
+
+    def set_sampler(self, seq, temperature, top_p, seed):
+        pass
+
+    def sample(self, seq):
+        return int(self.rows[seq].argmax())
+
+    def piece(self, token, special=False):
+        return f"{token} ".encode()
+
+
+@asynccontextmanager
+async def toy_serving(config):
+    """Stands in for continuous_check.serving(): the app in this process over
+    the toy model. The sequential engine is played by one slot of it. In the
+    second pass the engine takes in its first request only once all 16 have
+    arrived, so that what is decoded together does not depend on thread timing."""
+    sequential = config.scheduler == "sequential"
+    llm = ToyServedLlama(1 if sequential else config.max_seqs)
+    engine = BatchedEngine(llm, config.model_id, 256, static=config.scheduler == "static")
+    engine.load()
+    arrived = []
+    start = engine.start
+
+    def counting_start(messages, params):
+        arrived.append(messages)
+        return start(messages, params)
+
+    def hold():
+        while 16 < len(arrived) < 32:
+            time.sleep(0.001)
+
+    engine.start, llm.hold = counting_start, hold
+    transport = httpx.ASGITransport(app=create_app(config, engine))
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=None) as client:
+            yield engine, client
+    finally:
+        engine.close()
+
+
+def continuous_check_output(monkeypatch, capsys, *arguments) -> tuple[int, str]:
+    monkeypatch.setattr(continuous_check, "serving", toy_serving)
+    monkeypatch.setattr(sys, "argv", ["continuous_check", "--max-new", "12", "--stagger", "0", *arguments])
+    code = continuous_check.main()
+    return code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("scheduler", ["continuous", "static"])
+def test_continuous_check_passes_a_consistent_model(monkeypatch, capsys, scheduler):
+    code, out = continuous_check_output(monkeypatch, capsys, "--max-seqs", "16", "3", "--scheduler", scheduler)
+    assert code == 0
+    assert check_summary(out) == [(3, 16, 0), (16, 16, 0)] and "BUG?" not in out
+    assert f", {scheduler}, 3 slots of 4096 tokens" in out and f", {scheduler}, 16 slots of 4096 tokens" in out
+    assert out.count("5 ended on their own") == 2 and out.count("11 ran to the limit") == 2
+    # on 3 slots 13 requests wait for one; on 16 slots all are admitted in the same step
+    assert "up to 3 running and 13 waiting at an admission" in out
+    assert "16 admissions in 1 steps, 0 of them into a batch that was already running; up to 16 running and 0 waiting" in out
+    # which requests share the 3 slots depends on the order they arrive in, which threads decide
+    joined = int(re.search(r"16 admissions in \d+ steps, (\d+) of them into a batch that was already running", out)[1])
+    assert joined >= 1 if scheduler == "continuous" else joined == 0
+    assert "no forks that float drift does not explain" in out
+    assert out.count("16 of 16 identical") == 2 and "sequential engine against the solo replies with 3 slots" in out
+
+
+def test_continuous_check_reports_garbage_and_tells_it_from_flips_at_near_ties(monkeypatch, capsys):
+    monkeypatch.setattr(ToyCheckLlama, "fault", "rotated")
+    code, out = continuous_check_output(monkeypatch, capsys, "--max-seqs", "16", "--skip-sequential")
+    assert code == 1
+    ((slots, identical, forked),) = check_summary(out)
+    # every request that is still running when the others have joined forks, and none of them by float drift
+    assert (slots, identical + forked) == (16, 16) and forked >= 11
+    assert out.count("BUG?") == forked and "float drift  " not in out
+    assert f"{forked} forks that float drift does not explain" in out
+    assert "sequential engine" not in out
+
+    monkeypatch.setattr(ToyCheckLlama, "fault", "swapped")
+    code, out = continuous_check_output(monkeypatch, capsys, "--max-seqs", "16", "--skip-sequential")
+    assert code == 1 and out.count("BUG? logits of another prompt") >= 12  # a seq id mix-up is named as one
+
+    monkeypatch.setattr(ToyCheckLlama, "fault", "nudged")
+    code, out = continuous_check_output(monkeypatch, capsys, "--max-seqs", "16", "--skip-sequential")
+    ((slots, identical, forked),) = check_summary(out)
+    assert code == 0 and forked >= 1 and identical + forked == 16
+    assert out.count("float drift") == forked + 1 and "BUG?" not in out  # one per fork, and the last line
+
+
+def test_continuous_check_stops_if_a_reply_differs_where_the_logits_do_not(monkeypatch, capsys):
+    ask = continuous_check.ask
+
+    async def garbled_stream(client, model, question, max_new, stream):
+        text, reason, tokens = await ask(client, model, question, max_new, stream)
+        return (text + "?" if stream and question == continuous_check.QUESTIONS[3] else text), reason, tokens
+
+    monkeypatch.setattr(continuous_check, "ask", garbled_stream)
+    with pytest.raises(RuntimeError, match="question 3: the reply differs from its solo run after .* but the logits show no fork"):
+        continuous_check_output(monkeypatch, capsys, "--max-seqs", "4", "--skip-sequential")

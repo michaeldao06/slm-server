@@ -386,3 +386,32 @@ Memory with 16 sequences of 4096 tokens (one stream per sequence, 65,536 cells),
 So it loads and runs at normal speed (the Phase 3 prefill table has 530 to 577 tok/s), but only by pushing other applications into swap. Whether that counts as "memory allows" is decided in step 2 together with the KV layout, with a control run at 16 x 2048.
 
 Tests: a mutation check broke the new engine, API and scheduler code in 45 ways. The suite caught 41. One of the other four is equivalent (temperature 0 sent through the sampling chain is greedy in llama.cpp too). The remaining three were real gaps and each now has a test: a running request cancelled during another request's prefill was still decoded once more, and nothing pinned the chain's top_k or its min_p. Seven of the 45 are caught by a test that hangs, not one that fails: a request that never ends has no timeout in these tests.
+
+## 2026-12-16 — Phase 5, step 2: prediction for the KV layout measurement (before measuring)
+
+The question: with one KV stream per sequence, a gap in the running seq ids splits a decode step into several passes. Either keep the ids consecutive by moving a running sequence into each gap, or put all sequences in one shared buffer (`kv_unified`), where gaps do not matter. `python -m bench.kv_layout` measures both: fixed arrangements of 8 and of 16 sequences with baseline_mix prompts, and a replay of baseline_mix's 48 requests as continuous batching would run them with as many clients as sequences, under three policies ("slot ids" is what step 1 does: no moves, gaps for one step after each retirement).
+
+Claude's prediction, written before any of it was run. The basis is the kernel table of the boundary check, plus one number from the step 1 memory check: 16 sequences cost 83.7 ms a step with 64-token prompts and 95.0 ms with 787-token prompts, so attention costs about 0.015 ms per cell a sequence really attends to (half that for 8 sequences).
+
+Arrangements, per-sequence streams:
+
+| | 8 sequences | 16 sequences |
+|---|---|---|
+| full | ≈ 140 ms | ≈ 96 ms |
+| one gap in the middle | ≈ 118 ms as 4 + 3: no worse than one pass of 7 | ≈ 255 ms as 7 + 8: both halves fall into the 4–8 band |
+| every third sequence gone | ≈ 86 ms as 1 + 2 + 2 | ≈ 180 ms as 1 + 2 + 2 + 2 + 2 + 2 |
+| the same after moving onto consecutive ids | ≈ 89 ms | ≈ 88 ms |
+| one move | ≈ 60 ms, within a factor of two: a stream of 4096 cells is 512 MiB and llama.cpp copies all of it | |
+
+Arrangements, shared buffer: within 5% of the streams when full, and one pass whatever is missing, so ≈ 95 ms with one gap and ≈ 90 ms with a third gone at 16. I read the Metal attention kernel before predicting this: for fewer than 20 tokens it uses the vector kernel, which skips every block of 32 cells that is entirely masked for a token, so cells of other sequences cost little as long as they sit in blocks of their own. Prefill of a joiner 3 to 8% slower than with streams at 16, because the mask of 512 tokens against about 15,000 cells is built on the CPU.
+
+Replay, engine tok/s over the 48 requests:
+
+| | slot ids | consecutive ids | shared buffer |
+|---|---|---|---|
+| 8 sequences | ≈ 37 | ≈ 36.5 | ≈ 35.5 |
+| 16 sequences | ≈ 59 | ≈ 61 | ≈ 56 |
+
+Why I expect the shared buffer to lose the replay although it should tie the arrangements: while requests generate, each step appends one cell per running sequence, side by side. A block of 32 cells in that region holds two cells of each of 16 sequences, so no token can skip it. A sequence that has generated g tokens then attends to about 15 g cells of other sequences as well: roughly 1,500 extra cells on average at 16, about +22 ms a step. The arrangements, 16 steps long, do not show this; that is why the replay exists. With 8 sequences the effect is about +5 ms. Gaps cost slot ids about 160 ms per retirement at 16 and nothing at 8. Moves cost consecutive ids about 60 ms per retirement at either size.
+
+The rule for the choice, fixed now: the lower replay time at 16 and at 8 decides between consecutive ids and the shared buffer. If they are within 3% of each other at both sizes, take the shared buffer, because it needs no moves and the slot stays the seq id. The shared buffer is only eligible if `python -m bench.batch_check --kv-unified` finds nothing on Phi-4-mini that float drift does not explain. "Slot ids" stays only if it is within 3% of the better one at both sizes and static batching, where gaps last for the rest of a batch, is not hurt: the "every third sequence gone" arrangement at 16 answers that.
