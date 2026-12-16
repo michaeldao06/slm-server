@@ -4,8 +4,8 @@ Phase 1 baseline, on purpose: a single asyncio.Lock serializes the engine, so
 requests are served strictly one at a time in arrival order. Requests waiting
 for the lock are what /metrics reports as queue_depth.
 
-Streaming responses are cancelled when the client disconnects, whether the
-request is still queued or already generating.
+Requests, streaming or not, are cancelled when the client disconnects,
+whether they are still queued or already generating.
 """
 
 import asyncio
@@ -18,7 +18,7 @@ from contextlib import aclosing, asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .config import Config
 from .engine import EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
@@ -48,6 +48,12 @@ def usage_of(result: GenResult) -> Usage:
         completion_tokens=result.completion_tokens,
         total_tokens=result.prompt_tokens + result.completion_tokens,
     )
+
+
+async def cancel_on_disconnect(request: Request, task: asyncio.Task) -> None:
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+    task.cancel()
 
 
 class APIError(Exception):
@@ -228,11 +234,6 @@ def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
             finally:
                 out.put_nowait(None)
 
-        async def cancel_on_disconnect() -> None:
-            while (await request.receive())["type"] != "http.disconnect":
-                pass
-            producer.cancel()
-
         async def body() -> AsyncIterator[str]:
             try:
                 while (data := await out.get()) is not None:
@@ -242,7 +243,7 @@ def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
                 producer.cancel()
 
         producer = asyncio.create_task(produce())
-        watcher = asyncio.create_task(cancel_on_disconnect())
+        watcher = asyncio.create_task(cancel_on_disconnect(request, producer))
         return StreamingResponse(
             body(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
         )
@@ -265,21 +266,34 @@ def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
             include_usage = req.stream_options is not None and req.stream_options.include_usage
             return stream_response(request, request_id, messages, params, received, include_usage)
 
-        text = []
-        result: GenResult | None = None
-        async with aclosing(serve(request_id, messages, params, received)) as events:
-            async for kind, payload in events:
-                if kind == "delta":
-                    text.append(payload)
-                else:
-                    result = payload
+        async def complete() -> tuple[str, GenResult]:
+            text = []
+            result: GenResult | None = None
+            async with aclosing(serve(request_id, messages, params, received)) as events:
+                async for kind, payload in events:
+                    if kind == "delta":
+                        text.append(payload)
+                    else:
+                        result = payload
+            return "".join(text), result
+
+        completion = asyncio.create_task(complete())
+        watcher = asyncio.create_task(cancel_on_disconnect(request, completion))
+        try:
+            text, result = await completion
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            return Response(status_code=499)  # the client is gone; nobody reads this
+        finally:
+            watcher.cancel()
         return ChatCompletionResponse(
             id=request_id,
             created=int(time.time()),
             model=engine.model_id,
             choices=[
                 Choice(
-                    message=ResponseMessage(content="".join(text)),
+                    message=ResponseMessage(content=text),
                     finish_reason=result.finish_reason,
                 )
             ],

@@ -274,9 +274,11 @@ async def test_stream_context_overflow_is_plain_400():
         assert_error(resp, param="messages", code="context_length_exceeded")
 
 
-async def stream_until_disconnect(app, body: dict, disconnect_after_chunks: int) -> bytes:
+async def stream_until_disconnect(
+    app, body: dict, disconnect_after_chunks: int | None = None, disconnect_after_s: float | None = None
+) -> bytes:
     """Drive the app the way an ASGI server would for a client that goes away
-    after receiving N body chunks. Returns what the client got."""
+    after receiving N body chunks, or after a delay. Returns what the client got."""
     payload = json.dumps(body).encode()
     request_delivered = False
     disconnected = asyncio.Event()
@@ -312,6 +314,8 @@ async def stream_until_disconnect(app, body: dict, disconnect_after_chunks: int)
         "client": ("127.0.0.1", 50000),
         "server": ("test", 80),
     }
+    if disconnect_after_s is not None:
+        asyncio.get_running_loop().call_later(disconnect_after_s, disconnected.set)
     await app(scope, receive, send)
     return b"".join(received)
 
@@ -341,6 +345,43 @@ async def test_disconnect_while_queued_never_reaches_engine():
         # The role chunk is sent while still queued; the client leaves right after it.
         got = await stream_until_disconnect(app, {"messages": MESSAGES, "stream": True}, disconnect_after_chunks=1)
         assert got.count(b"data: ") == 1
+
+        metrics = (await client.get("/metrics")).json()
+        assert metrics["requests_cancelled"] == 1
+        assert metrics["requests_active"] == 1
+        assert metrics["queue_depth"] == 0
+
+        body = (await running).json()
+        assert body["usage"]["completion_tokens"] == 30
+        metrics = (await client.get("/metrics")).json()
+        assert metrics["tokens_generated_total"] == 30
+        assert metrics["requests_active"] == 0
+
+
+async def test_disconnect_mid_generation_cancels_non_streaming_and_frees_engine():
+    app = make_app(reply_tokens=300, token_delay_s=0.01)  # 3 s if it ran to completion
+    started = time.monotonic()
+    got = await stream_until_disconnect(app, {"messages": MESSAGES}, disconnect_after_s=0.1)
+    assert got == b""
+
+    async with client_for(app) as client:
+        resp = await chat(client, max_tokens=2)  # needs the engine
+        assert resp.json()["choices"][0]["message"]["content"] == "w0 w1"
+        metrics = (await client.get("/metrics")).json()
+    assert time.monotonic() - started < 1.0
+    assert metrics["requests_cancelled"] == 1
+    assert metrics["requests_active"] == 0
+    assert metrics["queue_depth"] == 0
+    assert 2 < metrics["tokens_generated_total"] < 30  # it was generating when cancelled
+
+
+async def test_disconnect_while_queued_non_streaming_never_reaches_engine():
+    app = make_app(reply_tokens=30, token_delay_s=0.01)
+    async with client_for(app) as client:
+        running = asyncio.create_task(chat(client))
+        await asyncio.sleep(0.05)
+        got = await stream_until_disconnect(app, {"messages": MESSAGES}, disconnect_after_s=0.05)
+        assert got == b""
 
         metrics = (await client.get("/metrics")).json()
         assert metrics["requests_cancelled"] == 1
