@@ -184,6 +184,62 @@ def test_equal_lengths_give_static_and_continuous_the_same_schedule(slots):
     assert static == continuous
 
 
+# --- static batching on the scheduler itself ---
+
+
+def static_scheduler_with(sequences: list[Seq], max_seqs: int) -> Scheduler:
+    sched = Scheduler(max_seqs, static=True)
+    for seq in sequences:
+        sched.submit(seq)
+    return sched
+
+
+@pytest.mark.parametrize(
+    "lengths, slots",
+    [((5, 3, 8), 2), ((100, 5, 5, 5), 2), ((4, 1, 1), 2), ((2, 9, 3, 1, 7, 7, 2), 3), ((6, 6, 6, 6, 6), 2), ((3,), 4)],
+)
+def test_static_flag_admits_and_advances_exactly_like_the_static_reference(lengths, slots):
+    reference = run_static_batching(seqs(*lengths), batch_size=slots)
+    sequences = seqs(*lengths)
+    trace = static_scheduler_with(sequences, slots).run()
+    assert [(r.step, r.admitted, r.advanced, r.finished) for r in trace] == [
+        (r.step, r.admitted, r.advanced, r.finished) for r in reference
+    ]
+    # The one difference: a slot is given back the step after its sequence finishes, not when the batch ends.
+    assert all(s.retired_step == s.finished_step + 1 for s in sequences)
+
+
+def test_static_flag_admits_nothing_while_any_slot_is_held():
+    a, b, c, d = seqs(100, 5, 5, 5)
+    sched = static_scheduler_with([a, b, c, d], max_seqs=2)
+    for _ in range(6):
+        sched.step()
+    assert (b.retired_step, sched.free_slots, sched.waiting) == (6, 1, (c, d))  # a free slot, and nobody takes it
+    sched.run()
+    assert [s.admitted_step for s in (a, b, c, d)] == [1, 1, 101, 101]
+    assert [s.finished_step for s in (a, b, c, d)] == [100, 5, 105, 105]
+
+
+def test_static_flag_makes_a_sequence_submitted_mid_batch_wait_for_the_batch_to_end():
+    a, b = seqs(10, 2)
+    sched = static_scheduler_with([a], max_seqs=2)
+    sched.step()
+    sched.submit(b)
+    assert sched.step().admitted == ()
+    sched.run()
+    assert (a.retired_step, b.admitted_step, b.slot) == (11, 11, 0)
+
+
+def test_static_flag_starts_the_next_batch_once_cancellation_or_early_finish_empties_this_one():
+    a, b, c = seqs(50, 50, 4)
+    sched = static_scheduler_with([a, b, c], max_seqs=2)
+    sched.step()
+    sched.cancel("a")
+    assert sched.step().admitted == ()  # b still holds its slot
+    sched.finish("b")
+    assert sched.step() == StepResult(3, retired=(("b", 1),), admitted=(("c", 0),), advanced=(("c", 0),), finished=())
+
+
 # --- cancellation and early finish ---
 
 

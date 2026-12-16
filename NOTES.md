@@ -352,3 +352,37 @@ The open questions of the Phase 4 entry, answered or carried over:
 - The same sweep on AC power: answered above.
 - [ ] With 4–8 sequences active, is it faster to split them into passes of at most 3, or to pad the pass to 9 tokens, than to decode them together? Not measured. From this table, if passes simply add up, 8 sequences as 3 + 3 + 2 would take about 120 ms against 134.1 ms together, and a ninth token in the pass would take it to about 80 ms. Padding needs a spare sequence to carry a dummy token; it is an idea for the stretch list, not part of Phase 5 as specified.
 - [ ] Unified KV (`--kv-unified`) was not swept. Phase 5 has to decide the KV layout, so it gets measured there.
+
+## 2026-12-16 — Phase 5, step 1: the continuous batching engine
+
+`SLM_SCHEDULER=static|continuous` now starts a second kind of engine (`BatchedEngine` in `server/engine.py`). One engine thread owns the llama context. Every turn of its loop it asks `Scheduler.step()` what to do and does it:
+
+- retired: the slot's KV cells are dropped;
+- admitted: the whole prompt is prefilled at once, in `llama_decode()` calls of up to 512 tokens, while every running sequence waits (pause-the-world), and the request's first token comes from the last logits;
+- advanced: one `llama_decode()` with one token per running sequence, then one token sampled per sequence by that request's own sampler chain (its temperature, top_p and seed).
+
+An end-of-turn token or a stop sequence goes to `scheduler.finish()`, a client disconnect to `scheduler.cancel()`, and `max_tokens` the scheduler counts itself. `static` is the same loop with one more rule in the scheduler: nothing is admitted while any slot is held. `sequential` is the Phase 1 engine, untouched.
+
+Choices the instructions left open. All are for review:
+
+1. The default is still `sequential`, so every baseline command in README reproduces as before. The batched modes are opt-in.
+2. Static mode has no batching window. "Admit only when the batch is empty" means a batch is whatever is waiting at the moment the last batch has emptied. In a closed loop the first request to arrive therefore runs as a batch of one, and a client whose request finishes early waits for the whole batch before its next request is admitted. The server logs every admission with the number of requests admitted, running and waiting, so the benchmark can report the batch sizes that really formed.
+3. A request cancelled while it is running gets no further decode from the step in which the engine hears of it. A request cancelled during its own prefill stops at the next `llama_decode()`, so after at most 512 prompt tokens (about 0.9 s). That is the Phase 2 decision: prefill cancellation waits for chunked prefill.
+4. A batch that llama.cpp refuses fails the requests in that `llama_decode()` and no others.
+5. The per-request limit is still `SLM_N_CTX`: the context is created with `SLM_N_CTX x SLM_MAX_SEQS` cells.
+
+A seed reproduces a reply only in the same company. On the tiny model, greedy replies from the batched engine equal the sequential engine's with 1, 2 and 4 slots, static and continuous. Sampled replies (temperature 0.8, top_p 0.9, fixed seeds) equal the sequential engine's with 1 and 2 slots. With 4 slots one reply in four left the sequential one at about its tenth token ("from 1 to" against "from one to twenty"), in static and in continuous alike. My (Claude's) reading: four tokens in a pass use another matmul kernel, the logits move in the last digits, and a random draw that lands next to a boundary between two tokens then picks the neighbour. This is the Phase 4 near-tie drift showing up in sampling. The sampler chain itself is the sequential engine's: a test feeds both chains the same made-up logits and compares the candidates each keeps.
+
+Memory with 16 sequences of 4096 tokens (one stream per sequence, 65,536 cells), measured on Phi-4-mini before choosing the limit:
+
+| | |
+|---|---|
+| Peak resident memory of the process | 10.4 GiB (physical footprint 8.3 GB) |
+| Free memory, system-wide | 73% before, 10% at the lowest, 82% after exit |
+| Swap in use | 2.6 GB before, 5.1 GB during: about 2.4 GB of other applications went to swap |
+| Prefill, 12,592 tokens | 22.3 s, 565 tok/s |
+| Decode step, 16 sequences with 787-token prompts | 95.0 ms at the median (94.3 to 96.2) |
+
+So it loads and runs at normal speed (the Phase 3 prefill table has 530 to 577 tok/s), but only by pushing other applications into swap. Whether that counts as "memory allows" is decided in step 2 together with the KV layout, with a control run at 16 x 2048.
+
+Tests: a mutation check broke the new engine, API and scheduler code in 45 ways. The suite caught 41. One of the other four is equivalent (temperature 0 sent through the sampling chain is greedy in llama.cpp too). The remaining three were real gaps and each now has a test: a running request cancelled during another request's prefill was still decoded once more, and nothing pinned the chain's top_k or its min_p. Seven of the 45 are caught by a test that hangs, not one that fails: a request that never ends has no timeout in these tests.

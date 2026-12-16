@@ -274,3 +274,29 @@ def test_one_kv_buffer_shared_by_all_sequences_gives_the_same_tokens(prompts, al
             llm.decode({0: [1] * 3000, 1: [1] * 3000})  # each fits a sequence; together they overflow the buffer
     with pytest.raises(AttributeError):
         llm.is_eog(0)  # closed: an error, not a freed pointer handed to llama.cpp
+
+
+@needs_tiny_model
+@pytest.mark.parametrize("kv_unified", [False, True])
+def test_a_moved_sequence_continues_as_if_it_had_stayed(prompts, alone, kv_unified):
+    llm = BatchedLlama(TINY_CONFIG, n_seq_max=4, kv_unified=kv_unified)
+    llm.load()
+    with closing(llm):
+        ids = {1: 0, 3: 2}  # seq id -> prompt index
+        for seq in ids:
+            llm.set_sampler(seq, 0.0, 1.0, None)
+        llm.decode({seq: prompts[i] for seq, i in ids.items()})
+        outputs = {i: [llm.sample(seq)] for seq, i in ids.items()}
+        for step in range(1, 12):
+            if step == 5:
+                llm.move(3, 0)  # with per-sequence streams, the copy happens inside the next llama_decode()
+                ids = {1: 0, 0: 2}
+                assert llm.sample(0) == outputs[2][-1]  # its logits and its sampler came along
+            llm.decode({seq: outputs[i][-1:] for seq, i in ids.items()})
+            for seq, i in ids.items():
+                outputs[i].append(llm.sample(seq))
+        assert outputs[0] == alone[0][:12]
+        assert outputs[2] == alone[2][:12]
+        for src, dst in ((0, 1), (0, 0), (0, 4)):  # in use, itself, not a seq id
+            with pytest.raises(ValueError):
+                llm.move(src, dst)

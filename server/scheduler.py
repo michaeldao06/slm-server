@@ -187,12 +187,20 @@ def _advance(seq: Seq, step: int) -> bool:
 class Scheduler:
     """Continuous batching: a FIFO queue in front of max_seqs slots, with
     sequences admitted and retired at every step. See the module docstring
-    for the step order and the mapping to llama.cpp."""
+    for the step order and the mapping to llama.cpp.
 
-    def __init__(self, max_seqs: int, budget: KVBudget | None = None) -> None:
+    With static=True, admission waits until no slot is held and then takes a
+    whole batch, which makes the same loop do static batching: who is
+    admitted and who advances at each step is run_static_batching()'s. The
+    one difference is that a finished sequence gives its slot back at the
+    next step instead of when its batch ends; nothing can use the slot
+    before then either way."""
+
+    def __init__(self, max_seqs: int, budget: KVBudget | None = None, static: bool = False) -> None:
         if max_seqs < 1:
             raise ValueError(f"max_seqs must be >= 1, got {max_seqs}")
         self.max_seqs = max_seqs
+        self.static = static
         self.budget = budget if budget is not None else KVBudget(math.inf)
         self.step_count = 0
         self._queue: deque[Seq] = deque()
@@ -282,7 +290,8 @@ class Scheduler:
                 retired.append((seq.id, slot))
 
         admitted = []
-        while self._queue and None in self._slots:
+        batch_open = not self.static or all(seq is None for seq in self._slots)
+        while batch_open and self._queue and None in self._slots:
             head = self._queue[0]
             if not self.budget.can_admit(head):
                 break  # head-of-line blocking: nothing behind the head may jump it

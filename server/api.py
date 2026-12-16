@@ -1,8 +1,10 @@
 """HTTP layer: OpenAI-compatible chat completions on top of one engine.
 
-Phase 1 baseline, on purpose: a single asyncio.Lock serializes the engine, so
-requests are served strictly one at a time in arrival order. Requests waiting
-for the lock are what /metrics reports as queue_depth.
+With a sequential engine (the Phase 1 baseline, kept on purpose) a single
+asyncio.Lock serializes the engine, so requests are served strictly one at a
+time in arrival order. With a batched engine every request is handed to the
+engine at once and waits in its scheduler's queue for a slot. Either way,
+/metrics reports the requests still waiting as queue_depth.
 
 Requests, streaming or not, are cancelled when the client disconnects,
 whether they are still queued or already generating.
@@ -21,7 +23,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .config import Config
-from .engine import EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
+from .engine import BatchedEngine, EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
 from .metrics import Metrics
 from .schemas import (
     ChatCompletionRequest,
@@ -69,8 +71,9 @@ class APIError(Exception):
         self.body = error_body(message, type, param, code)
 
 
-def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
+def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None) -> FastAPI:
     engine = engine or build_engine(config)
+    batched = isinstance(engine, BatchedEngine)
     metrics = Metrics(engine.name, engine.model_id)
     engine_lock = asyncio.Lock()
     started = int(time.time())
@@ -80,7 +83,10 @@ def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
         log.info("loading engine=%s model=%s", engine.name, engine.model_id)
         await asyncio.to_thread(engine.load)
         log.info("engine ready n_ctx=%d", engine.n_ctx)
-        yield
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(engine.close)
 
     app = FastAPI(title="slm-server", lifespan=lifespan)
 
@@ -131,24 +137,33 @@ def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
     ) -> AsyncIterator[Event]:
         """Wait for the engine, then yield its events, keeping metrics current.
 
-        The lock is released when the worker thread exits, not when this
-        coroutine does, so a cancelled request can never hand the engine to
-        the next one while llama.cpp is still busy with it.
+        Sequential engine: the lock is released when the worker thread exits,
+        not when this coroutine does, so a cancelled request can never hand
+        the engine to the next one while llama.cpp is still busy with it.
+
+        Batched engine: there is no lock. The wait is for the scheduler to
+        admit the request, and `finished` is its slot being free again.
         """
         metrics.requests_active += 1
         generation = None
+        acquired = None
         cancelled_at = None
         completed = False
         deltas = 0
         try:
             metrics.queue_depth += 1
             try:
-                await engine_lock.acquire()
+                if batched:
+                    generation = engine.start(messages, params)
+                    await generation.admitted
+                else:
+                    await engine_lock.acquire()
             finally:
                 metrics.queue_depth -= 1
 
             def release(_) -> None:
-                engine_lock.release()
+                if not batched:
+                    engine_lock.release()
                 if cancelled_at is not None:
                     log.info(
                         "%s engine released %.0f ms after cancel",
@@ -156,7 +171,8 @@ def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
                         (time.monotonic() - cancelled_at) * 1000,
                     )
 
-            generation = Generation(engine, messages, params)
+            if not batched:
+                generation = Generation(engine, messages, params)
             generation.finished.add_done_callback(release)
             acquired = time.monotonic()
             first_delta = None
@@ -190,7 +206,7 @@ def create_app(config: Config, engine: EngineBase | None = None) -> FastAPI:
                 log.info(
                     "%s cancelled while %s after %d deltas",
                     request_id,
-                    "generating" if generation else "queued",
+                    "generating" if acquired is not None else "queued",
                     deltas,
                 )
             raise

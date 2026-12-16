@@ -14,6 +14,14 @@ pytest
 
 Configuration is by `SLM_*` environment variables (see `server/config.py`), e.g. `SLM_FLASH_ATTN=0`, `SLM_N_CTX=4096`, `SLM_ENGINE=mock`.
 
+`SLM_SCHEDULER` chooses how requests share the model:
+
+- `sequential` (the default): one request at a time, in arrival order. This is the Phase 1 engine and the baseline.
+- `static`: up to `SLM_MAX_SEQS` requests are decoded together, and the next batch is admitted only when every request of this one has finished.
+- `continuous`: requests join and leave the running batch at every decode step.
+
+`SLM_MAX_SEQS` (default 8) is the number of sequences decoded together under `static` and `continuous`. `SLM_N_CTX` stays the limit of one request, prompt and completion together.
+
 ```python
 from openai import OpenAI
 
