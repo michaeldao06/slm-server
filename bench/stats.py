@@ -144,7 +144,7 @@ def markdown_table(header: list[str], rows: list[list[str]]) -> str:
     return "\n".join([line(header), "|" + "|".join(["---"] + ["---:"] * (len(header) - 1)) + "|"] + [line(r) for r in rows])
 
 
-# Charts: static single-series SVGs on a white surface.
+# Charts: static SVGs on a white surface, one data series each.
 
 _FONT = "-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
 _TEXT = "#191919"
@@ -238,4 +238,75 @@ def sorted_curve_svg(title: str, subtitle: str, values: list[float], unit: str, 
             f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5" fill="{_SERIES}" stroke="#ffffff" stroke-width="2"/>',
             f'<text x="{x - 10:.1f}" y="{y - 10:.1f}" font-size="12" text-anchor="end" fill="{_TEXT}">p{p}: {value:.1f} {escape(unit)}</text>',
         ]
+    return _svg(width, height, title, subtitle, body)
+
+
+def line_chart_svg(
+    title: str,
+    subtitle: str,
+    points: list[tuple[float, float]],
+    x_label: str,
+    value_fmt: str,
+    reference: tuple[float, str] | None = None,
+) -> str:
+    """Values against a numeric x that grows by factors: x on a log scale
+    with a tick at every point, y linear from zero, a marker on every point
+    and a value label on the first and last.
+
+    `reference` is (slope, label): the dashed curve y = slope * x, which
+    bends upward on this x axis, cut off where it leaves the plot.
+    """
+    width, height = 640, 372
+    left, right, top, bottom = 56, 96, 76, 48
+    plot_w, plot_h = width - left - right, height - top - bottom
+    inset = 16  # keeps the first marker clear of the y-axis labels
+    x_min, x_max = min(x for x, _ in points), max(x for x, _ in points)
+    octaves = math.log2(x_max / x_min) or 1.0
+    ticks = _nice_ticks(max(y for _, y in points))
+    y_max = ticks[-1]
+
+    def px(x: float) -> float:
+        return left + inset + (plot_w - inset) * math.log2(x / x_min) / octaves
+
+    def py(y: float) -> float:
+        return top + plot_h * (1 - y / y_max)
+
+    body = []
+    for tick in ticks:
+        body += [
+            f'<line x1="{left}" y1="{py(tick):.1f}" x2="{width - right}" y2="{py(tick):.1f}" stroke="{_GRID}" stroke-width="1"/>',
+            f'<text x="{left - 8}" y="{py(tick) + 4:.1f}" font-size="11" text-anchor="end" fill="{_TEXT_SECONDARY}">{_tick_label(tick)}</text>',
+        ]
+    for x, _ in points:
+        body.append(
+            f'<text x="{px(x):.1f}" y="{height - bottom + 18}" font-size="11" text-anchor="middle" fill="{_TEXT_SECONDARY}">{_tick_label(x)}</text>'
+        )
+    body.append(
+        f'<text x="{left + plot_w / 2:.1f}" y="{height - 8}" font-size="11" text-anchor="middle" fill="{_TEXT_SECONDARY}">{escape(x_label)}</text>'
+    )
+    if reference:
+        slope, label = reference
+        x_end = min(x_max, y_max / slope)
+        if x_end < x_max:  # the curve leaves through the top: label it above the plot
+            anchor, label_x, label_y = "start", px(x_end) + 6, top - 6
+        else:  # it ends at the right edge: label it left of the end, where the curve is lower
+            anchor, label_x, label_y = "end", px(x_end) - 10, py(slope * x_end) - 8
+        curve = [x_min * (x_end / x_min) ** (i / 32) for i in range(33)]
+        dashed = " ".join(f"{px(x):.1f},{py(slope * x):.1f}" for x in curve)
+        body += [
+            f'<polyline points="{dashed}" fill="none" stroke="{_TEXT_SECONDARY}" stroke-width="1" stroke-dasharray="4 4"/>',
+            f'<text x="{label_x:.1f}" y="{label_y:.1f}" font-size="12" text-anchor="{anchor}" fill="{_TEXT_SECONDARY}">{escape(label)}</text>',
+        ]
+    path = " ".join(f"{px(x):.1f},{py(y):.1f}" for x, y in points)
+    body.append(
+        f'<polyline points="{path}" fill="none" stroke="{_SERIES}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>'
+    )
+    for x, y in points:
+        body.append(f'<circle cx="{px(x):.1f}" cy="{py(y):.1f}" r="5" fill="{_SERIES}" stroke="#ffffff" stroke-width="2"/>')
+    (x0, y0), (x1, y1) = points[0], points[-1]
+    first_label_y = min(py(y0) + 18, top + plot_h - 6)  # below the first point, but inside the plot
+    body += [
+        f'<text x="{px(x0) + 10:.1f}" y="{first_label_y:.1f}" font-size="12" fill="{_TEXT}">{value_fmt.format(y0)}</text>',
+        f'<text x="{px(x1) + 10:.1f}" y="{py(y1) + 4:.1f}" font-size="12" fill="{_TEXT}">{value_fmt.format(y1)}</text>',
+    ]
     return _svg(width, height, title, subtitle, body)

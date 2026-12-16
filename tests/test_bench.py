@@ -1,11 +1,18 @@
+import json
+import re
+import sys
+from dataclasses import replace
+
 import httpx
+import numpy as np
 import pytest
 
-from bench import stats
+from bench import batch_check, batch_sweep, stats
 from bench.loadgen import INSTRUCTION, WORDS, Scenario, plan, run_once
 from server.api import create_app
 from server.config import Config
-from server.engine import MockEngine
+from server.engine import BatchRun, BatchStep, MockEngine
+from server.scheduler import StepResult
 
 
 @pytest.fixture
@@ -154,3 +161,377 @@ def test_report_tables_and_charts_render():
     for svg in (bars, curve):
         assert svg.startswith("<svg ") and svg.rstrip().endswith("</svg>")
     assert "2.0 s" in bars and "p50: 2.5 s" in curve
+
+
+def test_line_chart_labels_the_ends_and_the_reference_curve():
+    cut_off = stats.line_chart_svg("T", "S", [(1, 30.0), (4, 90.0), (16, 100.0)], "x", "{:.0f} tok/s", (30.0, "ref"))
+    to_the_edge = stats.line_chart_svg("T", "S", [(1, 30.0), (16, 470.0)], "x", "{:.0f} tok/s", (30.0, "ref"))
+    assert (cut_off.count("<circle"), to_the_edge.count("<circle")) == (3, 2)  # a marker on every point
+    for svg in (cut_off, to_the_edge):
+        assert svg.startswith("<svg ") and svg.rstrip().endswith("</svg>")
+        assert svg.count(" tok/s</text>") == 2  # values on the first and last point only
+        assert "30 tok/s" in svg and "stroke-dasharray" in svg
+    # x is on a log scale: 1, 4 and 16 are evenly spaced
+    assert [float(cx) for cx in re.findall(r'<circle cx="([0-9.]+)"', cut_off)] == [72.0, 308.0, 544.0]
+    # y = 30x leaves a plot that tops out at 100 at x = 3.33. One that tops out at 600 it crosses to x = 16, y = 480,
+    # by way of x = 4, y = 120 at the middle of the axis: a curve, where a straight line would pass y = 255.
+    assert ' 277.0,76.0" fill="none" stroke="#666666"' in cut_off
+    assert " 308.0,274.4 " in to_the_edge and ' 544.0,125.6" fill="none" stroke="#666666"' in to_the_edge
+    assert 'text-anchor="start" fill="#666666">ref<' in cut_off  # above the plot, where the curve leaves it
+    assert 'text-anchor="end" fill="#666666">ref<' in to_the_edge
+    assert "stroke-dasharray" not in stats.line_chart_svg("T", "S", [(1, 30.0), (2, 50.0)], "x", "{:.0f}")
+    assert stats.line_chart_svg("T", "S", [(8, 30.0)], "x", "{:.0f}").count("<circle") == 1  # one point still draws
+
+
+def uneven_tokenizer(conversation: list[dict]) -> list[int]:
+    """Four tokens of template, then one per word and two per long word."""
+    return [0] * (4 + sum(1 + (len(word) > 5) for word in conversation[0]["content"].split()))
+
+
+def test_fixed_conversations_have_exactly_the_asked_length_and_distinct_openers():
+    conversations = batch_sweep.fixed_conversations(uneven_tokenizer, 16, prompt_tokens=96)
+    assert [len(uneven_tokenizer(c)) for c in conversations] == [96] * 16
+    assert len({c[0]["content"].split()[0] for c in conversations}) == 16
+    assert all(c[0]["content"].endswith(INSTRUCTION) for c in conversations)
+    assert conversations == batch_sweep.fixed_conversations(uneven_tokenizer, 16, prompt_tokens=96)
+    with pytest.raises(ValueError):
+        batch_sweep.fixed_conversations(uneven_tokenizer, 2, prompt_tokens=len(INSTRUCTION.split()))
+
+
+def static_run(batch_size: int, decode_steps: int, reasons: list[str] | None = None) -> BatchRun:
+    """A static batch as generate_static() reports it: one prefill step, then
+    decode steps of 100 ms + 10 ms of sampling, then the step that retires it."""
+    ids = tuple((i, i) for i in range(batch_size))
+    steps = [BatchStep(StepResult(1, (), ids, ids, ()), 64 * batch_size, 0.5, 0.01)]
+    steps += [BatchStep(StepResult(n + 2, (), (), ids, ()), batch_size, 0.1, 0.01) for n in range(decode_steps)]
+    steps.append(BatchStep(StepResult(decode_steps + 2, ids, (), (), ()), 0, 0.0, 0.0))
+    return BatchRun([[1] * (decode_steps + 1)] * batch_size, reasons or ["length"] * batch_size, steps)
+
+
+def test_measure_reports_decode_steps_apart_from_prefill(monkeypatch):
+    calls = []
+
+    def fake_generate(llm, prompts, max_new, batch_size):
+        calls.append((prompts, max_new, batch_size))
+        return static_run(batch_size, decode_steps=max_new[0] - 1)
+
+    monkeypatch.setattr(batch_sweep, "generate_static", fake_generate)
+    prompts = [[i] * 64 for i in range(16)]
+    record = batch_sweep.measure(None, prompts, max_new=5, batch_size=4)
+    assert calls == [(prompts[:4], [5, 5, 5, 5], 4)]
+    assert (record["decode_steps"], record["decode_tokens"], record["prefill_tokens"]) == (4, 16, 256)
+    assert record["tok_s"] == pytest.approx(16 / 0.44)
+    assert record["step_ms"] == pytest.approx(110) and record["sample_ms"] == pytest.approx(10)
+    assert record["prefill_s"] == pytest.approx(0.51)
+    assert record["valid"]
+
+    monkeypatch.setattr(batch_sweep, "generate_static", lambda *a: static_run(2, 4, reasons=["length", "stop"]))
+    assert not batch_sweep.measure(None, prompts, max_new=5, batch_size=2)["valid"]
+
+
+def sweep_record(batch_size: int, tok_s: float, round_number: int = 1) -> dict:
+    return {
+        "round": round_number,
+        "batch_size": batch_size,
+        "valid": True,
+        "prefill_tokens": 64 * batch_size,
+        "prefill_s": 0.5,
+        "tok_s": tok_s,
+        "step_ms": 1000 * batch_size / tok_s,
+        "step_ms_p95": 1100 * batch_size / tok_s,
+        "sample_ms": 0.2 * batch_size,
+    }
+
+
+def test_sweep_summary_takes_medians_and_compares_with_linear_scaling():
+    rounds = [(30, 100), (37, 96), (32, 113)]  # tok/s at batch sizes 1 and 4
+    records = [sweep_record(b, v, r) for r, row in enumerate(rounds, 1) for b, v in zip((1, 4), row)]
+    one, four = batch_sweep.summarize(records)
+    assert (one["tok_s"], one["tok_s_min"], one["tok_s_max"], one["runs"]) == (32, 30, 37, 3)
+    assert (one["speedup"], one["of_linear"], one["seq_tok_s"]) == (1.0, 1.0, 32)
+    assert (four["tok_s"], four["speedup"], four["of_linear"], four["seq_tok_s"]) == (100, 3.125, 0.78125, 25)
+    assert four["step_ms"] == pytest.approx(40) and four["prefill_tok_s"] == pytest.approx(512)
+
+    meta = dict(
+        note="", date="d", model="m", n_ctx=4096, n_ctx_seq=256, n_seq_max=16, kv_unified=False, flash_attn=True,
+        n_batch=512, platform="p", python="3", power="Battery Power", battery_start=80, battery_end=78, commit="c",
+        batch_sizes=[1, 4], prompt_tokens=64, max_new=128, runs=3, warmup_tokens=8,
+    )  # fmt: skip
+    report = batch_sweep.report_markdown("T", meta, [one, four], records, "t.throughput.svg")
+    assert "power: Battery Power, battery 80% at the start and 78% at the end\n" in report
+    no_battery = batch_sweep.report_markdown("T", {**meta, "battery_start": None}, [one, four], records, "t.svg")
+    assert "power: Battery Power\n" in no_battery
+    assert "| 4 | 100.0 | 96.0 | 113.0 | 3.12x | 78% | 25.0 | 40.0 | 0.80 | 512 |" in report
+    assert "![Decode throughput by batch size](t.throughput.svg)" in report
+    assert "did not keep the fixed shape" not in report
+    assert "1 of 6 runs did not keep the fixed shape" in batch_sweep.report_markdown(
+        "T", meta, [one, four], [{**records[0], "valid": False}] + records[1:], "t.throughput.svg"
+    )
+    chart = batch_sweep.chart_svg(meta, [one, four])
+    assert "32 tok/s" in chart and "100 tok/s" in chart and "linear scaling" in chart
+    assert ">batch size (sequences decoded together), log scale<" in chart
+
+
+class ToyLlama:
+    """Stands in for BatchedLlama in the sweep: every sequence generates token 1 for ever."""
+
+    def __init__(self, config, n_seq_max, kv_unified=False):
+        self.n_seq_max = n_seq_max
+        self.n_ctx, self.n_ctx_seq = config.n_ctx, config.n_ctx // n_seq_max
+
+    def load(self):
+        pass
+
+    def close(self):
+        pass
+
+    def tokenize(self, conversation):
+        return uneven_tokenizer(conversation)
+
+    def decode(self, feed):
+        return {slot: np.array([0.0, 1.0]) for slot in feed}
+
+    def clear(self, slot):
+        pass
+
+    def is_eog(self, token):
+        return False
+
+
+def test_sweep_runs_end_to_end_and_never_overwrites_results(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(batch_sweep, "BatchedLlama", ToyLlama)
+    monkeypatch.setattr(batch_sweep, "RESULTS_DIR", tmp_path)
+    environment = dict(date="d", platform="p", python="3", power="AC", commit="c")
+    monkeypatch.setattr(batch_sweep, "environment", lambda: environment)
+    monkeypatch.setattr(
+        sys, "argv", ["batch_sweep", "--batch-sizes", "4", "1", "2", "--max-new", "6", "--runs", "2", "--out", "toy"]
+    )
+    measured = []
+    measure = batch_sweep.measure
+
+    def recording_measure(llm, prompts, max_new, batch_size):
+        measured.append((max_new, batch_size))
+        return measure(llm, prompts, max_new, batch_size)
+
+    def falling_battery():
+        measured.append("battery")
+        return 91 - measured.count("battery")
+
+    monkeypatch.setattr(batch_sweep, "measure", recording_measure)
+    monkeypatch.setattr(batch_sweep, "battery_percent", falling_battery)
+    assert batch_sweep.main() == 0
+    warmup = [(batch_sweep.WARMUP_TOKENS, size) for size in (1, 2, 4)]
+    # the battery is read before the first run and after the last; one short untimed run per size, then round-robin
+    assert measured == ["battery"] + warmup + [(6, 1), (6, 2), (6, 4)] * 2 + ["battery"]
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert (result["meta"]["battery_start"], result["meta"]["battery_end"]) == (90, 89)
+    assert "battery 90% at the start and 89% at the end" in (tmp_path / "toy.md").read_text()
+    assert [(r["round"], r["batch_size"]) for r in result["runs"]] == [(1, 1), (1, 2), (1, 4), (2, 1), (2, 2), (2, 4)]
+    for run in result["runs"]:
+        assert run["valid"] and run["prefill_tokens"] == 64 * run["batch_size"]
+        assert (run["decode_steps"], run["decode_tokens"]) == (5, 5 * run["batch_size"])
+    assert [row["batch_size"] for row in result["summary"]] == [1, 2, 4]
+    assert (result["meta"]["n_ctx"], result["meta"]["n_ctx_seq"], result["meta"]["n_seq_max"]) == (1024, 256, 4)
+    assert "| 4 |" in (tmp_path / "toy.md").read_text()
+    assert (tmp_path / "toy.throughput.svg").read_text().startswith("<svg ")
+
+    assert batch_sweep.main() == 2
+    assert "refusing to overwrite" in capsys.readouterr().err
+
+
+def test_batch_check_follows_a_sequence_until_it_picks_another_token():
+    rng = np.random.default_rng(0)
+    solo_rows = [rng.permutation(12).astype(np.float32) for _ in range(3)]  # logits 0..11, so every margin is 1
+    solo_steps = [[batch_check.top_k(row) for row in solo_rows]]
+    ids, values = solo_steps[0][0]
+    assert list(values) == [11, 10, 9, 8, 7, 6, 5, 4] and list(solo_rows[0][ids]) == list(values)
+
+    on_logits, shifts, forks = batch_check.follow(solo_steps)
+    on_logits(0, solo_rows[0] + np.float32(0.25))  # same winner, logits moved
+    overtaken = solo_rows[1].copy()
+    overtaken[np.argsort(overtaken)[-2]] += 1.5  # the runner-up wins
+    on_logits(0, overtaken)
+    on_logits(0, solo_rows[2] + 5)  # after the fork nothing is compared
+    assert shifts == [[0.25]]
+    assert forks == {0: batch_check.Fork(prompt=0, at=1, margin=1.0, shift=1.5, rank=2, other=None)}
+
+    on_logits, shifts, forks = batch_check.follow(solo_steps)
+    outsider = solo_rows[0].copy()
+    outsider[np.argmin(outsider)] = 50  # a token the solo run did not have in its top K
+    on_logits(0, outsider)
+    assert forks[0].rank is None and forks[0].at == 0 and shifts == [[]]
+
+
+def test_batch_check_measures_a_fork_against_the_other_prompts_too():
+    rising, falling = np.arange(12, dtype=np.float32), np.arange(12, dtype=np.float32)[::-1].copy()
+    later = np.roll(rising, 3)
+    solo_steps = [[batch_check.top_k(rising), batch_check.top_k(later)], [batch_check.top_k(falling)]]
+
+    on_logits, shifts, forks = batch_check.follow(solo_steps)
+    on_logits(0, falling)  # sequence 0 is handed the logits of prompt 1
+    assert forks[0] == batch_check.Fork(prompt=0, at=0, margin=1.0, shift=11.0, rank=None, other=0.0)
+    assert batch_check.verdict(forks[0], 0.0) == "BUG? logits of another prompt"
+
+    on_logits, shifts, forks = batch_check.follow(solo_steps)
+    on_logits(0, rising)
+    overtaken = later.copy()
+    overtaken[np.argsort(overtaken)[-2]] += 1.5
+    on_logits(0, overtaken)  # a fork at a step that prompt 1's solo run never reached
+    assert (forks[0].at, forks[0].other) == (1, None)
+
+    on_logits, shifts, forks = batch_check.follow(solo_steps)
+    near_tie = falling.copy()
+    near_tie[1] += 1.25  # prompt 1's runner-up overtakes; prompt 0's solo run is far from this row
+    on_logits(1, near_tie)
+    assert forks[1] == batch_check.Fork(prompt=1, at=0, margin=1.0, shift=1.25, rank=2, other=11.0)
+
+
+def test_batch_check_verdict_and_common_prefix():
+    assert batch_check.common_prefix([1, 2, 3], [1, 2, 4]) == 2
+    assert batch_check.common_prefix([1, 2], [1, 2, 3]) == 2
+    assert batch_check.common_prefix([], [1]) == 0
+
+    fork = batch_check.Fork(prompt=0, at=24, margin=0.01, shift=0.03, rank=2, other=4.2)
+    assert batch_check.verdict(fork, 0.09) == "float drift"
+    assert batch_check.verdict(replace(fork, other=None), 0.09) == "float drift"
+    assert batch_check.verdict(replace(fork, other=0.03), 0.09) == "float drift"  # no closer to another prompt
+    assert batch_check.verdict(replace(fork, other=0.02), 0.09) == "BUG? logits of another prompt"
+    assert batch_check.verdict(fork, batch_check.DRIFT_LIMIT) == "BUG? logits far from solo"
+    assert batch_check.verdict(replace(fork, shift=3.0), 0.09) == "BUG? logits far from solo"
+    assert batch_check.verdict(replace(fork, shift=3.0, other=2.0), 0.09) == "BUG? logits far from solo"  # from both
+    assert batch_check.verdict(replace(fork, shift=3.0, other=0.2), 0.09) == "BUG? logits of another prompt"
+    assert batch_check.verdict(replace(fork, rank=None), 0.09) == "BUG? logits far from solo"
+
+
+def test_battery_percent_reads_the_charge_from_pmset(monkeypatch):
+    on_battery = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=21626979)\t97%; discharging; 9:41 remaining"
+    for text, expected in [(on_battery, 97), ("Now drawing from 'AC Power'", None), ("", None)]:
+        monkeypatch.setattr(batch_sweep, "_command", lambda *args, text=text: text)
+        assert batch_sweep.battery_percent() == expected
+
+
+class ToyCheckLlama:
+    """Stands in for BatchedLlama in the check. A sequence's logits are a
+    function of the tokens it holds. `fault` changes what sequences get when
+    they are decoded together: "rotated" shifts every row by one token (garbage),
+    "swapped" hands every sequence its neighbour's row (a seq id mix-up), and
+    "nudged" lets the runner-up overtake wherever the two leaders are within
+    0.3 of each other (what float drift does at a near-tie)."""
+
+    fault = None
+
+    def __init__(self, config, n_seq_max, kv_unified=False):
+        self.n_seq_max = n_seq_max
+        self.n_ctx, self.n_ctx_seq = config.n_ctx, config.n_ctx // n_seq_max
+        self.held = [[] for _ in range(n_seq_max)]
+
+    def load(self):
+        pass
+
+    def close(self):
+        pass
+
+    def tokenize(self, conversation):
+        return [len(word) for word in conversation[0]["content"].split()]
+
+    def detokenize(self, tokens):
+        return " ".join(map(str, tokens))
+
+    def decode(self, feed):
+        rows = {}
+        for slot, tokens in feed.items():
+            held = self.held[slot] = self.held[slot] + list(tokens)
+            seed = sum((k + 1) * token for k, token in enumerate(held))
+            rows[slot] = (5 * np.random.default_rng(seed).normal(size=32)).astype(np.float32)
+        if len(feed) == 1 or self.fault is None:
+            return rows
+        if self.fault == "rotated":
+            return {slot: np.roll(row, 1) for slot, row in rows.items()}
+        if self.fault == "swapped":
+            slots = list(rows)
+            return {slot: rows[slots[(n + 1) % len(slots)]] for n, slot in enumerate(slots)}
+        for row in rows.values():
+            second, first = np.argsort(row)[-2:]
+            if row[first] - row[second] < 0.3:
+                row[second] += 0.3
+        return rows
+
+    def clear(self, slot):
+        self.held[slot] = []
+
+    def is_eog(self, token):
+        return token == 0
+
+
+def check_summary(out: str, prompts: int = 16) -> list[tuple[int, ...]]:
+    """(batch size, sequences identical to solo, sequences forked) for every row of the check's summary table."""
+    return [tuple(map(int, row)) for row in re.findall(rf"^(\d+) +(\d+) of {prompts} +(\d+) ", out, re.M)]
+
+
+def test_batch_check_passes_a_consistent_model_and_reports_garbage(monkeypatch, capsys):
+    monkeypatch.setattr(batch_check, "BatchedLlama", ToyCheckLlama)
+    monkeypatch.setattr(sys, "argv", ["batch_check", "--batch-sizes", "2", "4", "--max-new", "12"])
+    assert batch_check.main() == 0
+    out = capsys.readouterr().out
+    assert check_summary(out) == [(2, 16, 0), (4, 16, 0)] and "BUG?" not in out
+    assert out.count(" 11 of 16 ") == 2  # at both sizes the same 11 sequences ran to the token limit as alone
+    assert "no forks that float drift does not explain" in out
+
+    monkeypatch.setattr(ToyCheckLlama, "fault", "rotated")
+    assert batch_check.main() == 1
+    out = capsys.readouterr().out
+    assert check_summary(out) == [(2, 0, 16), (4, 0, 16)]  # every sequence forks at its first token
+    assert out.count("BUG?") == 32 and "float drift  " not in out
+    assert "32 forks that float drift does not explain" in out
+
+
+def test_batch_check_tells_a_seq_id_mix_up_from_flips_at_near_ties(monkeypatch, capsys):
+    monkeypatch.setattr(batch_check, "BatchedLlama", ToyCheckLlama)
+    monkeypatch.setattr(sys, "argv", ["batch_check", "--batch-sizes", "2", "4", "--max-new", "12"])
+    monkeypatch.setattr(ToyCheckLlama, "fault", "swapped")
+    assert batch_check.main() == 1
+    out = capsys.readouterr().out
+    assert check_summary(out) == [(2, 0, 16), (4, 0, 16)]
+    # all but one fork land on a row that is exactly another prompt's solo row; that one comes after the
+    # neighbour had itself left its solo run, and is far from every solo run
+    assert out.count("BUG? logits of another prompt") == 31 and out.count("BUG? logits far from solo") == 1
+
+    monkeypatch.setattr(ToyCheckLlama, "fault", "nudged")
+    assert batch_check.main() == 0
+    out = capsys.readouterr().out
+    assert check_summary(out) == [(2, 7, 9), (4, 7, 9)]
+    assert out.count("  float drift") == 18 and "BUG?" not in out  # every fork: shift 0.3, the solo runner-up picked
+    others = re.findall(r" 0\.3000 +0\.0000 +(\d+\.\d{4}) +2 ", out)  # shift, shift before, other prompt, rank
+    assert len(others) == 18 and min(map(float, others)) > 5  # and nowhere near any other prompt's solo run
+    assert "no forks that float drift does not explain" in out
+
+
+def test_batch_check_stops_if_the_tokens_disagree_with_the_logits_it_followed(monkeypatch):
+    monkeypatch.setattr(batch_check, "BatchedLlama", ToyCheckLlama)
+    monkeypatch.setattr(sys, "argv", ["batch_check", "--batch-sizes", "2", "--max-new", "12"])
+    generate_static = batch_check.generate_static
+
+    def credited_to_the_wrong_prompt(llm, prompts, max_new, batch_size, on_logits=None):
+        run = generate_static(llm, prompts, max_new, batch_size, on_logits=on_logits)
+        if batch_size > 1:
+            run.outputs[0], run.outputs[2] = run.outputs[2], run.outputs[0]
+        return run
+
+    monkeypatch.setattr(batch_check, "generate_static", credited_to_the_wrong_prompt)
+    with pytest.raises(RuntimeError, match="tokens differ at 0 but the logits say None"):
+        batch_check.main()
+
+
+def test_batch_check_takes_the_sweep_prompts_and_refuses_batches_it_cannot_fill(monkeypatch, capsys):
+    monkeypatch.setattr(batch_check, "BatchedLlama", ToyCheckLlama)
+    argv = ["batch_check", "--sweep-prompts", "4", "--batch-sizes", "2", "4", "--max-new", "12"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert batch_check.main() == 0
+    out = capsys.readouterr().out
+    assert "4 prompts of 64-64 tokens" in out and check_summary(out, prompts=4) == [(2, 4, 0), (4, 4, 0)]
+
+    for arguments in (["--batch-sizes", "32"], ["--sweep-prompts", "4", "--batch-sizes", "8"]):
+        monkeypatch.setattr(sys, "argv", ["batch_check", *arguments])
+        with pytest.raises(SystemExit):
+            batch_check.main()
+        assert "cannot be filled" in capsys.readouterr().err

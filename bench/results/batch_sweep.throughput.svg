@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 372" width="640" height="372" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Decode throughput by batch size">
+<rect width="640" height="372" fill="#ffffff"/>
+<text x="16" y="26" font-size="14" font-weight="600" fill="#191919">Decode throughput by batch size</text>
+<text x="16" y="44" font-size="12" fill="#666666">phi-4-mini-q4km: aggregate tok/s, median of 3 runs; 64-token prompts, 128 new tokens each</text>
+<line x1="56" y1="324.0" x2="544" y2="324.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="328.0" font-size="11" text-anchor="end" fill="#666666">0</text>
+<line x1="56" y1="262.0" x2="544" y2="262.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="266.0" font-size="11" text-anchor="end" fill="#666666">100</text>
+<line x1="56" y1="200.0" x2="544" y2="200.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="204.0" font-size="11" text-anchor="end" fill="#666666">200</text>
+<line x1="56" y1="138.0" x2="544" y2="138.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="142.0" font-size="11" text-anchor="end" fill="#666666">300</text>
+<line x1="56" y1="76.0" x2="544" y2="76.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="80.0" font-size="11" text-anchor="end" fill="#666666">400</text>
+<text x="72.0" y="342" font-size="11" text-anchor="middle" fill="#666666">1</text>
+<text x="150.7" y="342" font-size="11" text-anchor="middle" fill="#666666">2</text>
+<text x="229.3" y="342" font-size="11" text-anchor="middle" fill="#666666">4</text>
+<text x="308.0" y="342" font-size="11" text-anchor="middle" fill="#666666">8</text>
+<text x="386.7" y="342" font-size="11" text-anchor="middle" fill="#666666">16</text>
+<text x="465.3" y="342" font-size="11" text-anchor="middle" fill="#666666">32</text>
+<text x="544.0" y="342" font-size="11" text-anchor="middle" fill="#666666">64</text>
+<text x="300.0" y="364" font-size="11" text-anchor="middle" fill="#666666">batch size (sequences decoded together), log scale</text>
+<polyline points="72.0,294.2 79.5,292.2 87.0,290.0 94.6,287.7 102.1,285.2 109.6,282.6 117.1,279.7 124.6,276.7 132.2,273.4 139.7,270.0 147.2,266.3 154.7,262.3 162.2,258.1 169.8,253.6 177.3,248.8 184.8,243.6 192.3,238.1 199.8,232.2 207.4,225.9 214.9,219.2 222.4,212.0 229.9,204.4 237.4,196.2 245.0,187.4 252.5,178.0 260.0,168.0 267.5,157.4 275.0,145.9 282.6,133.7 290.1,120.7 297.6,106.8 305.1,91.9 312.6,76.0" fill="none" stroke="#666666" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="318.6" y="70.0" font-size="12" text-anchor="start" fill="#666666">linear scaling</text>
+<polyline points="72.0,294.2 150.7,283.5 229.3,287.8 308.0,287.0 386.7,205.2 465.3,109.8 544.0,88.4" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="72.0" cy="294.2" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="150.7" cy="283.5" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="229.3" cy="287.8" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="308.0" cy="287.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="386.7" cy="205.2" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="465.3" cy="109.8" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="544.0" cy="88.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="82.0" y="312.2" font-size="12" fill="#191919">48 tok/s</text>
+<text x="554.0" y="92.4" font-size="12" fill="#191919">380 tok/s</text>
+</svg>

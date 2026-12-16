@@ -144,3 +144,162 @@ Decided after reviewing the Phase 3 comparison: `flash_attn` now defaults to on 
 From here on, the sequential baseline that Phase 5 is compared against is the flash_attn-on run in `bench/results/flash_attn.md`: 31.5 tok/s aggregate, TTFT p50 31.7 s. The flash_attn-off numbers in `bench/results/baseline.md` (28.9 tok/s, TTFT p50 34.6 s) stay as the historical record.
 
 Phase 0 and both single-stream re-checks above were measured with flash_attn off, so they are not directly comparable to runs made with the new default. The flash_attn open questions in the entry above (interleaved runs, effect on prefill) are still open.
+
+## 2026-12-15 — Phase 4: does a sequence generate the same tokens in a batch as alone?
+
+Measured before the batch-size sweep, and before any throughput number for the batched path exists. `python -m bench.batch_check` on Phi-4-mini Q4_K_M: one context of n_ctx 4096 split into 16 sequences of 256 cells (llama.cpp's default per-sequence KV streams, `kv_unified` off), flash_attn on, greedy sampling. 16 prompts of 10–22 tokens, up to 200 new tokens each; long answers alternate with short ones, so the sequences of a batch finish at different steps. Alone, the prompts produce 1,736 tokens: 10 end on their own after 7–172 tokens, 6 run to the limit. Each prompt is then generated again in static batches of 2, 4, 8 and 16 and followed against its solo run step by step. "Shift" is the largest |batched − solo| over the solo run's top 8 logits at a step, taken over every step up to a sequence's fork.
+
+| batch size | identical to solo | forked | first fork | shift, median | shift, p99 | shift, max |
+|---|---|---|---|---|---|---|
+| 2 | 16 of 16 | 0 | | 0.0017 | 0.0231 | 0.0585 |
+| 4 | 16 of 16 | 0 | | 0.0067 | 0.0773 | 0.2617 |
+| 8 | 15 of 16 | 1 | token 24 | 0.0081 | 0.0870 | 0.2617 |
+| 16 | 15 of 16 | 1 | token 24 | 0.0091 | 0.0878 | 0.2541 |
+
+The fork is the same one at 8 and 16: the suspension-bridge prompt at token index 24 of 172. There the solo run's top two tokens were 0.0109 logits apart, the batched logits had moved by 0.03, and the batch picked the solo runner-up. Solo goes on " are anchored at both ends", the batch " run from one tower to". Both continue as normal text.
+
+Verdict: floating-point drift, not a seq id or KV mix-up.
+
+- Control: the same comparison made against the wrong prompt's solo run gives a shift of 28.6 at the median and never under 3.66 (449 steps). The batched runs never pass 0.27. A sequence reading another sequence's cells, or logits handed to the wrong sequence, would show at the control's scale from the first step.
+- No batched output follows another prompt's solo output.
+- The solo runs' top token leads the runner-up by 1.83 logits at the median and by under 0.034 in 1% of steps, so a shift of a few hundredths can only flip a rare near-tie. 62 of the 64 batched sequences match their solo run to the token.
+- Generating the prompts alone a second time reproduces the first run bit for bit (shift 0.0), so the shift comes from the batch shape and not from run-to-run noise.
+
+Where the shift comes from was not isolated. Two observations fit kernel selection by batch shape. In this llama.cpp build the Metal backend picks its matmul kernel by the number of tokens in a pass (`ggml-metal-ops.cpp`): for K-quant weights, the matrix-vector kernel for 1–3 tokens, a small-batch kernel for 4–8, the matrix-matrix kernel above 8. And the shift follows that: at batch size 2 its median over the first 25 steps is 0.0000 and 9 of the 16 sequences have a largest shift of 0.000, while at 4 and 16 the median is about 0.03 over the first 25 steps, when most of the batch is still running, and 0.005–0.013 after that, when mostly the long answers are left.
+
+Related checks, same day:
+
+- One sequence at a time, the batched path reproduces the sequential `LlamaEngine` on all 16 prompts: same text, same prompt and completion token counts, same finish reasons. So the solo runs above stand for the existing engine.
+- On the test model (Qwen3-0.6B Q8_0, same context shape, 60 tokens) the same check finds one fork at batch sizes 2 and 4 (margin 0.0004, runner-up picked) and none at 8 and 16, with shifts up to 0.04. The tests in `tests/test_batching.py` compare batched and solo tokens exactly at batch sizes 2–4; that holds on this machine for those prompts and is not something llama.cpp guarantees.
+- The sweep's inputs: 16 prompts of exactly 64 tokens that share only the chat template's first token; at batch sizes 1 and 16 every one of them generates the full 128 tokens.
+
+Not measured: anything about speed. With per-sequence KV streams llama.cpp computes sequences in one pass only if their seq ids are consecutive (`split_equal` in `llama-batch.cpp`), so in this check, where the long answers sit in every other slot, the survivors are computed one by one once the short answers end. What that costs is a Phase 5 question.
+
+Open questions:
+
+- [ ] Same check with `--kv-unified` on Phi-4-mini (run on the test model only, inside the test suite, where a batch of 4 matched solo exactly).
+- [ ] Which operation produces the shift at batch sizes 4 and up: the small-batch and matrix-matrix kernels, as the pattern suggests, or something else?
+
+## 2026-12-16 — Phase 4 predictions: decode throughput by batch size (written before the sweep)
+
+Recorded before `bench/batch_sweep.py` has been run on a real model in any form. Workload: Phi-4-mini Q4_K_M, static batches of 1, 2, 4, 8, 16, 32 and 64 sequences (extended past 16 at Michael's request, to find the plateau), 64-token prompts, 128 new tokens each, greedy, flash_attn on. Predicted: aggregate decode tok/s, median of 3 runs.
+
+**Michael's prediction**, in his words:
+
+> From the bandwidth + per-token compute model, step ≈ 22 ms + (B−1)×1.5 ms: batch 1 ≈ 45, 2 ≈ 85, 4 ≈ 150, 8 ≈ 245, 16 ≈ 360, 32 ≈ 470, 64 ≈ 550 tok/s. Near-linear to 4, bending by 8, still rising at 16, flattening toward ~650 tok/s (the model's ceiling: one token per 1.5 ms of compute).
+
+**Claude's prediction**, copied verbatim from the scratch file it was written to on 2026-12-15, before Michael's was given:
+
+```text
+Claude's prediction for the Phase 4 batch-size sweep.
+Written 2026-12-15, before the sweep and before the user's prediction was given.
+Not shown to the user until they have given theirs.
+
+Workload: Phi-4-mini Q4_K_M, static batches, 64-token prompts, 128 new tokens,
+flash_attn on, per-sequence KV streams, aggregate decode tok/s.
+
+Not blind. Priors I have:
+- Single-stream decode behind short prompts was ~46 tok/s in Phase 3 (flash_attn on).
+- Prefill was 403 tok/s at ~52 tokens and ~530 tok/s at ~500 tokens (flash_attn off).
+- From the Metal backend source: for K-quant weights the matmul kernel is the
+  matrix-vector one for 1-3 tokens per pass, a small-batch kernel (4 columns per
+  pass over the weights) for 4-8, and the matrix-matrix kernel above 8.
+- No throughput number for the batched path. The correctness check's wall time
+  says nothing: its batches degenerate to one-by-one passes after the short
+  answers end.
+
+| batch size | predicted aggregate tok/s | band | speedup |
+|---|---|---|---|
+| 1 | 46 | 44-48 | 1.0x |
+| 2 | 55 | 46-65 | 1.0-1.4x |
+| 4 | 140 | 110-165 | 2.4-3.6x |
+| 8 | 160 | 125-200 | 2.7-4.3x |
+| 16 | 250 | 190-300 | 4.1-6.5x |
+
+Shape: not a smooth curve. Little gain from 1 to 2 (same matrix-vector kernel,
+the weights are walked once per column). A jump at 4 (small-batch kernel, one
+pass over the weights for four columns). A shelf from 4 to 8 (8 columns are two
+groups of four). Another jump at 16 (matrix-matrix kernel).
+
+Plateau: not reached by 16. The ceiling should be about the prefill rate,
+~500 tok/s, and would need batch sizes of 32 and up to show. If that is right,
+the chart will not show a plateau and the phase gate needs a larger batch size.
+
+What would prove me wrong: 2 scaling near 2x; 8 clearly above 4 in proportion
+(more than 1.6x of it); 16 below 8.
+```
+
+It was written when the sweep stopped at batch size 16, so it has no numbers for 32 and 64; all it says about them is the ceiling of about 500 tok/s. Nothing was added to it after Michael's numbers were seen.
+
+## 2026-12-16 — Phase 4: batched vs. alone on the sweep's own prompts, up to 64 sequences
+
+Run before the sweep, untimed, on battery. `python -m bench.batch_check --sweep-prompts 64 --batch-sizes 2 4 8 16 32 64 --max-new 128` on Phi-4-mini Q4_K_M: the 64 prompts the sweep uses (exactly 64 tokens each: different random words, then the same instruction to write a long story), in the sweep's context (n_ctx 16384 as 64 sequences of 256 cells, per-sequence KV streams, flash_attn on), greedy. Alone, all 64 run to the 128-token limit, 8,192 tokens. Each is then generated again in static batches of every size and followed against its solo run as on 12-15; the first batch at size B is exactly the sweep's run at B.
+
+| batch size | identical to solo | forked | earliest fork | ran to the limit | shift, median | shift, p99 | shift, max |
+|---|---|---|---|---|---|---|---|
+| 2 | 64 of 64 | 0 | | 64 of 64 | 0.0000 | 0.0000 | 0.0000 |
+| 4 | 43 of 64 | 21 | token 1 | 64 of 64 | 0.0306 | 0.0979 | 0.2201 |
+| 8 | 43 of 64 | 21 | token 1 | 64 of 64 | 0.0306 | 0.0979 | 0.2201 |
+| 16 | 40 of 64 | 24 | token 1 | 64 of 64 | 0.0319 | 0.1007 | 0.2491 |
+| 32 | 40 of 64 | 24 | token 1 | 64 of 64 | 0.0319 | 0.1007 | 0.2491 |
+| 64 | 40 of 64 | 24 | token 1 | 64 of 64 | 0.0319 | 0.1007 | 0.2491 |
+
+Verdict: floating-point drift at every size up to 64, no seq id or KV mix-up.
+
+- All 114 forks are near-ties. The solo run's top two tokens were 0.002–0.032 logits apart, the batched logits had moved by 0.012–0.066 there, and the batch picked the solo runner-up every time. For scale, the solo margin is 1.29 at the median and under 0.019 in 1% of the 8,192 steps.
+- At each fork the batched logits were also measured against every other prompt's solo run at that step. The nearest other prompt is 0.76–19.6 away, at least 27 times farther than the sequence's own solo run. A sequence computing another sequence's context would be the other way round.
+- Before their forks the batched logits never pass 0.25 from solo. The control (each solo run against the previous prompt's) is 21.1 at the median and never under 0.50 over 8,064 steps. These prompts resemble each other far more than the 12-15 questions did (control never under 3.66 there), which is why the comparison per fork is the stronger evidence here.
+- Every sequence still generates 128 tokens at every size, so the sweep's runs keep their fixed shape.
+
+A third of the sequences fork (21 of 64 at sizes 4 and 8, 24 of 64 from 16 up), against 1 in 16 on 12-15. These are stories, where two continuations are often almost equally likely, and every sequence passes 128 such steps. Forks come between token 1 and token 125; the median fork is at token 53 at sizes 4 and 8 and at token 51 from 16 up. Two prompts fork at their second token: " a quaint village nestled between" alone, " the heart of a bustling" in a batch, at margins of 0.006 and 0.002. So with this model, greedy decoding in a batch of 4 or more reproduces the solo text of a long generation only up to its first near-tie. Anything that compares outputs across batch sizes has to allow for that.
+
+Three results, not six. Batch size 2 matches solo to four decimals at every step. 4 and 8 have the same 21 forks and the same shifts as each other; 16, 32 and 64 the same 24 forks and shifts as each other (20 forks are common to both groups, 1 is only in the first, 4 only in the second). Those are the three kernel classes the Metal backend picks from for K-quant weights (1–3 tokens in a pass, 4–8, more than 8; 12-15 entry). The logits depend on the kernel class of a pass and not on the batch size within a class. That is the 12-15 open question answered as far as this evidence goes; no kernel was swapped out to test it directly. Not explained: on 12-15 batch size 2 showed shifts of up to 0.06, here none. The prompts there had different lengths, and llama.cpp splits a batch of unequal prompts into passes of equal length per sequence, so prefill ran in passes of other sizes than alone. That is a guess, not a test.
+
+A correction to the check, made between two runs of it. The first run (same command) exited 1: it labelled 10 of these forks, prompts 8 and 13 at the five sizes from 4 up, "BUG? follows another prompt". The rule was on tokens: a batched output that shares more leading tokens with another prompt's solo output than its own fork position. These prompts share stock openings (many solo outputs begin "In the heart of a bustling ..."), and those two sequences flip at their second token into exactly that opening. On logits they look like every other fork: 0.02–0.04 from their own solo run at the fork and under 0.01 before it, against 1.62 and 0.76 from the nearest other prompt. The token rule was replaced with the comparison in the second bullet (`verdict` in `bench/batch_check.py`). Its tests give the check a simulated seq id swap, which it reports, and simulated flips at near-ties, which it passes. The second run is the table above. Forks, margins and shifts are the same in both runs; only the verdicts differ.
+
+Limits:
+
+- After a fork a sequence has another history than its solo run and is not compared further. The 40–43 unforked sequences per size are checked for all 128 steps, the 21–24 forked ones up to their fork.
+- Every batch stays full here. Gaps between the seq ids still running were covered on 12-15, at up to 16 sequences.
+- `--kv-unified` is still unchecked on Phi-4-mini.
+
+## 2026-12-16 — Phase 4: throughput by batch size, measured, against both predictions
+
+`python -m bench.batch_sweep --batch-sizes 1 2 4 8 16 32 64 --out batch_sweep`; the full table, the per-run records and the chart are in `bench/results/batch_sweep.md`. Phi-4-mini Q4_K_M, one context of 64 sequences of 256 cells, per-sequence KV streams, flash_attn on. Every sequence has a 64-token prompt and generates 128 tokens, greedy; only the decode steps are timed; median of 3 round-robin runs. All 21 runs kept the fixed shape, and the three runs of a size differ by at most 0.5%. 64 sequences fit (this llama.cpp allows 256), so no size was dropped.
+
+Power: on battery, at Michael's decision, because the charger was not connected. Battery 80% when the sweep started and 75% when it ended, Low Power Mode off, no thermal or performance warning before or after. Why that is acceptable: the Phase 3 check on this laptop found no difference between power sources, single-stream decode at a median of 43.7 tok/s plugged in against 44.5 on battery (entry of 2026-12-15). The limit of that argument: the check was single-stream, and nothing yet compares large batches across power sources.
+
+| batch size | measured tok/s | step (ms) | speedup | Michael | Claude (band) |
+|---|---|---|---|---|---|
+| 1 | 48.0 | 20.8 | 1.00x | ≈ 45 | 46 (44–48) |
+| 2 | 65.4 | 30.6 | 1.36x | ≈ 85 | 55 (46–65) |
+| 4 | 58.4 | 68.5 | 1.22x | ≈ 150 | 140 (110–165) |
+| 8 | 59.7 | 134.1 | 1.24x | ≈ 245 | 160 (125–200) |
+| 16 | 191.6 | 83.7 | 3.99x | ≈ 360 | 250 (190–300) |
+| 32 | 345.5 | 92.2 | 7.20x | ≈ 470 | none |
+| 64 | 380.0 | 167.4 | 7.92x | ≈ 550 | none |
+
+Where it bent: at once. Two sequences give 1.36x, and four or eight together are slower than two (58 and 60 tok/s against 65). There is no near-linear region. Then it jumps, to 192 at 16 and 346 at 32; 16 to 32 is the only doubling that nearly doubles (1.80x). Where it flattened: from 32 to 64, at 380 tok/s, 10% more for twice the sequences.
+
+Why: the Metal backend picks its kernel for the weight matmuls by the number of tokens in the pass. The step times are measured; the rules are read from this llama.cpp's `ggml-metal-ops.cpp` and `ggml-metal.metal`; that the rules cause the times is inference, supported by the correctness check above finding the same three groups of batch sizes in the logits. With 1–3 tokens it is the matrix-vector kernel: 20.8 ms for one sequence, 9.8 ms more for the second. With 4–8 it is a "small-batch" kernel that costs 17 ms per sequence with nothing shared (68.5 ms for 4, 134.1 ms for 8), which per token is slower than the matrix-vector kernel at two. Above 8 it is the matrix-matrix kernel, which works in blocks of 32 token columns and does a whole block's work for a partly filled one: 83.7 ms at 16 and 92.2 ms at 32, one block either way, and 167.4 ms at 64, which needs two. That second block is the flattening. If each further block costs what the second did (75 ms per 32 sequences), multiples of 32 top out near 425 tok/s; that is an extrapolation from two points. Picking the next tokens on the CPU is 4.8 ms of the 167 ms at 64, so it is not what flattens the curve.
+
+Against the predictions:
+
+- Michael's model (step ≈ 22 ms + 1.5 ms per added sequence) is right at 1 (≈ 45 against 48.0) and too high everywhere else: by 30% at 2, 2.6x at 4, 4.1x at 8, 1.9x at 16, 36% at 32 and 45% at 64. The curve does not bend smoothly, and at 64 it is flattening at 380, not still climbing toward ~650. Within a block the step does have the model's form, a fixed cost plus a little per sequence, but with other constants: about 75 ms fixed and 0.5 ms per sequence (from two points, 16 and 32).
+- Claude's is inside its band at 1 (48.0 against 44–48, the top edge) and at 16 (191.6 against 190–300, the bottom edge; its point estimate of 250 is 30% high), just above its band at 2 (65.4 against 46–65), and wrong by 2.4x and 2.7x at 4 and 8, where it predicted a jump and throughput drops. Right: little gain from 1 to 2, a shelf from 4 to 8, a jump at 16, no plateau by 16. Wrong: what the small-batch kernel buys (it took four columns in one pass over the weights to cost about what one column does; they cost 3.3 times as much) and the ceiling (~500, where the curve flattens at 380). None of its three "what would prove me wrong" conditions occurred and it was still off by more than 2x at two sizes, so that list was too narrow.
+- Both are far too high at 4 and 8. Neither expected that adding sequences could lower aggregate throughput.
+
+Phase 4's gate asks for a chart that "shows the near-linear region and the plateau". The committed chart shows the flattening from 32 to 64 and no near-linear region, because on this backend there is none. Whether that closes the gate is Michael's call.
+
+Claude's predictions from this reading, recorded before any of them is measured. Phase 5 will decode however many sequences happen to be active, so the sizes between the powers of two matter:
+
+- Batch 3 ≈ 75 tok/s (matrix-vector kernel, 20.8 + 2 × 9.8 ms), above both 4 and 8.
+- Batch 9 ≈ 110 tok/s (one block of the matrix-matrix kernel), almost twice batch 8.
+- Batch 33 ≈ 220 tok/s (two blocks), well below batch 32.
+
+Open questions:
+
+- [ ] The three predictions above.
+- [ ] With 4–8 sequences active, is it faster to decode them in passes of at most 3, or to pad the pass to 9 tokens so that the matrix-matrix kernel runs, than to decode them together?
+- [ ] The same sweep on AC power, as a second result file, to check the large batches.
+- [ ] Unified KV (`--kv-unified`) was not swept.
