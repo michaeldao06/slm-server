@@ -468,3 +468,19 @@ Not done: the repeat of the 4096 replay announced in the previous entry. Its pre
 06:00: work resumed. The GPU is quiet again (3 to 4% busy over six samples with no model loaded, as in the preflights before 04:20; no keyboard or trackpad activity), so the 4096 repeat announced two entries up can no longer run "under the conditions of the control". A repeat at 4096 alone would now only show that the first run reproduces; it could not exclude that a quiet 2048 run is faster still. So both sizes run back to back now, 4096 first, then 2048, each from a clean tree (`kv_layout_16x4096_repeat`, `kv_layout_16x2048_repeat`).
 
 Claude's prediction: the 4096 repeat reproduces its first run within 1% (113.9 s for consecutive ids, so 112.8 to 115.0 s), and the 2048 run lands within 1% of the 4096 repeat on each policy: the cache size makes no difference, and the control's +1.2 to +3.0% was the state of the machine at 04:24. The rule keeps its direction and is applied to this pair: if 4096 is more than 2% slower than 2048 on consecutive ids, the limit at 16 sequences becomes 2048; otherwise it stays 4096.
+
+## 2026-12-16 — Phase 5, step 2: paired memory control; the 4096-token limit stays at 16 sequences
+
+Both halves ran back to back on a quiet machine (GPU 0 to 4% busy with no model loaded), 06:02 to 06:14: `bench/results/kv_layout_16x4096_repeat.md`, then `bench/results/kv_layout_16x2048_repeat.md`. Replay totals in seconds:
+
+| policy | 16 x 4096, first run (03:47) | 16 x 4096, repeat | 16 x 2048, repeat | 4096 against 2048 | 16 x 2048 at 04:24 |
+|---|---:|---:|---:|---:|---:|
+| slot ids | 120.3 | 120.8 | 120.7 | +0.1% | 121.8 |
+| consecutive ids | 113.9 | 114.0 | 114.2 | -0.2% | 116.0 |
+| shared buffer | 118.4 | 118.5 | 119.0 | -0.4% | 121.9 |
+
+Against the prediction: the 4096 repeat reproduces its first run within 0.4% (predicted within 1%), and the two sizes are within 0.4% of each other (predicted within 1%). Prefill runs at 555 to 556 tok/s and a step of 16 sequences takes 96.6 to 96.9 ms at either size; only the move differs, 11.3 ms against 5.9, because it copies a stream of twice the size.
+
+By the rule: 4096 is not slower than 2048 on consecutive ids (it is 0.2% faster), so **the per-request limit stays 4096 tokens at 16 sequences**. Memory allows it in the sense that halving the 8 GiB of KV cache buys no speed. What it does cost is other programs' memory: the first time 16 x 4096 was loaded tonight, swap in use went from 2.6 to 5.1 GB (step 1), and it has stayed between 3.0 and 3.7 GB since.
+
+Two things this pair also shows. The 04:24 control (last column) was slower because of the machine, not the cache: the same configuration is 0.9 to 2.4% faster now. So a difference under about 3% between two runs made at different times tonight is not evidence of anything. And the margin behind the layout decision held twice more: the shared buffer is 3.9% and 4.2% slower than consecutive ids in the two repeats (3.95% in the first run).
