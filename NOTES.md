@@ -423,3 +423,19 @@ The layout measurement is done (`bench/results/kv_layout.md`; its entry follows 
 Claude's prediction: no difference. The three replay totals come out within 1% of the 4096 run (120.3 s slot ids, 113.9 s consecutive ids, 118.4 s shared buffer), because that run already showed the signs of a machine that is not short of memory: prefill at 557 tok/s with 16 sequences as with 8, no step with 16 sequences slower than 99.6 ms against a median of 96.4, and swap in use lower after the run than before. A move should cost about half of the 11.8 ms measured, since a stream is half as large. If the totals differ by more than 2%, memory does not "allow" 16 x 4096 and the limit at 16 sequences becomes 2048.
 
 Conditions to note with it: since about 04:20 the GPU is not idle between my own runs. Sampled over two minutes with no model process running, it reads 2 to 39% busy; the display is on, and WindowServer, VS Code, Chrome and Activity Monitor are the busiest processes. None of them is mine and I have left them alone. The three checks of the benchmark rule pass (AC power, no other model process, prediction recorded). The preflights before 04:20 read 2 to 4%.
+
+## 2026-12-16 — Phase 5, step 2: the 16 x 2048 control came out slower; prediction for a repeat at 4096 (before measuring)
+
+The control (`bench/results/kv_layout_16x2048.md`, 04:24 to 04:30) against the 4096 run of 03:47 to 04:09 (`bench/results/kv_layout.md`):
+
+| policy | 16 x 4096 (s) | 16 x 2048 (s) | difference |
+|---|---:|---:|---:|
+| slot ids | 120.3 | 121.8 | +1.2% |
+| consecutive ids | 113.9 | 116.0 | +1.8% |
+| shared buffer | 118.4 | 121.9 | +3.0% |
+
+My prediction (within 1%) was wrong for all three, and in the direction a memory shortage cannot explain: half the cache was slower. The rule I wrote down ("if the totals differ by more than 2% ... the limit becomes 2048") had no direction; read literally it fires for the shared buffer. I do not follow its letter: a smaller cache that is slower cannot show that the larger one is short of memory. The likelier cause is the GPU activity noted before the run: everything is slower by a similar amount, prefill included (548 against 557 tok/s, per stream) and steps of 16 sequences (98.0 against 96.4 ms, consecutive ids), while a move costs half (6.0 against 11.8 ms), as it should for a stream half as large. That is an attribution, not a measurement: the two runs were 40 minutes apart.
+
+One more run separates the two: the 4096 replay again, now, under the conditions of the control. Claude's prediction: the repeat lands within 1.5% of the 2048 control on each policy (about 116 s for consecutive ids), which is 1 to 3% slower than its own first run. The rule, with a direction this time: if the 4096 repeat is more than 2% slower than the 2048 control on consecutive ids, the policy the engine uses, the limit at 16 sequences becomes 2048; otherwise it stays 4096.
+
+Conditions at 04:32: AC power, no other model process, GPU 2 to 20% busy with no model loaded (WindowServer and this session's own terminal are the busiest processes), and the trackpad or keyboard was touched at about 04:21 and 04:29 (`pmset -g assertions`), so the laptop may not be unattended.
