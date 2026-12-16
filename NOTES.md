@@ -303,3 +303,11 @@ Open questions:
 - [ ] With 4–8 sequences active, is it faster to decode them in passes of at most 3, or to pad the pass to 9 tokens so that the matrix-matrix kernel runs, than to decode them together?
 - [ ] The same sweep on AC power, as a second result file, to check the large batches.
 - [ ] Unified KV (`--kv-unified`) was not swept.
+
+## 2026-12-16 — Side quest: recall after compaction (pointer)
+
+The chat client (`examples/chat.py`) and its compaction experiment were built in a parallel session on branch `chat-client`, merged into main today. The write-up is `examples/compaction/RESULTS.md`, run 2026-12-15 against `phi-4-mini-q4km`. The numbers are that session's and were not re-run here.
+
+- Recall of a planted name and lucky number after compaction: 0/3 with the narrative summary, 6/6 with the summary in the "Facts about the user" framing.
+- In every run the summary itself contained both facts, so each miss is the model not using a fact it was given.
+- Small samples (three to six runs per variant, one model, one script). The caveats and limits are listed in that file.
