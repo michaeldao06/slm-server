@@ -484,3 +484,34 @@ Against the prediction: the 4096 repeat reproduces its first run within 0.4% (pr
 By the rule: 4096 is not slower than 2048 on consecutive ids (it is 0.2% faster), so **the per-request limit stays 4096 tokens at 16 sequences**. Memory allows it in the sense that halving the 8 GiB of KV cache buys no speed. What it does cost is other programs' memory: the first time 16 x 4096 was loaded tonight, swap in use went from 2.6 to 5.1 GB (step 1), and it has stayed between 3.0 and 3.7 GB since.
 
 Two things this pair also shows. The 04:24 control (last column) was slower because of the machine, not the cache: the same configuration is 0.9 to 2.4% faster now. So a difference under about 3% between two runs made at different times tonight is not evidence of anything. And the margin behind the layout decision held twice more: the shared buffer is 3.9% and 4.2% slower than consecutive ids in the two repeats (3.95% in the first run).
+
+## 2026-12-16 — Phase 5, step 3: greedy replies through the continuous server against solo runs, on Phi-4-mini
+
+`python -m bench.continuous_check` at commit 554fd7e, 06:16 to 06:20, then `--scheduler static --max-seqs 8 --skip-sequential`. Untimed; nothing else was running. The server runs in the check's own process and is asked over HTTP: the 16 questions of `bench.batch_check`, greedy, up to 200 new tokens, first one at a time (alone on the server), then together as streams, one every 0.25 s. Every logits row the engine samples from is compared with the same step of the request's solo run, as in Phase 4, with the same control.
+
+| server | identical to solo | forked | shift: median | p99 | max | admitted into a running batch | moves to another seq id |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| continuous, 4 slots | 13 of 16 | 3 | 0.0332 | 0.1325 | 0.2617 | 15 of 16, up to 8 waiting | 9, of 8 requests |
+| continuous, 8 slots | 13 of 16 | 3 | 0.0340 | 0.1364 | 0.2617 | 15 of 16, up to 5 waiting | 12, of 9 requests |
+| continuous, 16 slots | 13 of 16 | 3 | 0.0368 | 0.1390 | 0.2671 | 15 of 16, up to 14 running | 14, of 9 requests |
+| static, 8 slots | 14 of 16 | 2 | 0.0270 | 0.1182 | 0.2617 | none: batches of 1, 8 and 7 | 7, of 7 requests |
+
+The solo pass is the one of Phase 4 to the token: 1,736 tokens, 10 questions end on their own after 7 to 172 tokens, 6 run to the limit; the top logit leads the runner-up by 1.83 at the median and by under 0.034 in 1% of the 1,746 steps. The control is unchanged too: measured against the wrong question's solo run, the shift is 28.56 at the median and never under 3.66 (449 steps).
+
+Every fork is a near-tie, and the same three in all three continuous runs:
+
+| question | at token | solo margin | shift at the fork | largest shift before it | against another question's solo run |
+|---|---:|---:|---:|---:|---:|
+| 4 | 83 of 200 | 0.0042 | 0.022 to 0.023 | 0.16 to 0.18 | 9.0 |
+| 10 | 151 of 200 | 0.0057 | 0.044 to 0.045 | 0.12 | 14.0 |
+| 12 | 24 of 172 | 0.0109 | 0.029 to 0.036 | 0.09 | 5.6 |
+
+Each time the request picked the solo runner-up and went on as normal text. Question 12 at token 24 is the suspension-bridge fork of Phase 4. Questions 4 and 10 are tighter ties that the static batches of Phase 4 did not flip; the static server flips question 4 as well, and not 10. No reply differs from its solo run without the logits showing the fork first (the check stops if one does).
+
+The shift is larger at the median than in Phase 4's batches (0.033 to 0.037 against 0.008 to 0.009 at 8 and 16) with the same maximum (0.26 to 0.27 in both). My reading, not isolated: in Phase 4 every batch drained to one, two or three sequences, which the matrix-vector kernel computes exactly as it does a solo run, so many steps had no shift at all; here arrivals keep four or more requests running for most steps.
+
+The sequential engine gives the same 16 replies as the batched engine does alone, at 4, 8 and 16 slots: 16 of 16 identical each time. So a request alone on the continuous server is the sequential server, and in company it is that up to flips at near-ties: 9 forks in the 48 requests of the three continuous runs, none earlier than token 24.
+
+What this run adds beyond Phase 4: requests joining a running batch (15 of 16), waiting for a slot, and being moved to another seq id while they run (9 to 14 moves per run). The logits of a moved request stay at drift scale, so the copy of a KV stream is exact on this model as it is on the tiny one.
+
+Tests: 209 pass. The mock-engine tests through the API are in `tests/test_batched_engine.py`: admission and retirement step by step, with requests ending by max_tokens and by a stop sequence, continuous against static (`test_continuous_admits_into_a_freed_slot_and_static_waits_for_the_batch`); cancellation by a client that disconnects while generating and while queued, streaming or not; and the same replies as the sequential mock engine at 1, 2 and 16 slots.
