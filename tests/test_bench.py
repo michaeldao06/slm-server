@@ -10,7 +10,7 @@ import httpx
 import numpy as np
 import pytest
 
-from bench import batch_check, batch_sweep, continuous_check, kv_layout, stats
+from bench import batch_check, batch_sweep, compare, continuous_check, kv_layout, stats
 from bench.loadgen import INSTRUCTION, WORDS, Scenario, plan, run_once
 from server.api import create_app
 from server.config import Config
@@ -196,6 +196,79 @@ def test_line_chart_drops_an_x_label_that_would_run_into_the_previous_one():
 def uneven_tokenizer(conversation: list[dict]) -> list[int]:
     """Four tokens of template, then one per word and two per long word."""
     return [0] * (4 + sum(1 + (len(word) > 5) for word in conversation[0]["content"].split()))
+
+
+def test_comparison_chart_keeps_one_scale_per_metric_and_one_colour_per_series():
+    svg = stats.comparison_chart_svg(
+        "T",
+        "S",
+        ["a", "b"],
+        [("Rate", "higher is better", "{:.0f}"), ("Wait", "lower is better", "{:.1f} s")],
+        [("first", [[50.0, 4.0], [100.0, 1.0]]), ("second", [[25.0, None], [100.0, 8.0]])],
+    )
+    assert svg.startswith("<svg ") and svg.rstrip().endswith("</svg>")
+    bars = re.findall(r'<path d="M(\d+),[\d.]+ h([\d.]+) [^"]*" fill="(#\w+)"/>', svg)
+    rate, wait = sorted({x for x, _, _ in bars})
+    # a bar's straight part is its width less the rounded end of 4; the largest value of a metric is 128 wide
+    assert [(float(h) + 4, colour) for x, h, colour in bars if x == rate] == [
+        (64.0, "#257de0"),
+        (128.0, "#f47230"),
+        (32.0, "#257de0"),  # the second block is drawn to the first block's scale
+        (128.0, "#f47230"),
+    ]
+    assert [(float(h) + 4, colour) for x, h, colour in bars if x == wait] == [
+        (64.0, "#257de0"),
+        (16.0, "#f47230"),
+        (128.0, "#f47230"),  # the missing value draws nothing
+    ]
+    assert svg.count(">a</text>") == 2 and svg.count(">b</text>") == 2  # every row is named: colour is never the only cue
+    for text in ("first", "second", "Rate", "higher is better", "Wait", "lower is better", ">25</text>", ">8.0 s</text>"):
+        assert text in svg
+    with pytest.raises(ValueError, match="at most 3 series"):
+        stats.comparison_chart_svg("T", "S", list("abcd"), [("Rate", "", "{}")], [("first", [[1.0]] * 4)])
+
+
+def test_compare_puts_results_side_by_side_and_never_overwrites_the_chart(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(compare, "RESULTS_DIR", tmp_path)
+
+    def result(name: str, short_latency: float, wall_s: float) -> None:
+        runs = []
+        for k in range(3):
+            requests = [
+                record(index=0, max_tokens=32, ttft_s=1.0 + k, latency_s=short_latency + k),
+                record(index=1, max_tokens=256, latency_s=20.0, completion_tokens=256),
+            ]
+            runs.append({"summary": stats.summarize(requests, wall_s + k), "requests": requests})
+        (tmp_path / f"{name}.json").write_text(json.dumps({"runs": runs}))
+
+    result("slow", 10.0, 30.0)
+    result("fast", 2.0, 20.0)
+    numbers = compare.load("fast")
+    assert (numbers["runs"], numbers["result"], numbers["short_max_tokens"]) == (3, "fast", 32)
+    assert numbers["wall_s"] == 21.0 and numbers["throughput_tok_s"] == pytest.approx(288 / 21)  # the median run
+    # the short requests of all three runs pooled: latencies 2, 3 and 4
+    assert numbers["short_latency_s_p50"] == 3.0 and numbers["short_latency_s_p99"] == pytest.approx(3.98)
+    assert numbers["short_ttft_s_p50"] == 2.0
+
+    arguments = ["--group", "two clients", "one=slow", "other=fast", "--group", "four clients", "one=fast", "other=slow"]
+    monkeypatch.setattr(sys, "argv", ["compare", "--out", "toy", *arguments])
+    assert compare.main() == 0
+    out = capsys.readouterr().out
+    assert "### two clients" in out and "### four clients" in out and out.count("| metric | one | other |") == 2
+    assert "| Aggregate throughput (tok/s) | 9.3 | 13.7 |" in out and "| Aggregate throughput (tok/s) | 13.7 | 9.3 |" in out
+    assert "| Short requests: latency p50 (s) | 11.00 | 3.00 |" in out
+    assert "| Short requests: latency p99 (s) | 11.98 | 3.98 |" in out
+    assert "| Runs (result) | 3 (`slow`) | 3 (`fast`) |" in out
+    svg = (tmp_path / "toy.money.svg").read_text()
+    assert "two clients" in svg and "four clients" in svg and ">one</text>" in svg and ">12.0 s</text>" in svg
+    assert "Median of 3 runs; short requests are those with max_tokens 32, all runs pooled" in svg
+
+    assert compare.main() == 2  # the chart exists now
+    assert "refusing to overwrite" in capsys.readouterr().err and (tmp_path / "toy.money.svg").read_text() == svg
+
+    monkeypatch.setattr(sys, "argv", ["compare", "--group", "a", "one=slow", "other=fast", "--group", "b", "other=fast", "one=slow"])
+    with pytest.raises(SystemExit):  # the rows of the chart would not line up
+        compare.main()
 
 
 def test_fixed_conversations_have_exactly_the_asked_length_and_distinct_openers():

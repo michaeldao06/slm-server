@@ -144,13 +144,16 @@ def markdown_table(header: list[str], rows: list[list[str]]) -> str:
     return "\n".join([line(header), "|" + "|".join(["---"] + ["---:"] * (len(header) - 1)) + "|"] + [line(r) for r in rows])
 
 
-# Charts: static SVGs on a white surface, one data series each.
+# Charts: static SVGs on a white surface.
 
 _FONT = "-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
 _TEXT = "#191919"
 _TEXT_SECONDARY = "#666666"
 _GRID = "#e3e3e3"
 _SERIES = "#257de0"
+# For charts that compare series: the three hues that stay apart in every pairing.
+# The second and third are light on white, so every mark they colour carries a text label.
+_CATEGORICAL = (_SERIES, "#f47230", "#00b894")
 
 
 def _svg(width: int, height: int, title: str, subtitle: str, body: list[str]) -> str:
@@ -315,4 +318,62 @@ def line_chart_svg(
         f'<text x="{px(x0) + 10:.1f}" y="{first_label_y:.1f}" font-size="12" fill="{_TEXT}">{value_fmt.format(y0)}</text>',
         f'<text x="{px(x1) + 10:.1f}" y="{py(y1) + 4:.1f}" font-size="12" fill="{_TEXT}">{value_fmt.format(y1)}</text>',
     ]
+    return _svg(width, height, title, subtitle, body)
+
+
+def comparison_chart_svg(
+    title: str,
+    subtitle: str,
+    series: list[str],
+    columns: list[tuple[str, str, str]],
+    blocks: list[tuple[str, list[list[float | None]]]],
+) -> str:
+    """Small multiples: one column of horizontal bars per metric, one row per
+    series within each block.
+
+    `series` names the rows of every block, at most three. `columns` is
+    (header, note under it, value format) per metric. `blocks` is (label,
+    values[series][column]). A metric keeps one scale down all blocks, so
+    bars compare across blocks but never across columns; a missing value
+    leaves its row empty.
+    """
+    if len(series) > len(_CATEGORICAL):
+        raise ValueError(f"at most {len(_CATEGORICAL)} series, got {len(series)}")
+    label_w, col_w, bar_max, band, thick, r = 132, 206, 128, 26, 16, 4
+    width = 16 + label_w + col_w * len(columns) + 8
+    head = 100  # y of the first block's label
+    block_h = 24 + band * len(series) + 14
+    height = head + block_h * len(blocks) + 4
+    tops = [max(v[c] for _, rows in blocks for v in rows if v[c] is not None) for c in range(len(columns))]
+    body = []
+    for c, (header, note, _) in enumerate(columns):
+        x0 = 16 + label_w + col_w * c
+        body += [
+            f'<text x="{x0}" y="72" font-size="12" font-weight="600" fill="{_TEXT}">{escape(header)}</text>',
+            f'<text x="{x0}" y="88" font-size="11" fill="{_TEXT_SECONDARY}">{escape(note)}</text>',
+        ]
+    for b, (label, rows) in enumerate(blocks):
+        y_block = head + block_h * b
+        body.append(f'<text x="16" y="{y_block + 12}" font-size="12" font-weight="600" fill="{_TEXT}">{escape(label)}</text>')
+        y_rows = y_block + 24
+        for c in range(len(columns)):
+            x0 = 16 + label_w + col_w * c
+            body.append(
+                f'<line x1="{x0}" y1="{y_rows - 2}" x2="{x0}" y2="{y_rows + band * len(series) + 2}" stroke="{_GRID}" stroke-width="1"/>'
+            )
+        for s, name in enumerate(series):
+            y = y_rows + band * s + (band - thick) / 2
+            mid = y + thick / 2 + 4
+            body.append(f'<text x="28" y="{mid}" font-size="12" fill="{_TEXT}">{escape(name)}</text>')
+            for c, (_, _, value_fmt) in enumerate(columns):
+                value = rows[s][c]
+                if value is None:
+                    continue
+                x0 = 16 + label_w + col_w * c
+                w = max(value / tops[c] * bar_max, r)
+                body += [
+                    f'<path d="M{x0},{y} h{w - r:.1f} a{r},{r} 0 0 1 {r},{r} v{thick - 2 * r} '
+                    f'a{r},{r} 0 0 1 -{r},{r} h-{w - r:.1f} z" fill="{_CATEGORICAL[s]}"/>',
+                    f'<text x="{x0 + w + 6:.1f}" y="{mid}" font-size="12" fill="{_TEXT}">{value_fmt.format(value)}</text>',
+                ]
     return _svg(width, height, title, subtitle, body)
