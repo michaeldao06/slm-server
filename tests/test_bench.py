@@ -812,6 +812,11 @@ def test_continuous_check_passes_a_consistent_model(monkeypatch, capsys, schedul
     # which requests share the 3 slots depends on the order they arrive in, which threads decide
     joined = int(re.search(r"16 admissions in \d+ steps, (\d+) of them into a batch that was already running", out)[1])
     assert joined >= 1 if scheduler == "continuous" else joined == 0
+    # 5 of the 16 end early, and unless they hold the highest seq ids others are moved into their places:
+    # at most one move for each request that leaves, and which ones depends on the order of arrival again
+    moves = [tuple(map(int, found)) for found in re.findall(r"; (\d+) moves to another seq id, of (\d+) requests", out)]
+    assert len(moves) == 2 and all(requests <= count <= 15 for count, requests in moves)
+    assert sum(count for count, _ in moves) > 0
     assert "no forks that float drift does not explain" in out
     assert out.count("16 of 16 identical") == 2 and "sequential engine against the solo replies with 3 slots" in out
 

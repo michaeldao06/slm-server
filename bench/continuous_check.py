@@ -13,7 +13,9 @@ sent twice:
 2. together: one every --stagger seconds, as streams. Long answers alternate
    with short ones, so requests join a batch that is already running, wait
    when there are more of them than slots, and take over slots that others
-   have just left.
+   have just left. The engine keeps running requests on consecutive seq ids,
+   so some of them are moved to another seq id on the way; the report counts
+   those moves.
 
 The engine shows every logits row it is about to choose a token from. Each
 request of the second pass is followed against its own solo run step by step,
@@ -137,7 +139,17 @@ async def check(engine, client, model: str, questions: list[str], max_new: int, 
             raise RuntimeError(f"question {i}: {tokens} tokens ({reason}) but the engine showed {len(solo_steps[i])} rows")
 
     on_logits, shifts, forks = follow(solo_steps)
-    engine.on_logits = lambda generation, row: on_logits(index[generation.messages[0]["content"]], row)
+    seq_ids: dict[int, int] = {}
+    moved = []  # a question, once for every time its request was seen on another seq id than before
+
+    def followed(generation, row: np.ndarray) -> None:
+        i = index[generation.messages[0]["content"]]
+        if seq_ids.setdefault(i, generation.seq_id) != generation.seq_id:
+            seq_ids[i] = generation.seq_id
+            moved.append(i)
+        on_logits(i, row)
+
+    engine.on_logits = followed
     admissions = Admissions()
     engine_log = logging.getLogger("slm.engine")
     level = engine_log.level
@@ -166,6 +178,7 @@ async def check(engine, client, model: str, questions: list[str], max_new: int, 
         "shifts": shifts,
         "forks": forks,
         "admissions": admissions.rows,
+        "moved": moved,
     }
 
 
@@ -206,7 +219,8 @@ async def run(args: argparse.Namespace) -> int:
             f"together, one every {args.stagger} s: {sum(row[0] for row in result['admissions'])} admissions in "
             f"{len(result['admissions'])} steps, {sum(row[0] for row in joins)} of them into a batch that was already "
             f"running; up to {max(row[1] for row in result['admissions'])} running and "
-            f"{max(row[2] for row in result['admissions'])} waiting at an admission"
+            f"{max(row[2] for row in result['admissions'])} waiting at an admission; {len(result['moved'])} moves "
+            f"to another seq id, of {len(set(result['moved']))} requests"
         )
         for i, fork in sorted(forks.items()):
             before = max(shifts[i], default=0.0)
