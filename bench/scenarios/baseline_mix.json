@@ -1,0 +1,12 @@
+{
+  "name": "baseline_mix",
+  "description": "Standard mixed workload: short, medium and long prompts crossed with short, medium and long outputs.",
+  "concurrency": 8,
+  "num_requests": 48,
+  "warmup_requests": 2,
+  "seed": 42,
+  "stream": true,
+  "temperature": 0.7,
+  "prompt_words": [50, 500, 1500],
+  "max_tokens": [32, 128, 256]
+}

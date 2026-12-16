@@ -1,0 +1,368 @@
+"""Closed-loop async load generator for the server's chat completions endpoint.
+
+    python -m bench.loadgen bench/scenarios/smoke.json
+    python -m bench.loadgen bench/scenarios/baseline_mix.json --runs 3 --out baseline --note "..."
+
+Each of `concurrency` workers sends a request, waits for it to finish, then
+sends the next, until `num_requests` are done. `warmup_requests` run first and
+are not measured. Results are written to bench/results/<out>.md, .json and
+chart SVGs; existing result files are never overwritten.
+
+Prompts are built to keep the numbers honest:
+- Every request opens with a different word. llama-cpp-python reuses the KV
+  cache for any prefix a prompt shares with the previous one, which would
+  flatter TTFT; with distinct openers the shared prefix is only the chat
+  template's leading token.
+- Every prompt asks for a long answer, so requests run to max_tokens. The
+  share that actually did is reported (finish_reason "length" vs "stop").
+"""
+
+import argparse
+import asyncio
+import itertools
+import json
+import platform
+import random
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+
+from . import stats
+
+RESULTS_DIR = Path(__file__).parent / "results"
+
+# Common words whose first token is distinct for each (checked against the
+# Phi-4-mini tokenizer), so two prompts with different openers diverge at once.
+WORDS = (
+    "apple river mountain window garden silver thunder candle bridge forest "
+    "ocean pencil market island winter blanket village engine lantern "
+    "harbor meadow planet rocket saddle temple umbrella valley whisper yellow "
+    "zebra anchor basket desert eagle feather glacier hammer iron jungle "
+    "kettle ladder magnet needle orange pepper quilt ribbon shadow ticket uncle "
+    "violin wagon yogurt zipper bottle circle dragon elbow flower guitar honey "
+    "insect lemon mirror napkin onion rabbit salmon table "
+    "urban velvet walnut button camera dinner eleven finger golden hunter jersey "
+    "kernel legend marble noodle parrot radio stable tunnel useful "
+    "wizard border castle empire fabric gentle impact joyful "
+    "kidney liquid modern narrow object public random secret timber update vacuum "
+    "wealth barrel cotton double effort famous gravel helmet indoor knight "
+    "lizard muscle nature office pirate rescue signal voyage wonder beacon "
+    "cherry donkey hazard injury locket mantle nephew orchid "
+    "pebble rafter sphere tablet upward vendor weasel zenith"
+).split()
+
+INSTRUCTION = (
+    "Using the words above as loose inspiration, write a very long and detailed story. "
+    "Keep writing for at least 1000 words. Do not summarize, do not ask questions, "
+    "and do not stop early."
+)
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    concurrency: int
+    num_requests: int
+    warmup_requests: int
+    seed: int
+    prompt_words: list[int]
+    max_tokens: list[int]
+    stream: bool = True
+    temperature: float = 0.7
+    description: str = ""
+
+    @classmethod
+    def load(cls, path: Path) -> "Scenario":
+        return cls(**json.loads(path.read_text()))
+
+
+@dataclass(frozen=True)
+class PlannedRequest:
+    index: int  # negative for warm-up requests
+    prompt_words: int
+    max_tokens: int
+    seed: int
+    prompt: str
+
+
+def make_prompt(rng: random.Random, opener: str, n_words: int) -> str:
+    """About n_words words in total: random filler that starts with `opener`,
+    then the fixed instruction."""
+    n_filler = max(1, n_words - len(INSTRUCTION.split()))
+    return " ".join([opener] + rng.choices(WORDS, k=n_filler - 1)) + "\n\n" + INSTRUCTION
+
+
+def _mix(rng: random.Random, scenario: Scenario, n: int) -> list[tuple[int, int]]:
+    """n (prompt_words, max_tokens) pairs in seeded random order, with every
+    combination used equally often (to within one)."""
+    combos = list(itertools.product(scenario.prompt_words, scenario.max_tokens))
+    rng.shuffle(combos)
+    picks = [combos[i % len(combos)] for i in range(n)]
+    rng.shuffle(picks)
+    return picks
+
+
+def plan(scenario: Scenario) -> tuple[list[PlannedRequest], list[PlannedRequest]]:
+    """(warm-up requests, measured requests), fully determined by the scenario."""
+    rng = random.Random(scenario.seed)
+    openers = rng.sample(WORDS, len(WORDS))
+    mix = _mix(rng, scenario, scenario.warmup_requests) + _mix(rng, scenario, scenario.num_requests)
+    requests = [
+        PlannedRequest(
+            index=i - scenario.warmup_requests,
+            prompt_words=words,
+            max_tokens=max_tokens,
+            seed=scenario.seed + i,
+            prompt=make_prompt(rng, openers[i % len(openers)], words),
+        )
+        for i, (words, max_tokens) in enumerate(mix)
+    ]
+    return requests[: scenario.warmup_requests], requests[scenario.warmup_requests :]
+
+
+async def send(client: httpx.AsyncClient, model: str, scenario: Scenario, req: PlannedRequest, t_run: float) -> dict:
+    """One request. Timings are relative to when it was sent; TTFT is the
+    first content delta, which includes any time spent queued on the server."""
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": req.prompt}],
+        "max_tokens": req.max_tokens,
+        "temperature": scenario.temperature,
+        "seed": req.seed,
+        "stream": scenario.stream,
+    }
+    record = {
+        "index": req.index,
+        "prompt_words": req.prompt_words,
+        "max_tokens": req.max_tokens,
+        "started_s": None,
+        "ttft_s": None,
+        "latency_s": None,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "decode_tok_s": None,
+        "finish_reason": None,
+        "error": None,
+    }
+    usage = None
+    t_first = t_last = None
+    t0 = time.perf_counter()
+    record["started_s"] = t0 - t_run
+    try:
+        if scenario.stream:
+            body["stream_options"] = {"include_usage": True}
+            async with client.stream("POST", "/v1/chat/completions", json=body) as resp:
+                if resp.status_code != 200:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {(await resp.aread()).decode()[:300]}")
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: ") or line == "data: [DONE]":
+                        continue
+                    chunk = json.loads(line[len("data: ") :])
+                    if "error" in chunk:
+                        raise RuntimeError(chunk["error"]["message"])
+                    usage = chunk.get("usage") or usage
+                    for choice in chunk["choices"]:
+                        if choice["delta"].get("content"):
+                            t_last = time.perf_counter()
+                            t_first = t_first or t_last
+                        record["finish_reason"] = choice["finish_reason"] or record["finish_reason"]
+        else:
+            resp = await client.post("/v1/chat/completions", json=body)
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+            data = resp.json()
+            usage = data["usage"]
+            record["finish_reason"] = data["choices"][0]["finish_reason"]
+        if usage is None:
+            raise RuntimeError("response ended without a usage object")
+    except Exception as exc:
+        record["error"] = f"{type(exc).__name__}: {exc}"
+        return record
+
+    record["latency_s"] = time.perf_counter() - t0
+    record["prompt_tokens"] = usage["prompt_tokens"]
+    record["completion_tokens"] = usage["completion_tokens"]
+    if t_first is not None:
+        record["ttft_s"] = t_first - t0
+        if usage["completion_tokens"] > 1 and t_last > t_first:
+            record["decode_tok_s"] = (usage["completion_tokens"] - 1) / (t_last - t_first)
+    return record
+
+
+async def closed_loop(client, model: str, scenario: Scenario, requests: list[PlannedRequest]) -> tuple[list[dict], float]:
+    """Run the requests with `concurrency` workers. Returns (records in request order, wall seconds)."""
+    pending = iter(requests)
+    records = []
+    t_run = time.perf_counter()
+
+    async def worker() -> None:
+        for req in pending:
+            records.append(await send(client, model, scenario, req, t_run))
+
+    await asyncio.gather(*(worker() for _ in range(min(scenario.concurrency, len(requests)))))
+    wall_s = time.perf_counter() - t_run
+    return sorted(records, key=lambda r: r["index"]), wall_s
+
+
+async def run_once(client: httpx.AsyncClient, model: str, scenario: Scenario) -> dict:
+    warmup, measured = plan(scenario)
+    if warmup:
+        warm_records, _ = await closed_loop(client, model, scenario, warmup)
+        failed = [r["error"] for r in warm_records if r["error"]]
+        if failed:
+            raise RuntimeError(f"warm-up request failed: {failed[0]}")
+    records, wall_s = await closed_loop(client, model, scenario, measured)
+    return {"summary": stats.summarize(records, wall_s), "requests": records}
+
+
+def _command(*args: str) -> str:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def environment() -> dict:
+    power = _command("pmset", "-g", "batt").splitlines()
+    commit = _command("git", "rev-parse", "--short", "HEAD")
+    if commit and _command("git", "status", "--porcelain"):
+        commit += " + uncommitted changes"
+    return {
+        "date": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "power": power[0].replace("Now drawing from ", "").strip("'") if power else "unknown",
+        "commit": commit or "unknown",
+    }
+
+
+def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict], charts: dict[str, str]) -> str:
+    pooled = [r for run in runs for r in run["requests"]]
+    summaries = [run["summary"] for run in runs]
+    sc = scenario
+    lines = [
+        f"# {title}",
+        "",
+        *([meta["note"], ""] if meta["note"] else []),
+        f"- Date: {meta['date']}",
+        f"- Server: engine `{meta['engine']}`, model `{meta['model']}`, at {meta['base_url']}",
+        f"- Machine: {meta['platform']}, Python {meta['python']}, power: {meta['power']}",
+        f"- Commit: {meta['commit']}",
+        f"- Scenario `{sc.name}`: closed loop, concurrency {sc.concurrency}, {sc.num_requests} measured requests "
+        f"after {sc.warmup_requests} warm-up, seed {sc.seed}, stream={str(sc.stream).lower()}, temperature {sc.temperature}",
+        f"- Mix: prompt length {'/'.join(map(str, sc.prompt_words))} words, "
+        f"max_tokens {'/'.join(map(str, sc.max_tokens))}, every combination equally often (to within one)",
+        "",
+        "## Results" + (f" (median of {len(runs)} runs)" if len(runs) > 1 else ""),
+        "",
+        stats.markdown_table(*stats.headline_rows(summaries)),
+        "",
+        "## By max_tokens" + (f" (all {len(runs)} runs pooled)" if len(runs) > 1 else ""),
+        "",
+        stats.markdown_table(*stats.breakdown_rows(pooled, "max_tokens", "max_tokens")),
+        "",
+        "## By prompt length" + (f" (all {len(runs)} runs pooled)" if len(runs) > 1 else ""),
+        "",
+        stats.markdown_table(*stats.breakdown_rows(pooled, "prompt_words", "prompt words")),
+        "",
+    ]
+    if charts:
+        lines += ["## Charts", ""]
+        for name, alt in charts.items():
+            lines += [f"![{alt}]({name})", ""]
+    lines += [
+        "## Method",
+        "",
+        "- TTFT is measured at the client from sending the request to the first content delta, so it includes time spent queued behind other requests.",
+        "- Throughput is the sum of `usage.completion_tokens` over the measured requests divided by the wall time of the measured window. Warm-up requests are excluded.",
+        "- Per-request decode tok/s is (completion_tokens - 1) / (last delta - first delta).",
+        "- Percentiles use linear interpolation between closest ranks.",
+        "- Each run starts against an idle server, so its first `concurrency` requests see a shorter queue than the rest. They are included, which pulls the low end of the TTFT and latency distributions down.",
+        "- Every prompt opens with a different word, so llama-cpp-python's prefix reuse between consecutive requests is limited to the chat template's leading token.",
+        "- Every prompt asks for a story of at least 1000 words; the finish_reason rows show how many requests actually ran to max_tokens.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_charts(out: str, runs: list[dict]) -> dict[str, tuple[str, str]]:
+    """{filename: (alt text, svg)} for a streaming run."""
+    pooled = [r for run in runs for r in run["requests"] if r["error"] is None]
+    scope = f"{len(pooled)} requests" + (f" pooled from {len(runs)} runs" if len(runs) > 1 else "")
+    charts = {}
+    by_limit = [(f"max_tokens {b['max_tokens']}", b["ttft_s_p50"]) for b in stats.breakdown(pooled, "max_tokens")]
+    if by_limit and all(value is not None for _, value in by_limit):
+        charts[f"{out}.ttft_by_max_tokens.svg"] = (
+            "Median time to first token by max_tokens",
+            stats.bar_chart_svg("Median time to first token, by requested output length", f"Seconds; {scope}", by_limit, "{:.1f} s"),
+        )
+    latencies = [r["latency_s"] for r in pooled]
+    if len(latencies) > 1:
+        charts[f"{out}.latency_sorted.svg"] = (
+            "Request latency, sorted",
+            stats.sorted_curve_svg("Request latency, every measured request in sorted order", f"Seconds; {scope}", latencies, "s"),
+        )
+    return charts
+
+
+async def main_async(args: argparse.Namespace) -> int:
+    scenario = Scenario.load(args.scenario)
+    out = args.out or f"{scenario.name}-{datetime.now():%Y%m%d-%H%M%S}"
+    targets = [RESULTS_DIR / f"{out}.md", RESULTS_DIR / f"{out}.json"]
+    existing = [str(p) for p in targets if p.exists()]
+    if existing:
+        print(f"refusing to overwrite {', '.join(existing)}: results are append-only", file=sys.stderr)
+        return 2
+
+    limits = httpx.Limits(max_connections=scenario.concurrency + 2)
+    timeout = httpx.Timeout(None, connect=10.0)
+    async with httpx.AsyncClient(base_url=args.base_url, limits=limits, timeout=timeout) as client:
+        model = (await client.get("/v1/models")).json()["data"][0]["id"]
+        engine = (await client.get("/metrics")).json()["engine"]
+        meta = {**environment(), "base_url": args.base_url, "model": model, "engine": engine, "note": args.note}
+        runs = []
+        for i in range(args.runs):
+            print(f"run {i + 1}/{args.runs}: {scenario.num_requests} requests at concurrency {scenario.concurrency} ...", flush=True)
+            runs.append(await run_once(client, model, scenario))
+            s = runs[-1]["summary"]
+            print(f"  {s['throughput_tok_s']:.1f} tok/s over {s['wall_s']:.1f} s, {s['errors']} errors", flush=True)
+
+    pooled = [r for run in runs for r in run["requests"]]
+    summaries = [run["summary"] for run in runs]
+    print()
+    print(stats.text_table(*stats.headline_rows(summaries)))
+    print()
+    print(stats.text_table(*stats.breakdown_rows(pooled, "max_tokens", "max_tokens")))
+    print()
+
+    charts = build_charts(out, runs)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    for name, (_, svg) in charts.items():
+        (RESULTS_DIR / name).write_text(svg)
+    title = f"{out} ({scenario.name})" if args.out else out
+    targets[0].write_text(report_markdown(title, meta, scenario, runs, {n: alt for n, (alt, _) in charts.items()}))
+    raw = {"meta": meta, "scenario": asdict(scenario), "runs": runs}
+    if len(runs) > 1:
+        raw["median"] = stats.median_summary(summaries)
+    targets[1].write_text(json.dumps(raw, indent=1) + "\n")
+    print(f"wrote {targets[0]} and {targets[1]}")
+    return 1 if any(s["errors"] for s in summaries) else 0
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Closed-loop load generator for slm-server.")
+    ap.add_argument("scenario", type=Path, help="scenario JSON, e.g. bench/scenarios/smoke.json")
+    ap.add_argument("--base-url", default="http://127.0.0.1:8000")
+    ap.add_argument("--runs", type=int, default=1, help="repeat the scenario and report per-metric medians")
+    ap.add_argument("--out", help="result name under bench/results/ (default: <scenario>-<timestamp>)")
+    ap.add_argument("--note", default="", help="free text recorded in the results, e.g. server settings")
+    sys.exit(asyncio.run(main_async(ap.parse_args())))
+
+
+if __name__ == "__main__":
+    main()
