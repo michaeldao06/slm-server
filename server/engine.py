@@ -133,6 +133,18 @@ def _emit(pieces: Iterator[str], prompt_tokens: int, params: GenParams) -> Itera
     yield ("done", GenResult(prompt_tokens, n, finish))
 
 
+def _token_piece(lib, vocab, token: int, special: bool = False) -> bytes:
+    """The token's text as bytes, which may end part-way through a character.
+    Llama.detokenize() is not used for this: it returns nothing for a piece
+    longer than its 32-byte buffer."""
+    buf = ctypes.create_string_buffer(64)
+    n = lib.llama_token_to_piece(vocab, token, buf, len(buf), 0, special)
+    if n < 0:
+        buf = ctypes.create_string_buffer(-n)
+        n = lib.llama_token_to_piece(vocab, token, buf, len(buf), 0, special)
+    return buf.raw[:n]
+
+
 class LlamaEngine(EngineBase):
     """llama.cpp through llama-cpp-python's high-level Llama object.
 
@@ -175,6 +187,7 @@ class LlamaEngine(EngineBase):
         )
         vocab = llama_cpp.llama_model_get_vocab(llm.model)
         self._is_eog = lambda token: llama_cpp.llama_vocab_is_eog(vocab, token)
+        self._piece = lambda token: _token_piece(llama_cpp, vocab, token)
         self._random_seed = llama_cpp.LLAMA_DEFAULT_SEED
         self.n_ctx = llm.n_ctx()
         self._llm = llm
@@ -204,7 +217,7 @@ class LlamaEngine(EngineBase):
             for token in tokens:
                 if self._is_eog(token):
                     return
-                yield decoder.decode(llm.detokenize([token]))
+                yield decoder.decode(self._piece(token))
 
 
 class MockEngine(EngineBase):
@@ -451,13 +464,7 @@ class BatchedLlama:
         return tokens[:n]
 
     def piece(self, token: int, special: bool = False) -> bytes:
-        """The token's text as bytes, which may end part-way through a character."""
-        buf = ctypes.create_string_buffer(64)
-        n = self._lib.llama_token_to_piece(self._vocab, token, buf, len(buf), 0, special)
-        if n < 0:
-            buf = ctypes.create_string_buffer(-n)
-            n = self._lib.llama_token_to_piece(self._vocab, token, buf, len(buf), 0, special)
-        return buf.raw[:n]
+        return _token_piece(self._lib, self._vocab, token, special)
 
     def detokenize(self, tokens: Sequence[int]) -> str:
         return b"".join(self.piece(t) for t in tokens).decode("utf-8", errors="replace")

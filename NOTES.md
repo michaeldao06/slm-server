@@ -587,3 +587,13 @@ The paper model was within 6% on throughput and on the short requests' p99 in th
 - Engine changes after step 1: seq-id compaction (step 2's decision), and a step that fails half-way now fails every request holding a slot and empties the context.
 - New bench code: `bench/kv_layout.py`, `bench/continuous_check.py`, `bench/compare.py`, and `comparison_chart_svg` in `bench/stats.py`.
 - I added my own prediction next to Michael's before the benchmarks.
+
+## 2026-12-16 — Fix: token pieces longer than 32 bytes were dropped from served text
+
+Finding 1 of `docs/code-review-2026-12-16.md`. `Llama.detokenize` in llama-cpp-python 0.3.35 reads each piece into a 32-byte buffer. For a longer piece llama.cpp returns the negative of the size it needs, and the result is empty: the sequential engine counted the token in `completion_tokens` and served no text for it. The batched engines were not affected. Both now use `_token_piece` in `server/engine.py`, which retries with the size asked for; `tests/test_engine.py` walks the vocabulary through the sequential engine.
+
+In Phi-4-mini's vocabulary (vocab-only load) 266 of 200,064 pieces are longer than 32 bytes, the longest 128, and `llm.detokenize` returned `b""` for all of them. How often the model emits them was not measured.
+
+- 58 are whitespace only, e.g. 35 spaces (id 3523) and 128 spaces (id 72056).
+- 103 are rules and other runs of one or two characters, e.g. 64 `-` (id 7535), 72 `*` (id 12217), 64 `=` (id 17686).
+- 105 are other text, mostly non-Latin, e.g. ` საქართველოს` (id 43652, 34 bytes), `ありがとうございました` (id 113862, 33 bytes), ` государственного` (id 179078, 33 bytes), and one ASCII piece, `("--------------------------------` (id 160255).
