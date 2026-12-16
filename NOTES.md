@@ -315,3 +315,40 @@ The chat client (`examples/chat.py`) and its compaction experiment were built in
 ## 2026-12-16 — Decision: Phase 4 gate closed as amended
 
 Michael, after reviewing Phase 4: "gate closed as amended: the sweep found no near-linear region on this backend, and that finding replaces the gate's assumption." PLAN.md's gate text ("shows the near-linear region and the plateau") is unchanged; the amendment is recorded here and in README's Phase 4 entry.
+
+## 2026-12-16 — Kernel-boundary check: batch sizes 3, 9 and 33, on AC
+
+`python -m bench.batch_sweep --batch-sizes 1 2 3 4 8 9 16 32 33 64 --out batch_sweep_boundary`, at commit 833bc43. On AC power (battery 80% before and after, "AC attached; not charging"), Low Power Mode off, no thermal warning, nothing else on the GPU. Same context shape as the Phase 4 sweep (64 sequences of 256 cells) and the same prompts; median of 3 round-robin runs. All 30 runs kept the fixed shape and the three runs of a size differ by at most 0.5%. The seven Phase 4 sizes were measured again so that each new size has its neighbours in the same run. Full tables: `bench/results/batch_sweep_boundary.md`, with a short addendum at the end of `batch_sweep.md`.
+
+| batch size | tok/s | step (ms) | Claude's prediction (entry of the Phase 4 sweep) |
+|---|---|---|---|
+| 2 | 65.4 | 30.6 | |
+| 3 | 67.3 | 44.6 | ≈ 75 |
+| 4 | 58.3 | 68.5 | |
+| 8 | 59.6 | 134.1 | |
+| 9 | 112.8 | 79.8 | ≈ 110 |
+| 16 | 191.3 | 83.7 | |
+| 32 | 345.2 | 92.8 | |
+| 33 | 217.1 | 152.2 | ≈ 220 |
+| 64 | 379.5 | 168.9 | |
+
+Is 9 much cheaper per step than 8? Yes. 79.8 ms against 134.1 ms: 40% less time for one more sequence, and 1.89 times the throughput. So the kernel explanation holds at that boundary. It holds at 32/33 as well, where one more sequence adds 59 ms, a second block of 32 columns. The block model fitted to the battery run's 16, 32 and 64 (17.0 ms + 58.2 ms per block + 0.53 ms per sequence) gives 80.0 ms at 9 and 150.9 ms at 33; measured 79.8 and 152.2.
+
+Against the three predictions:
+
+- 9: 112.8 against ≈ 110 (+3%). "Almost twice batch 8" was right.
+- 33: 217.1 against ≈ 220 (−1%). "Well below batch 32" was right: 0.63 times its throughput.
+- 3: 67.3 against ≈ 75 (−10%). It is above both 4 and 8, as predicted, but the estimate assumed that every further sequence on the matrix-vector kernel costs what the second did, 9.8 ms. The third costs 14.0 ms. So that kernel is not linear in the number of sequences either, and 3 is only 3% better than 2.
+
+AC against battery: the seven repeated sizes are within 0.7% of the battery run (largest difference at batch size 1, 47.7 against 48.0 tok/s). The large batches do not depend on the power source any more than single-stream decode did.
+
+What Phase 5 inherits: step time is not monotonic in the number of running sequences. It is 44.6 ms with 3, 68.5 with 4, 134.1 with 8, then 79.8 with 9 and 83.7 with 16. A server with 4 to 8 running sequences sits in the worst band, at 17 ms per sequence per step. With 9 to 32 it pays 80 to 93 ms for all of them.
+
+The sweep was run twice, and the first run is not committed. Its report says `833bc43 + uncommitted changes`, because I (Claude) edited `server/scheduler.py` while it was running. The sweep process had imported its modules before that edit, so the edit was not part of what ran, but the report could not show that. I set the edit aside and ran the sweep again from a clean tree, 11 minutes later; that run is the committed one. The medians of the two runs differ by at most 0.12% at any batch size.
+
+The open questions of the Phase 4 entry, answered or carried over:
+
+- The three predictions: answered above.
+- The same sweep on AC power: answered above.
+- [ ] With 4–8 sequences active, is it faster to split them into passes of at most 3, or to pad the pass to 9 tokens, than to decode them together? Not measured. From this table, if passes simply add up, 8 sequences as 3 + 3 + 2 would take about 120 ms against 134.1 ms together, and a ninth token in the pass would take it to about 80 ms. Padding needs a spare sequence to carry a dummy token; it is an idea for the stretch list, not part of Phase 5 as specified.
+- [ ] Unified KV (`--kv-unified`) was not swept. Phase 5 has to decide the KV layout, so it gets measured there.

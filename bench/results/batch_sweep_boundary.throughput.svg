@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 372" width="640" height="372" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Decode throughput by batch size">
+<rect width="640" height="372" fill="#ffffff"/>
+<text x="16" y="26" font-size="14" font-weight="600" fill="#191919">Decode throughput by batch size</text>
+<text x="16" y="44" font-size="12" fill="#666666">phi-4-mini-q4km: aggregate tok/s, median of 3 runs; 64-token prompts, 128 new tokens each</text>
+<line x1="56" y1="324.0" x2="544" y2="324.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="328.0" font-size="11" text-anchor="end" fill="#666666">0</text>
+<line x1="56" y1="262.0" x2="544" y2="262.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="266.0" font-size="11" text-anchor="end" fill="#666666">100</text>
+<line x1="56" y1="200.0" x2="544" y2="200.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="204.0" font-size="11" text-anchor="end" fill="#666666">200</text>
+<line x1="56" y1="138.0" x2="544" y2="138.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="142.0" font-size="11" text-anchor="end" fill="#666666">300</text>
+<line x1="56" y1="76.0" x2="544" y2="76.0" stroke="#e3e3e3" stroke-width="1"/>
+<text x="48" y="80.0" font-size="11" text-anchor="end" fill="#666666">400</text>
+<text x="72.0" y="342" font-size="11" text-anchor="middle" fill="#666666">1</text>
+<text x="150.7" y="342" font-size="11" text-anchor="middle" fill="#666666">2</text>
+<text x="196.7" y="342" font-size="11" text-anchor="middle" fill="#666666">3</text>
+<text x="229.3" y="342" font-size="11" text-anchor="middle" fill="#666666">4</text>
+<text x="308.0" y="342" font-size="11" text-anchor="middle" fill="#666666">8</text>
+<text x="321.4" y="342" font-size="11" text-anchor="middle" fill="#666666">9</text>
+<text x="386.7" y="342" font-size="11" text-anchor="middle" fill="#666666">16</text>
+<text x="465.3" y="342" font-size="11" text-anchor="middle" fill="#666666">32</text>
+<text x="544.0" y="342" font-size="11" text-anchor="middle" fill="#666666">64</text>
+<text x="300.0" y="364" font-size="11" text-anchor="middle" fill="#666666">batch size (sequences decoded together), log scale</text>
+<polyline points="72.0,294.4 79.5,292.4 87.1,290.2 94.6,287.9 102.2,285.4 109.7,282.8 117.3,280.0 124.8,276.9 132.4,273.7 139.9,270.2 147.4,266.5 155.0,262.6 162.5,258.4 170.1,253.9 177.6,249.0 185.2,243.9 192.7,238.4 200.3,232.5 207.8,226.2 215.3,219.5 222.9,212.3 230.4,204.6 238.0,196.4 245.5,187.7 253.1,178.3 260.6,168.3 268.2,157.6 275.7,146.1 283.2,133.9 290.8,120.8 298.3,106.9 305.9,91.9 313.4,76.0" fill="none" stroke="#666666" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="319.4" y="70.0" font-size="12" text-anchor="start" fill="#666666">linear scaling</text>
+<polyline points="72.0,294.4 150.7,283.4 196.7,282.3 229.3,287.8 308.0,287.1 321.4,254.1 386.7,205.4 465.3,110.0 468.8,189.4 544.0,88.7" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="72.0" cy="294.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="150.7" cy="283.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="196.7" cy="282.3" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="229.3" cy="287.8" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="308.0" cy="287.1" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="321.4" cy="254.1" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="386.7" cy="205.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="465.3" cy="110.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="468.8" cy="189.4" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="544.0" cy="88.7" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="82.0" y="312.4" font-size="12" fill="#191919">48 tok/s</text>
+<text x="554.0" y="92.7" font-size="12" fill="#191919">380 tok/s</text>
+</svg>

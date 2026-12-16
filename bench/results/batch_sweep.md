@@ -57,3 +57,18 @@ Phase 4 batch-size sweep, extended to 32 and 64 sequences to find the plateau. R
 - Speedup is relative to the smallest batch size. `of linear` is the speedup as a share of what scaling in proportion to batch size would give.
 - The dashed line in the chart is that proportional scaling.
 - Nothing is detokenized or streamed and there is no HTTP in the path, so these are engine numbers, not server numbers.
+
+## Addendum, 2026-12-16: batch sizes 3, 9 and 33
+
+Everything above is the Phase 4 run, on battery, unchanged. These three sizes sit at the points where the Metal backend changes how it does the weight matmuls: 3 is the last size on the matrix-vector kernel, 9 the first on the matrix-matrix kernel, and 33 the first that needs a second block of 32 columns. They were measured in a second run, `batch_sweep_boundary.md`: the same context shape and the same prompts, on AC power, median of 3 runs, with the seven sizes above measured again beside them.
+
+| batch size | aggregate tok/s | step time (ms) | its neighbour in the same run | predicted before the run (NOTES.md) |
+|---|---:|---:|---|---:|
+| 3 | 67.3 | 44.6 | 4: 58.3 tok/s, 68.5 ms | ≈ 75 |
+| 9 | 112.8 | 79.8 | 8: 59.6 tok/s, 134.1 ms | ≈ 110 |
+| 33 | 217.1 | 152.2 | 32: 345.2 tok/s, 92.8 ms | ≈ 220 |
+
+- Nine sequences take 40% less time per step than eight and give 1.89 times the throughput.
+- Thirty-three take 64% more time per step than thirty-two and give 0.63 times the throughput.
+- Three are faster than four or eight, but 10% short of the estimate.
+- AC against battery: the seven repeated sizes are within 0.7% of the table above. The largest difference is at batch size 1, 47.7 against 48.0 tok/s.
