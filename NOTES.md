@@ -311,3 +311,7 @@ The chat client (`examples/chat.py`) and its compaction experiment were built in
 - Recall of a planted name and lucky number after compaction: 0/3 with the narrative summary, 6/6 with the summary in the "Facts about the user" framing.
 - In every run the summary itself contained both facts, so each miss is the model not using a fact it was given.
 - Small samples (three to six runs per variant, one model, one script). The caveats and limits are listed in that file.
+
+## 2026-12-16 — Decision: Phase 4 gate closed as amended
+
+Michael, after reviewing Phase 4: "gate closed as amended: the sweep found no near-linear region on this backend, and that finding replaces the gate's assumption." PLAN.md's gate text ("shows the near-linear region and the plateau") is unchanged; the amendment is recorded here and in README's Phase 4 entry.
