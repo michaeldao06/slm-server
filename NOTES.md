@@ -515,3 +515,27 @@ The sequential engine gives the same 16 replies as the batched engine does alone
 What this run adds beyond Phase 4: requests joining a running batch (15 of 16), waiting for a slot, and being moved to another seq id while they run (9 to 14 moves per run). The logits of a moved request stay at drift scale, so the copy of a KV stream is exact on this model as it is on the tiny one.
 
 Tests: 209 pass. The mock-engine tests through the API are in `tests/test_batched_engine.py`: admission and retirement step by step, with requests ending by max_tokens and by a stop sequence, continuous against static (`test_continuous_admits_into_a_freed_slot_and_static_waits_for_the_batch`); cancellation by a client that disconnects while generating and while queued, streaming or not; and the same replies as the sequential mock engine at 1, 2 and 16 slots.
+
+## 2026-12-16 — Phase 5 predictions: sequential, static and continuous on baseline_mix (written before the benchmarks)
+
+**Michael's prediction**, verbatim:
+
+> At concurrency 8 (baseline_mix), continuous batching cuts TTFT p50 from 31.7 s to ~2-4 s, but aggregate throughput barely moves (~35 tok/s vs 31.5): 8 running sequences sit in the 4-8-token kernel band (~17 ms per sequence per step), and the workload is prefill-heavy (~1.4 s of prefill vs ~2.5 s of decode per request). Per-request decode falls from ~45 to ~7 tok/s, so mean latency stays ~30 s. Static is worse than continuous on short-request latency. At concurrency 16, continuous reaches ~55-60 tok/s because 16 sequences use the matrix-matrix kernel; prefill then caps throughput near ~80 tok/s.
+
+**Claude's prediction**, added on my own account. It comes from a paper model of the engine loop, not from a feeling: the 48 requests of baseline_mix with their token counts, prefill at 557 tok/s, the step times by number of running sequences measured in `bench/results/kv_layout.md` (consecutive ids), 1 ms on top for every sampled token, a closed loop of 8 or 16 clients, and static admitting only into an empty batch. On the one case already measured it gives 31.9 tok/s, TTFT p50 31.8 s and short-request latency p50 32.6 / p99 40.9 s for the sequential server with 8 clients, against the recorded 31.5, 31.68, 31.68 and 41.30.
+
+| run | tok/s | TTFT p50 (s) | short requests: latency p50 (s) | short requests: latency p99 (s) | per-request decode tok/s, p50 |
+|---|---:|---:|---:|---:|---:|
+| 8 clients, static | 36 | 15 | 21 | 37 | 10 |
+| 8 clients, continuous | 36 | 2.1 | 8.7 | 17 | 5 |
+| 16 clients, sequential | 32 | 64 | 67 | 78 | 45 |
+| 16 clients, static | 41 | 25 | 33 | 64 | 6 |
+| 16 clients, continuous | 56 | 4.1 | 12 | 30 | 5 |
+
+What I expect beyond Michael's numbers, which the model agrees with nearly everywhere:
+
+- At 8 clients static and continuous have the same throughput, within about 2%. A full batch of 8 sits in the expensive 4-to-8 band, and a static batch that drains passes through the cheap 1-to-3 band, so keeping the batch full buys nothing on this backend. The gate's "at equal throughput" should hold without any tuning. At 16 clients it does not: continuous is about a third faster than static.
+- Continuous halves the short requests' p99 latency against static at both concurrencies (17 against 37 s, 30 against 64 s), and what sets its p99 is the opening burst, not the steady state: all clients arrive at once and their prompts are prefilled one after another before the first shared step, 12.6 s for the first 8 prompts and 26.2 s for the first 16.
+- Long requests pay for it. With every joiner's prefill pausing the batch, latency p99 over all requests is about 66 s with continuous at 8 clients, against 46 s sequential.
+- Per-request decode comes out nearer 5 tok/s than 7.
+- Static's first batch is a single request (there is no batching window), the second one is everyone else.
