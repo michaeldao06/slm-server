@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 774 336" width="774" height="336" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Sequential, static and continuous batching on one mixed workload">
+<rect width="774" height="336" fill="#ffffff"/>
+<text x="16" y="26" font-size="14" font-weight="600" fill="#191919">Sequential, static and continuous batching on one mixed workload</text>
+<text x="16" y="44" font-size="12" fill="#666666">Median of 3 runs; short requests are those with max_tokens 32, all runs pooled</text>
+<text x="148" y="72" font-size="12" font-weight="600" fill="#191919">Aggregate throughput</text>
+<text x="148" y="88" font-size="11" fill="#666666">tok/s, higher is better</text>
+<text x="354" y="72" font-size="12" font-weight="600" fill="#191919">Short requests: p99 latency</text>
+<text x="354" y="88" font-size="11" fill="#666666">seconds, lower is better</text>
+<text x="560" y="72" font-size="12" font-weight="600" fill="#191919">Time to first token, p50</text>
+<text x="560" y="88" font-size="11" fill="#666666">seconds, lower is better</text>
+<text x="16" y="112" font-size="12" font-weight="600" fill="#191919">8 clients (baseline_mix)</text>
+<line x1="148" y1="122" x2="148" y2="204" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="354" y1="122" x2="354" y2="204" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="560" y1="122" x2="560" y2="204" stroke="#e3e3e3" stroke-width="1"/>
+<text x="28" y="141.0" font-size="12" fill="#191919">sequential</text>
+<path d="M148,129.0 h65.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-65.0 z" fill="#257de0"/>
+<text x="223.0" y="141.0" font-size="12" fill="#191919">31.5</text>
+<path d="M354,129.0 h58.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-58.0 z" fill="#257de0"/>
+<text x="422.0" y="141.0" font-size="12" fill="#191919">41.3 s</text>
+<path d="M560,129.0 h59.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-59.8 z" fill="#257de0"/>
+<text x="629.8" y="141.0" font-size="12" fill="#191919">31.7 s</text>
+<text x="28" y="167.0" font-size="12" fill="#191919">static</text>
+<path d="M148,155.0 h77.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-77.3 z" fill="#f47230"/>
+<text x="235.3" y="167.0" font-size="12" fill="#191919">37.1</text>
+<path d="M354,155.0 h51.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-51.0 z" fill="#f47230"/>
+<text x="415.0" y="167.0" font-size="12" fill="#191919">36.6 s</text>
+<path d="M560,155.0 h24.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-24.5 z" fill="#f47230"/>
+<text x="594.5" y="167.0" font-size="12" fill="#191919">14.1 s</text>
+<text x="28" y="193.0" font-size="12" fill="#191919">continuous</text>
+<path d="M148,181.0 h76.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-76.5 z" fill="#00b894"/>
+<text x="234.5" y="193.0" font-size="12" fill="#191919">36.7</text>
+<path d="M354,181.0 h21.6 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-21.6 z" fill="#00b894"/>
+<text x="385.6" y="193.0" font-size="12" fill="#191919">17.1 s</text>
+<path d="M560,181.0 h0.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-0.0 z" fill="#00b894"/>
+<text x="570.0" y="193.0" font-size="12" fill="#191919">1.7 s</text>
+<text x="16" y="228" font-size="12" font-weight="600" fill="#191919">16 clients (baseline_mix_c16)</text>
+<line x1="148" y1="238" x2="148" y2="320" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="354" y1="238" x2="354" y2="320" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="560" y1="238" x2="560" y2="320" stroke="#e3e3e3" stroke-width="1"/>
+<text x="28" y="257.0" font-size="12" fill="#191919">sequential</text>
+<path d="M148,245.0 h66.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-66.4 z" fill="#257de0"/>
+<text x="224.4" y="257.0" font-size="12" fill="#191919">32.1</text>
+<path d="M354,245.0 h124.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-124.0 z" fill="#257de0"/>
+<text x="488.0" y="257.0" font-size="12" fill="#191919">85.3 s</text>
+<path d="M560,245.0 h124.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-124.0 z" fill="#257de0"/>
+<text x="694.0" y="257.0" font-size="12" fill="#191919">63.5 s</text>
+<text x="28" y="283.0" font-size="12" fill="#191919">static</text>
+<path d="M148,271.0 h90.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-90.8 z" fill="#f47230"/>
+<text x="248.8" y="283.0" font-size="12" fill="#191919">43.3</text>
+<path d="M354,271.0 h87.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-87.2 z" fill="#f47230"/>
+<text x="451.2" y="283.0" font-size="12" fill="#191919">60.7 s</text>
+<path d="M560,271.0 h41.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-41.2 z" fill="#f47230"/>
+<text x="611.2" y="283.0" font-size="12" fill="#191919">22.4 s</text>
+<text x="28" y="309.0" font-size="12" fill="#191919">continuous</text>
+<path d="M148,297.0 h124.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-124.0 z" fill="#00b894"/>
+<text x="282.0" y="309.0" font-size="12" fill="#191919">58.4</text>
+<path d="M354,297.0 h40.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-40.5 z" fill="#00b894"/>
+<text x="404.5" y="309.0" font-size="12" fill="#191919">29.7 s</text>
+<path d="M560,297.0 h2.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-2.3 z" fill="#00b894"/>
+<text x="572.3" y="309.0" font-size="12" fill="#191919">3.1 s</text>
+</svg>

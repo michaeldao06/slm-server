@@ -539,3 +539,51 @@ What I expect beyond Michael's numbers, which the model agrees with nearly every
 - Long requests pay for it. With every joiner's prefill pausing the batch, latency p99 over all requests is about 66 s with continuous at 8 clients, against 46 s sequential.
 - Per-request decode comes out nearer 5 tok/s than 7.
 - Static's first batch is a single request (there is no batching window), the second one is everyone else.
+
+## 2026-12-16 — Phase 5: sequential, static and continuous on baseline_mix, measured, against both predictions
+
+Five results of three runs each, 06:25 to 07:12, each against a freshly started server: AC power (battery 80% throughout), Low Power Mode off, no other model process, GPU 0 to 3% busy before each start, clean tree. Full tables, the server-log analysis and the chart are in `bench/results/phase5.md`; the sequential row for 8 clients is the recorded `flash_attn` baseline of 2026-12-15.
+
+| clients | mode | tok/s | TTFT p50 (s) | short requests: latency p50 (s) | short requests: latency p99 (s) | latency p99, all (s) | per-request decode tok/s, p50 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 8 | sequential | 31.5 | 31.68 | 31.68 | 41.30 | 46.27 | 45.6 |
+| 8 | static | 37.1 | 14.13 | 21.14 | 36.65 | 47.38 | 9.2 |
+| 8 | continuous | 36.7 | 1.68 | 8.59 | 17.09 | 65.49 | 5.1 |
+| 16 | sequential | 32.1 | 63.55 | 69.82 | 85.30 | 87.31 | 46.5 |
+| 16 | static | 43.3 | 22.44 | 35.53 | 60.75 | 75.24 | 5.6 |
+| 16 | continuous | 58.4 | 3.13 | 11.50 | 29.65 | 79.02 | 4.8 |
+
+**The gate.** "Continuous beats static on short-request latency at equal throughput on the standard scenario": 17.09 against 36.65 s at p99 and 8.59 against 21.14 s at p50, at 36.7 against 37.1 tok/s. Continuous is 1.0% behind on throughput, and that is a real difference (each mode's three runs agree to within 0.02 tok/s). I have not declared the gate closed: whether 1% is "equal" is Michael's call.
+
+**Against Michael's prediction.** Right on nearly every count. TTFT p50 with 8 clients came out at 1.68 s, just under his 2 to 4 s. Throughput 36.7 tok/s against his 35. A step of 8 sequences costs 17.6 ms per sequence (his 17), a request costs 1.37 s of prefill and 2.40 s of decode (his 1.4 and 2.5), mean latency is 29.9 s (his 30; sequential 33.7), static is worse than continuous on short-request latency, and 16 clients give 58.4 tok/s (his 55 to 60). One number is off: per-request decode fell to 5.1 tok/s, not 7. One token per 141 ms step is 7.1 tok/s; the pauses for other requests' prefills take it to 5.1. The last claim, that prefill caps throughput near 80 tok/s, was not tested, since no run had more than 16 sequences. What the logs give is the arithmetic around it: prefill alone caps this workload at 104 tok/s (64.7 s for the prompts of one run), 16 sequences always running would give 64, and 80 needs decode at about 340 tok/s, which is what Phase 4's sweep measured at 32 sequences.
+
+**Against mine** (predicted / measured):
+
+| run | tok/s | TTFT p50 (s) | short p50 (s) | short p99 (s) | decode tok/s, p50 |
+|---|---:|---:|---:|---:|---:|
+| 8 clients, static | 36 / 37.1 | 15 / 14.13 | 21 / 21.14 | 37 / 36.65 | 10 / 9.2 |
+| 8 clients, continuous | 36 / 36.7 | 2.1 / 1.68 | 8.7 / 8.59 | 17 / 17.09 | 5 / 5.1 |
+| 16 clients, sequential | 32 / 32.1 | 64 / 63.55 | 67 / 69.82 | 78 / 85.30 | 45 / 46.5 |
+| 16 clients, static | 41 / 43.3 | 25 / 22.44 | 33 / 35.53 | 64 / 60.75 | 6 / 5.6 |
+| 16 clients, continuous | 56 / 58.4 | 4.1 / 3.13 | 12 / 11.50 | 30 / 29.65 | 5 / 4.8 |
+
+The paper model was within 6% on throughput and on the short requests' p99 in the four batched runs. It was too slow everywhere because it charged 1 ms for each sampled token; the server's step times, which include sampling, sit about 1 ms above the replay's for a whole step of 8, so the cost is nearer 0.1 ms a token. It was 20 to 25% too pessimistic on TTFT under continuous. And it had static's first batch wrong: I expected a single request, with everyone else in the second batch. The burst went in as one batch in five of the six static runs, because the engine thread tokenizes each prompt as it takes it from its inbox and the other requests arrive meanwhile.
+
+**What the measurement showed that neither prediction said.**
+
+- Static batches are not full. With 8 slots a run's batches are 8, 5, 4, 6, 4, 7, 5, 5, 4: the clients whose requests end in a batch's last step have not sent their next one when the next batch is admitted, so the population splits and the mean step carries 3.45 sequences. On this backend that costs static nothing, because 2 or 3 sequences a step yield more tokens per second (62 to 64) than 8 (57). It is why static is 1% ahead at 8 clients.
+- Static depends on arrival timing. With 16 clients two runs formed batches of 16, 12, 10, 10 and gave 43.3 tok/s; in the third the burst split 2 + 14 and the run gave 40.8. Continuous repeats to about 0.1 tok/s.
+- Continuous's short-request p99 is the opening burst and nothing else: 17.1 s with 8 clients, 29.6 s with 16, the time to prefill the burst's prompts one after another plus 32 steps. After the burst a short request takes 8.6 s at the median and at most 11.5 s with 8 clients. So the p99 in the chart is a property of a closed loop that starts all clients at once, and the steady-state gap to static (median 24.4 s) is wider than the chart shows.
+- Long requests pay. Latency p99 over all requests rises from 46 s (sequential) to 65 s under continuous with 8 clients, and the 256-token requests' median from 36 to 53 s. This is pause-the-world prefill: prefill is 205.7 s of the 565.5 s the 8-slot continuous server spent in the model, and every second of it stops every running request.
+- Memory at 16 slots: the server holds 10.4 GiB, free memory falls to 11%, the pressure level goes to 2 (warning), and 47 to 60 MB were swapped out per result. Step and prefill times did not move (a step of 16 takes 98 to 100 ms, prefill 550 tok/s), so the 4096-token limit stands, with that cost to whatever else is running.
+
+**Not done, for the stretch list rather than this phase.** Padding a step of 4 to 8 sequences to 9 tokens would move it to the matrix-matrix kernel (a step of 10 takes 87 ms where a step of 8 takes 141). By arithmetic that is about a third more throughput at 8 clients; it is untested. Splitting such a step into passes of at most 3 is the other way out of the band. Neither is implemented. When several requests retire in the same step, the engine can move a request that is itself about to retire: a wasted stream copy of about 12 ms, at most one per retirement, under 0.3% of a run. Static has no batching window. Prefill is not chunked.
+
+**Choices I made without asking, for review.**
+
+- `SLM_SCHEDULER` still defaults to `sequential`. Continuous is ready to be the default; I left the switch to Michael because it changes what `python -m server` does and its memory use (4 GiB of KV cache at the default 8 slots).
+- The sequential baseline for 8 clients was not re-run tonight; the comparison uses the recorded one, as instructed. Tonight's 16-client sequential run puts the same engine at 32.1 tok/s, 2% above the recorded 31.5.
+- Extra runs beyond the brief: three memory-control replays (`kv_layout_16x2048`, `kv_layout_16x4096_repeat`, `kv_layout_16x2048_repeat`) and the static-mode pass of the correctness check.
+- Engine changes after step 1: seq-id compaction (step 2's decision), and a step that fails half-way now fails every request holding a slot and empties the context.
+- New bench code: `bench/kv_layout.py`, `bench/continuous_check.py`, `bench/compare.py`, and `comparison_chart_svg` in `bench/stats.py`.
+- I added my own prediction next to Michael's before the benchmarks.
