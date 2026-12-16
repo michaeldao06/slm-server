@@ -22,12 +22,24 @@ TOKEN_BUDGET = 1500
 MAX_USER_TURNS = 8
 KEEP_EXCHANGES = 2  # most recent user+assistant pairs kept verbatim
 SUMMARY_MAX_TOKENS = 150
-SUMMARY_HEADER = "Summary of the conversation so far:\n"
+# The summary is written as facts about "the user" and handed to the model as
+# what that user told it earlier. A plain third-person narrative of the
+# conversation kept the facts, but Phi-4-mini did not connect them to the person
+# it was talking to and met "what's my name?" with a privacy refusal.
+SUMMARY_HEADER = (
+    "You are continuing an earlier conversation with this user. "
+    "What they told you earlier:\n"
+)
 SUMMARIZE_INSTRUCTION = (
-    "Summarize the conversation transcript you are given in at most 100 words. "
-    "Preserve every name, fact, number, and decision. If the transcript begins "
-    "with a summary of earlier turns, carry its content forward. Reply with the "
-    "summary only."
+    "Write notes on the conversation transcript you are given, in exactly this format:\n\n"
+    "Facts about the user:\n"
+    "- <one bullet per lasting fact the user stated about themselves, as a short sentence "
+    'starting with "The user">\n'
+    "Conversation so far: <one sentence naming the topics discussed and any decisions>\n\n"
+    "Facts are things like the user's name, numbers, preferences, and decisions. Questions "
+    "the user asked are not facts; they belong in the one-sentence conversation line. "
+    'Refer to the user only as "the user", never as "you". If the transcript begins with '
+    "earlier notes, carry their facts forward. Stay under 100 words. Reply with the notes only."
 )
 HELP = """\
 /compact   summarize older turns now
