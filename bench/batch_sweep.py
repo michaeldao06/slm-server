@@ -24,7 +24,6 @@ result files are never overwritten.
 """
 
 import argparse
-import json
 import math
 import random
 import re
@@ -38,7 +37,7 @@ from server.config import Config
 from server.engine import N_BATCH, BatchedLlama, generate_static
 
 from . import stats
-from .loadgen import INSTRUCTION, RESULTS_DIR, WORDS, _command, environment
+from .loadgen import INSTRUCTION, RESULTS_DIR, WORDS, _command, environment, write_json
 
 PROMPT_TOKENS = 64  # default prompt length; bench.batch_check rebuilds the sweep's prompts with it
 WARMUP_TOKENS = 8
@@ -245,22 +244,10 @@ def main() -> int:
     llm.load()
     with closing(llm):
         prompts = [llm.tokenize(c) for c in fixed_conversations(llm.tokenize, sizes[-1], args.prompt_tokens)]
-        for size in sizes:
-            measure(llm, prompts, WARMUP_TOKENS, size)
-        records = []
-        for round_number in range(1, args.runs + 1):
-            for size in sizes:
-                record = {"round": round_number, **measure(llm, prompts, args.max_new, size)}
-                records.append(record)
-                print(
-                    f"round {round_number}  batch {size:>3}  {record['tok_s']:7.1f} tok/s  "
-                    f"step {record['step_ms']:6.1f} ms{'' if record['valid'] else '  INVALID: a sequence ended early'}",
-                    flush=True,
-                )
         meta = {
             **environment(),
             "battery_start": battery_start,
-            "battery_end": battery_percent(),
+            "battery_end": None,
             "note": args.note,
             "model": config.model_id,
             "n_ctx": llm.n_ctx,
@@ -275,11 +262,35 @@ def main() -> int:
             "runs": args.runs,
             "warmup_tokens": WARMUP_TOKENS,
         }
+        # Each run goes to disk as it finishes, so a failure part-way keeps the runs before it.
+        records = []
+        raw = {"meta": meta, "status": "running", "runs": records}
+        RESULTS_DIR.mkdir(exist_ok=True)
+        write_json(targets[1], raw)
+        try:
+            for size in sizes:
+                measure(llm, prompts, WARMUP_TOKENS, size)
+            for round_number in range(1, args.runs + 1):
+                for size in sizes:
+                    record = {"round": round_number, **measure(llm, prompts, args.max_new, size)}
+                    records.append(record)
+                    write_json(targets[1], raw)
+                    print(
+                        f"round {round_number}  batch {size:>3}  {record['tok_s']:7.1f} tok/s  "
+                        f"step {record['step_ms']:6.1f} ms{'' if record['valid'] else '  INVALID: a sequence ended early'}",
+                        flush=True,
+                    )
+        except BaseException as exc:
+            raw["status"] = f"failed: {type(exc).__name__}: {exc}" if isinstance(exc, Exception) else "interrupted"
+            write_json(targets[1], raw)
+            print(f"{len(records)} runs finished before the failure; their raw records are in {targets[1]}", file=sys.stderr)
+            raise
+        meta["battery_end"] = battery_percent()
 
     rows = summarize(records)
-    RESULTS_DIR.mkdir(exist_ok=True)
+    raw.update(status="complete", summary=rows)
+    write_json(targets[1], raw)
     targets[0].write_text(report_markdown(f"Batch-size sweep: {out}", meta, rows, records, chart_name))
-    targets[1].write_text(json.dumps({"meta": meta, "summary": rows, "runs": records}, indent=1) + "\n")
     targets[2].write_text(chart_svg(meta, rows))
     print()
     print(stats.text_table(*table(SUMMARY_COLUMNS, rows)))

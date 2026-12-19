@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import itertools
 import json
+import os
 import platform
 import random
 import subprocess
@@ -373,6 +374,13 @@ def build_charts(out: str, runs: list[dict]) -> dict[str, tuple[str, str]]:
     return charts
 
 
+def write_json(path: Path, data: dict) -> None:
+    """Replace `path` in one step, so an interrupted write cannot leave half a file."""
+    scratch = path.with_name(path.name + ".tmp")
+    scratch.write_text(json.dumps(data, indent=1) + "\n")
+    os.replace(scratch, path)
+
+
 async def main_async(args: argparse.Namespace) -> int:
     scenario = Scenario.load(args.scenario)
     out = args.out or f"{scenario.name}-{datetime.now():%Y%m%d-%H%M%S}"
@@ -402,14 +410,29 @@ async def main_async(args: argparse.Namespace) -> int:
             "server": server,
             "note": args.note,
         }
-        runs = []
-        for i in range(args.runs):
-            print(f"run {i + 1}/{args.runs}: {scenario.num_requests} requests at concurrency {scenario.concurrency} ...", flush=True)
-            runs.append(await run_once(client, model, scenario))
-            if runs[-1]["problems"]:
-                raise RuntimeError(f"run {i + 1} was not the server's only traffic: {'; '.join(runs[-1]['problems'])}")
-            s = runs[-1]["summary"]
-            print(f"  {s['throughput_tok_s']:.1f} tok/s over {s['wall_s']:.1f} s, {s['errors']} errors", flush=True)
+        # The raw records go to disk as each run finishes, so a failure in a later run keeps the earlier ones.
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        raw = {"meta": meta, "scenario": asdict(scenario), "status": "running", "runs": []}
+        runs = raw["runs"]
+        write_json(targets[1], raw)
+        try:
+            for i in range(args.runs):
+                print(f"run {i + 1}/{args.runs}: {scenario.num_requests} requests at concurrency {scenario.concurrency} ...", flush=True)
+                runs.append(await run_once(client, model, scenario))
+                write_json(targets[1], raw)
+                if runs[-1]["problems"]:
+                    raise RuntimeError(f"run {i + 1} was not the server's only traffic: {'; '.join(runs[-1]['problems'])}")
+                s = runs[-1]["summary"]
+                print(f"  {s['throughput_tok_s']:.1f} tok/s over {s['wall_s']:.1f} s, {s['errors']} errors", flush=True)
+        except Exception as exc:
+            raw["status"] = f"failed: {type(exc).__name__}: {exc}"
+            write_json(targets[1], raw)
+            print(f"{exc}\n{len(runs)} of {args.runs} runs finished; their raw records are in {targets[1]}", file=sys.stderr)
+            return 1
+        except BaseException:
+            raw["status"] = "interrupted"
+            write_json(targets[1], raw)
+            raise
 
     pooled = [r for run in runs for r in run["requests"]]
     summaries = [run["summary"] for run in runs]
@@ -419,16 +442,15 @@ async def main_async(args: argparse.Namespace) -> int:
     print(stats.text_table(*stats.breakdown_rows(pooled, "max_tokens", "max_tokens")))
     print()
 
+    raw["status"] = "complete"
+    if len(runs) > 1:
+        raw["median"] = stats.median_summary(summaries)
+    write_json(targets[1], raw)
     charts = build_charts(out, runs)
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     for name, (_, svg) in charts.items():
         (RESULTS_DIR / name).write_text(svg)
     title = f"{out} ({scenario.name})" if args.out else out
     targets[0].write_text(report_markdown(title, meta, scenario, runs, {n: alt for n, (alt, _) in charts.items()}))
-    raw = {"meta": meta, "scenario": asdict(scenario), "runs": runs}
-    if len(runs) > 1:
-        raw["median"] = stats.median_summary(summaries)
-    targets[1].write_text(json.dumps(raw, indent=1) + "\n")
     print(f"wrote {targets[0]} and {targets[1]}")
     return 1 if any(s["errors"] for s in summaries) else 0
 

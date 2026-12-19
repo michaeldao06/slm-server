@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import json
 import re
 import subprocess
@@ -1091,8 +1092,117 @@ async def test_a_result_records_what_the_server_says_it_is_or_that_it_does_not_s
 
 
 @pytest.mark.anyio
-async def test_a_run_that_shared_the_server_stops_the_command(monkeypatch, tmp_path):
+async def test_a_run_that_shared_the_server_stops_the_command_and_keeps_its_records(monkeypatch, tmp_path, capsys):
     app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
     serve_through(monkeypatch, tmp_path, SecondClient(app, at=5))
-    with pytest.raises(RuntimeError, match="run 1 was not the server's only traffic: the server counted 6 requests during the run but this client sent 5"):
-        await loadgen.main_async(cli_args(tmp_path))
+    assert await loadgen.main_async(cli_args(tmp_path)) == 1
+    assert "run 1 was not the server's only traffic: the server counted 6 requests during the run but this client sent 5" in capsys.readouterr().err
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert result["status"].startswith("failed: RuntimeError: run 1 was not the server's only traffic")
+    (run,) = result["runs"]  # the run is kept, flagged, and the second one never started
+    assert len(run["problems"]) == 1 and len(run["requests"]) == 4
+    assert not (tmp_path / "toy.md").exists()
+
+
+@pytest.mark.anyio
+async def test_runs_reach_the_disk_as_they_finish_so_a_late_failure_keeps_them(monkeypatch, tmp_path, capsys):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    on_disk = []
+    real_run_once = loadgen.run_once
+
+    async def failing_third_run(client, model, sc):
+        if path.exists():
+            on_disk.append(json.loads(path.read_text()))
+        if len(on_disk) == 3:  # the file is there before the first run and after each one
+            raise RuntimeError("warm-up request failed: boom")
+        return await real_run_once(client, model, sc)
+
+    path = tmp_path / "toy.json"
+    monkeypatch.setattr(loadgen, "run_once", failing_third_run)
+    assert await loadgen.main_async(cli_args(tmp_path, runs=3)) == 1
+    assert [(d["status"], len(d["runs"])) for d in on_disk] == [("running", 0), ("running", 1), ("running", 2)]
+    assert "2 of 3 runs finished" in capsys.readouterr().err
+    result = json.loads(path.read_text())
+    assert (result["status"], len(result["runs"])) == ("failed: RuntimeError: warm-up request failed: boom", 2)
+    assert all(len(run["requests"]) == 4 and run["summary"]["errors"] == 0 for run in result["runs"])
+    assert result["meta"]["engine"] == "mock" and result["scenario"]["name"] == "toy"
+    assert not (tmp_path / "toy.md").exists() and not list(tmp_path.glob("*.tmp"))
+
+    monkeypatch.setattr(loadgen, "run_once", real_run_once)  # the name is taken, the failed result is not overwritten
+    assert await loadgen.main_async(cli_args(tmp_path, runs=3)) == 2
+    assert json.loads(path.read_text()) == result
+
+
+@pytest.mark.anyio
+async def test_an_interrupted_command_marks_the_result_and_lets_the_interrupt_through(monkeypatch, tmp_path):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    real_run_once = loadgen.run_once
+    calls = []
+
+    async def cancelled_second_run(client, model, sc):
+        calls.append(1)
+        if len(calls) == 2:
+            raise asyncio.CancelledError
+        return await real_run_once(client, model, sc)
+
+    monkeypatch.setattr(loadgen, "run_once", cancelled_second_run)
+    with pytest.raises(asyncio.CancelledError):
+        await loadgen.main_async(cli_args(tmp_path, runs=3))
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert (result["status"], len(result["runs"])) == ("interrupted", 1)
+
+
+@pytest.mark.anyio
+async def test_a_complete_result_says_so_and_carries_the_median(monkeypatch, tmp_path):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    assert await loadgen.main_async(cli_args(tmp_path, runs=3)) == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert (result["status"], len(result["runs"])) == ("complete", 3) and "median" in result
+    assert (tmp_path / "toy.md").exists() and not list(tmp_path.glob("*.tmp"))
+
+
+def sweep_main(monkeypatch, tmp_path, *argv: str) -> int:
+    """batch_sweep.main() over the toy model, writing into tmp_path."""
+    monkeypatch.setattr(batch_sweep, "BatchedLlama", ToyLlama)
+    monkeypatch.setattr(batch_sweep, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(batch_sweep, "environment", lambda: dict(date="d", platform="p", python="3", power="AC", commit="c"))
+    monkeypatch.setattr(batch_sweep, "battery_percent", lambda: 80)
+    monkeypatch.setattr(sys, "argv", ["batch_sweep", "--max-new", "6", "--out", "toy", *argv])
+    return batch_sweep.main()
+
+
+def test_sweep_runs_reach_the_disk_as_they_finish_so_a_late_failure_keeps_them(monkeypatch, tmp_path, capsys):
+    measure = batch_sweep.measure
+    calls, on_disk = [], []
+
+    def failing_late(llm, prompts, max_new, batch_size):
+        calls.append((max_new, batch_size))
+        path = tmp_path / "toy.json"
+        if len(calls) > 3 and path.exists():  # after the three untimed runs
+            on_disk.append(len(json.loads(path.read_text())["runs"]))
+        if len(calls) == 3 + 4:  # the fourth timed run: round 2, batch size 1
+            raise RuntimeError("decode failed")
+        return measure(llm, prompts, max_new, batch_size)
+
+    monkeypatch.setattr(batch_sweep, "measure", failing_late)
+    with pytest.raises(RuntimeError, match="decode failed"):
+        sweep_main(monkeypatch, tmp_path, "--batch-sizes", "1", "2", "4", "--runs", "2")
+    assert on_disk == [0, 1, 2, 3]  # written before the first run and after every run
+    assert "3 runs finished before the failure" in capsys.readouterr().err
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert result["status"] == "failed: RuntimeError: decode failed"
+    assert [(r["round"], r["batch_size"]) for r in result["runs"]] == [(1, 1), (1, 2), (1, 4)]
+    assert result["meta"]["battery_start"] == 80 and result["meta"]["battery_end"] is None
+    assert "summary" not in result and not (tmp_path / "toy.md").exists() and not list(tmp_path.glob("*.tmp"))
+
+    assert sweep_main(monkeypatch, tmp_path, "--batch-sizes", "1", "--runs", "1") == 2  # the failed result stays
+
+
+def test_a_complete_sweep_says_so(monkeypatch, tmp_path):
+    assert sweep_main(monkeypatch, tmp_path, "--batch-sizes", "1", "2", "--runs", "2") == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert (result["status"], len(result["runs"]), len(result["summary"])) == ("complete", 4, 2)
+    assert result["meta"]["battery_end"] == 80
