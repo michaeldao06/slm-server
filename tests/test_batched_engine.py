@@ -846,11 +846,13 @@ def test_scheduler_and_max_seqs_come_from_the_environment_and_pick_the_engine(mo
 
 
 def test_prefill_chunk_comes_from_the_environment_and_only_continuous_batching_uses_it(monkeypatch):
-    assert Config().prefill_chunk == 256
-    assert build_engine(Config(engine="mock", scheduler="continuous"))._prefill_chunk == 256
+    assert Config().prefill_chunk == 0  # off by default: Phase 5.5's gate failed (NOTES.md)
+    assert build_engine(Config(engine="mock", scheduler="continuous"))._prefill_chunk == 0
 
     monkeypatch.setenv("SLM_SCHEDULER", "continuous")
     monkeypatch.setenv("SLM_ENGINE", "mock")
+    monkeypatch.setenv("SLM_PREFILL_CHUNK", "512")
+    assert build_engine(Config.from_env())._prefill_chunk == 512
     monkeypatch.setenv("SLM_PREFILL_CHUNK", "0")
     assert build_engine(Config.from_env())._prefill_chunk == 0  # every prompt whole, as before there were chunks
     monkeypatch.setenv("SLM_PREFILL_CHUNK", "128")

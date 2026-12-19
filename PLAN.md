@@ -110,6 +110,7 @@ Every phase ends with: a commit, updated benchmark numbers where relevant, and o
 - Low-budget test mode (e.g. 1 GB) so rejection/queueing paths get exercised on a laptop with a handful of requests.
 - Prefix cache: prompt-prefix hashing, retained sequences, LRU eviction, hit/miss metrics.
 - Overload stress test proving the server queues and sheds load instead of OOMing.
+- TODO (Michael, 2026-12-19): make chunked prefill pay. Phase 5.5 built it and its gate failed because, with one KV stream per sequence, llama.cpp computes a mixed step as two passes. Try the shared KV buffer (`kv_unified`), where a step's tokens go into one pass so decode tokens ride on the prompt chunk; verify it on Phi-4-mini first. The prefix cache may want the shared buffer anyway, to share cells between sequences without copying. Before judging it, add the longest gap between tokens per request to loadgen, and also measure with staggered arrivals (open-loop mode), not only a closed loop's simultaneous first wave.
 
 **Done when:** a committed chart shows warm-prefix TTFT at a fraction of cold TTFT, and the overload test passes with the tiny budget.
 
@@ -140,7 +141,7 @@ Every phase ends with: a commit, updated benchmark numbers where relevant, and o
 
 ## Stretch goals (only after Phase 9 ships)
 
-Chunked prefill; priority scheduling with a starvation guard; speculative decoding using the sub-1B model as draft; C++ port of the engine loop.
+Priority scheduling with a starvation guard; speculative decoding using the sub-1B model as draft; C++ port of the engine loop.
 
 ## Risks and mitigations
 
@@ -151,4 +152,4 @@ Chunked prefill; priority scheduling with a starvation guard; speculative decodi
 
 ## Status
 
-Phases 0-5 are done. Chunked prefill is next.
+Phases 0-5 are done. Phase 5.5 (chunked prefill) was built and measured; its gate failed and it ships off by default, with a TODO in Phase 6 to make it pay. Phase 6 is next.

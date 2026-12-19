@@ -842,3 +842,7 @@ Two things that bear on that decision:
 Left for a later phase, none of it started: recording the gap between tokens in loadgen; the staggered scenario; a single-pass mixed step (`kv_unified`) to remove the per-chunk overhead; and why another Metal process beside a 16-slot server makes `llama_decode` return -3 (step 3 above).
 
 State at the end (03:45): full suite 290 passed at af9b26c, run after the last timed run. Everything is on branch `chunked-prefill`; `main` is still 86ac2b2, nothing pushed or merged, the worktrees untouched.
+
+## 2026-12-19 — Decision: Phase 5.5 gate failed
+
+Gate failed (Michael, 2026-12-19). The gate as written before the work, long requests faster than Phase 5 continuous with TTFT p50 and short p99 within 10%, is not met at any chunk size, and it is not replaced after the fact by the proposal in step 5. The code stays; `SLM_PREFILL_CHUNK` defaults to 0, so the server behaves as in Phase 5 unless chunking is turned on. Making chunking pay is a TODO in Phase 6 of PLAN.md: one pass per mixed step with the shared KV buffer (`kv_unified`, verified on Phi-4-mini first), measured with the longest gap between tokens per request and with staggered arrivals as well as the closed loop.

@@ -16,8 +16,9 @@ class Config:
     scheduler: str = "sequential"  # "sequential" | "static" | "continuous"
     max_seqs: int = 8  # sequences decoded together under "static" and "continuous"; each may hold n_ctx tokens
     # "continuous" only: prompt tokens of joining requests per decode step, beside the running requests' tokens.
-    # 0 = a joiner's whole prompt at once while the running requests pause.
-    prefill_chunk: int = 256
+    # 0 = a joiner's whole prompt at once while the running requests pause (the default: Phase 5.5's gate
+    # failed, see NOTES.md). 512 bounds the pause and allows cancelling a prefill, at a cost to short requests.
+    prefill_chunk: int = 0
     verbose: bool = False  # llama.cpp load/perf logs on stderr
     host: str = "127.0.0.1"
     port: int = 8000
