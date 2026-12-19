@@ -35,6 +35,12 @@ import httpx
 from . import stats
 
 RESULTS_DIR = Path(__file__).parent / "results"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+# The dirty check looks at the code a result depends on. Results are committed
+# together with the code that produced them, so counting bench/results/ or the
+# docs would make every result "dirty".
+DIRTY_PATHSPEC = ("server/", ":(glob)bench/*.py")
+UNKNOWN = "unknown"
 
 # Common words whose first token is distinct for each (checked against the
 # Phi-4-mini tokenizer), so two prompts with different openers diverge at once.
@@ -209,7 +215,40 @@ async def closed_loop(client, model: str, scenario: Scenario, requests: list[Pla
     return sorted(records, key=lambda r: r["index"]), wall_s
 
 
+class ServerNotIdle(RuntimeError):
+    """The server was serving something when a run was about to start."""
+
+
+COUNTERS = ("requests_total", "requests_active", "requests_cancelled")
+
+
+async def read_counters(client: httpx.AsyncClient) -> dict:
+    resp = await client.get("/metrics")
+    resp.raise_for_status()
+    metrics = resp.json()
+    return {name: metrics[name] for name in COUNTERS}
+
+
+def exclusivity_problems(before: dict, after: dict, sent: int) -> list[str]:
+    """Why the server's own counters say this client was not its only user
+    over a run in which it sent `sent` requests. Empty when they agree."""
+    problems = []
+    counted = after["requests_total"] - before["requests_total"]
+    if counted != sent:
+        problems.append(f"the server counted {counted} requests during the run but this client sent {sent}")
+    cancelled = after["requests_cancelled"] - before["requests_cancelled"]
+    if cancelled:
+        problems.append(f"the server counted {cancelled} cancelled requests during the run; this client cancels none")
+    return problems
+
+
 async def run_once(client: httpx.AsyncClient, model: str, scenario: Scenario) -> dict:
+    """One run: warm-up, then the measured requests. Raises ServerNotIdle
+    before sending anything if the server is busy. The run's `problems` list
+    is non-empty if the server's counters show it also served someone else."""
+    before = await read_counters(client)
+    if before["requests_active"] != 0:
+        raise ServerNotIdle(f"the server has {before['requests_active']} requests in flight before the run starts")
     warmup, measured = plan(scenario)
     if warmup:
         warm_records, _ = await closed_loop(client, model, scenario, warmup)
@@ -217,7 +256,13 @@ async def run_once(client: httpx.AsyncClient, model: str, scenario: Scenario) ->
         if failed:
             raise RuntimeError(f"warm-up request failed: {failed[0]}")
     records, wall_s = await closed_loop(client, model, scenario, measured)
-    return {"summary": stats.summarize(records, wall_s), "requests": records}
+    after = await read_counters(client)
+    return {
+        "summary": stats.summarize(records, wall_s),
+        "requests": records,
+        "server_counters": {"before": before, "after": after},
+        "problems": exclusivity_problems(before, after, len(warmup) + len(measured)),
+    }
 
 
 def _command(*args: str) -> str:
@@ -229,16 +274,32 @@ def _command(*args: str) -> str:
 
 def environment() -> dict:
     power = _command("pmset", "-g", "batt").splitlines()
-    commit = _command("git", "rev-parse", "--short", "HEAD")
-    if commit and _command("git", "status", "--porcelain"):
-        commit += " + uncommitted changes"
+    commit = _command("git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD")
+    dirty = bool(_command("git", "-C", str(REPO_ROOT), "status", "--porcelain", "--", *DIRTY_PATHSPEC)) if commit else None
     return {
         "date": datetime.now().astimezone().isoformat(timespec="seconds"),
         "platform": platform.platform(),
         "python": platform.python_version(),
         "power": power[0].replace("Now drawing from ", "").strip("'") if power else "unknown",
-        "commit": commit or "unknown",
+        "commit": commit + (" + uncommitted changes in server/ or bench/*.py" if dirty else "") if commit else UNKNOWN,
+        "dirty": dirty,
     }
+
+
+def server_identity(metrics: dict) -> dict:
+    """The server's own commit, dirty flag and effective config from its
+    /metrics, with "unknown" for whatever it does not report."""
+    reported = metrics.get("server")
+    reported = reported if isinstance(reported, dict) else {}
+    return {key: reported.get(key, UNKNOWN) for key in ("commit", "dirty", "config")}
+
+
+def describe_server(server: dict) -> str:
+    commit = server["commit"] if server["commit"] != UNKNOWN else "unknown commit"
+    state = {True: ", uncommitted changes", False: ", clean tree"}.get(server["dirty"], ", dirty flag unknown")
+    config = server["config"]
+    settings = ", ".join(f"{k}={v}" for k, v in config.items()) if isinstance(config, dict) else str(config)
+    return f"{commit}{state}; settings: {settings}"
 
 
 def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict], charts: dict[str, str]) -> str:
@@ -252,7 +313,8 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
         f"- Date: {meta['date']}",
         f"- Server: engine `{meta['engine']}`, model `{meta['model']}`, at {meta['base_url']}",
         f"- Machine: {meta['platform']}, Python {meta['python']}, power: {meta['power']}",
-        f"- Commit: {meta['commit']}",
+        f"- Load generator commit: {meta['commit']}",
+        f"- Server code and settings, as the server reports them: {describe_server(meta['server'])}",
         f"- Scenario `{sc.name}`: closed loop, concurrency {sc.concurrency}, {sc.num_requests} measured requests "
         f"after {sc.warmup_requests} warm-up, seed {sc.seed}, stream={str(sc.stream).lower()}, temperature {sc.temperature}",
         f"- Mix: prompt length {'/'.join(map(str, sc.prompt_words))} words, "
@@ -283,6 +345,7 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
         "- Per-request decode tok/s is (completion_tokens - 1) / (last delta - first delta).",
         "- Percentiles use linear interpolation between closest ranks.",
         "- Each run starts against an idle server, so its first `concurrency` requests see a shorter queue than the rest. They are included, which pulls the low end of the TTFT and latency distributions down.",
+        "- Before each run the server's `requests_active` was 0. After it, `requests_total` had advanced by exactly the warm-up plus measured requests and `requests_cancelled` had not moved, so this client was the only one the server served.",
         "- Every prompt opens with a different word, so llama-cpp-python's prefix reuse between consecutive requests is limited to the chat template's leading token.",
         "- Every prompt asks for a story of at least 1000 words; the finish_reason rows show how many requests actually ran to max_tokens.",
         "",
@@ -323,12 +386,28 @@ async def main_async(args: argparse.Namespace) -> int:
     timeout = httpx.Timeout(None, connect=10.0)
     async with httpx.AsyncClient(base_url=args.base_url, limits=limits, timeout=timeout) as client:
         model = (await client.get("/v1/models")).json()["data"][0]["id"]
-        engine = (await client.get("/metrics")).json()["engine"]
-        meta = {**environment(), "base_url": args.base_url, "model": model, "engine": engine, "note": args.note}
+        metrics = (await client.get("/metrics")).json()
+        server = server_identity(metrics)
+        if UNKNOWN in server.values():
+            print(
+                "warning: the server's /metrics does not report its commit, dirty flag and config in full; "
+                "they are recorded as unknown, so this result cannot show which server code or settings produced it",
+                file=sys.stderr,
+            )
+        meta = {
+            **environment(),
+            "base_url": args.base_url,
+            "model": model,
+            "engine": metrics["engine"],
+            "server": server,
+            "note": args.note,
+        }
         runs = []
         for i in range(args.runs):
             print(f"run {i + 1}/{args.runs}: {scenario.num_requests} requests at concurrency {scenario.concurrency} ...", flush=True)
             runs.append(await run_once(client, model, scenario))
+            if runs[-1]["problems"]:
+                raise RuntimeError(f"run {i + 1} was not the server's only traffic: {'; '.join(runs[-1]['problems'])}")
             s = runs[-1]["summary"]
             print(f"  {s['throughput_tok_s']:.1f} tok/s over {s['wall_s']:.1f} s, {s['errors']} errors", flush=True)
 

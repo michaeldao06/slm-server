@@ -1,8 +1,11 @@
+import argparse
 import json
 import re
+import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
@@ -10,11 +13,12 @@ import httpx
 import numpy as np
 import pytest
 
-from bench import batch_check, batch_sweep, compare, continuous_check, kv_layout, stats
+from bench import batch_check, batch_sweep, compare, continuous_check, kv_layout, loadgen, stats
 from bench.loadgen import INSTRUCTION, WORDS, Scenario, plan, run_once
 from server.api import create_app
 from server.config import Config
 from server.engine import BatchedEngine, BatchRun, BatchStep, MockEngine
+from server.metrics import Metrics
 from server.scheduler import StepResult
 
 
@@ -926,3 +930,169 @@ def test_continuous_check_stops_if_a_reply_differs_where_the_logits_do_not(monke
     monkeypatch.setattr(continuous_check, "ask", garbled_stream)
     with pytest.raises(RuntimeError, match="question 3: the reply differs from its solo run after .* but the logits show no fork"):
         continuous_check_output(monkeypatch, capsys, "--max-seqs", "4", "--skip-sequential")
+
+
+def git(repo, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True
+    )
+
+
+def test_dirty_check_looks_at_server_and_bench_python_only(monkeypatch, tmp_path):
+    for path in ("server/engine.py", "bench/loadgen.py", "bench/results/r.json", "bench/scenarios/s.json", "docs/d.md", "NOTES.md"):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("v1")
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-q", "-m", "x")
+    monkeypatch.setattr(loadgen, "REPO_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path.parent)  # the answer must not depend on where the harness is started from
+
+    def dirty() -> bool:
+        env = loadgen.environment()
+        assert env["commit"].endswith("uncommitted changes in server/ or bench/*.py") == env["dirty"]
+        return env["dirty"]
+
+    assert not dirty()
+    # what a result is committed with: new results, edited results, notes, docs and scenarios
+    for path in ("bench/results/r.json", "docs/d.md", "NOTES.md", "bench/scenarios/s.json"):
+        (tmp_path / path).write_text("v2")
+    (tmp_path / "bench/results/new.md").write_text("new")
+    (tmp_path / "docs/new.md").write_text("new")
+    assert not dirty()
+    for path in ("server/engine.py", "bench/loadgen.py"):
+        git(tmp_path, "stash", "-q", "--include-untracked")
+        (tmp_path / path).write_text("v2")
+        assert dirty()
+        git(tmp_path, "checkout", "-q", path)
+        git(tmp_path, "stash", "pop", "-q")
+    (tmp_path / "bench/new_check.py").write_text("new")  # an untracked module counts too
+    assert dirty()
+
+
+def test_environment_outside_a_git_checkout_says_unknown(monkeypatch, tmp_path):
+    monkeypatch.setattr(loadgen, "REPO_ROOT", tmp_path)
+    env = loadgen.environment()
+    assert (env["commit"], env["dirty"]) == ("unknown", None)
+
+
+def test_server_identity_records_unknown_for_what_the_server_does_not_report():
+    full = {"commit": "abc1234", "dirty": False, "config": {"n_ctx": 4096, "flash_attn": True}}
+    assert loadgen.server_identity({"engine": "mock", "server": full}) == full
+    nothing = {"commit": "unknown", "dirty": "unknown", "config": "unknown"}
+    assert loadgen.server_identity({"engine": "mock"}) == nothing
+    assert loadgen.server_identity({"server": None}) == nothing
+    assert loadgen.server_identity({"server": {"commit": "abc1234"}}) == {**nothing, "commit": "abc1234"}
+    assert loadgen.describe_server(full) == "abc1234, clean tree; settings: n_ctx=4096, flash_attn=True"
+    assert loadgen.describe_server({**full, "dirty": True}).startswith("abc1234, uncommitted changes;")
+    assert loadgen.describe_server(nothing) == "unknown commit, dirty flag unknown; settings: unknown"
+
+
+def test_exclusivity_problems_name_what_moved():
+    before = dict(requests_total=10, requests_active=0, requests_cancelled=2)
+    assert loadgen.exclusivity_problems(before, {**before, "requests_total": 24}, sent=14) == []
+    (more,) = loadgen.exclusivity_problems(before, {**before, "requests_total": 25}, sent=14)
+    assert "counted 15 requests" in more and "sent 14" in more
+    (fewer,) = loadgen.exclusivity_problems(before, {**before, "requests_total": 23}, sent=14)
+    assert "counted 13 requests" in fewer
+    (cancelled,) = loadgen.exclusivity_problems(before, {**before, "requests_total": 24, "requests_cancelled": 3}, sent=14)
+    assert "1 cancelled" in cancelled
+    assert len(loadgen.exclusivity_problems(before, {**before, "requests_total": 25, "requests_cancelled": 3}, sent=14)) == 2
+
+
+class SecondClient(httpx.AsyncBaseTransport):
+    """The app behind a transport on which a second client sends a request of
+    its own when the n-th request of the first one arrives."""
+
+    def __init__(self, app, at: int | None = None) -> None:
+        self.inner = httpx.ASGITransport(app=app)
+        self.at, self.count = at, 0
+
+    async def handle_async_request(self, request):
+        self.count += 1
+        if self.count == self.at:
+            async with httpx.AsyncClient(transport=self.inner, base_url="http://test") as other:
+                body = {"model": "mock", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
+                assert (await other.post("/v1/chat/completions", json=body)).status_code == 200
+        return await self.inner.handle_async_request(request)
+
+
+@pytest.mark.anyio
+async def test_run_once_records_the_server_counters_and_finds_nothing_wrong_when_alone():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    async with httpx.AsyncClient(transport=SecondClient(app), base_url="http://test") as client:
+        run = await run_once(client, "mock", scenario())
+    assert run["problems"] == []
+    before, after = run["server_counters"]["before"], run["server_counters"]["after"]
+    assert (before["requests_total"], after["requests_total"]) == (0, 14)
+    assert (after["requests_active"], after["requests_cancelled"]) == (0, 0)
+
+
+@pytest.mark.anyio
+async def test_run_once_reports_a_request_from_another_client_during_the_run():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    # request 1 is the check before the run, 2 is the first warm-up request
+    async with httpx.AsyncClient(transport=SecondClient(app, at=5), base_url="http://test") as client:
+        run = await run_once(client, "mock", scenario())
+    (problem,) = run["problems"]
+    assert "counted 15 requests" in problem and "sent 14" in problem
+    assert run["summary"]["errors"] == 0  # the numbers are still there, flagged
+
+
+@pytest.mark.anyio
+async def test_run_once_refuses_to_start_on_a_busy_server_and_sends_nothing():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        return httpx.Response(200, json={"requests_total": 5, "requests_active": 2, "requests_cancelled": 0})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://test") as client:
+        with pytest.raises(loadgen.ServerNotIdle, match="2 requests in flight"):
+            await run_once(client, "mock", scenario())
+    assert seen == [("GET", "/metrics")]
+
+
+def cli_args(tmp_path, **overrides) -> argparse.Namespace:
+    scenario_file = tmp_path / "scenario.json"
+    scenario_file.write_text(
+        json.dumps(dict(name="toy", concurrency=2, num_requests=4, warmup_requests=1, seed=3, prompt_words=[40], max_tokens=[4, 8]))
+    )
+    return argparse.Namespace(**{"scenario": scenario_file, "base_url": "http://test", "runs": 2, "out": "toy", "note": "", **overrides})
+
+
+def serve_through(monkeypatch, tmp_path, transport) -> None:
+    """Make loadgen.main_async talk to `transport`, write into tmp_path and skip the machine queries."""
+    monkeypatch.setattr(loadgen, "RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(loadgen, "environment", lambda: dict(date="d", platform="p", python="3", power="AC", commit="c", dirty=False))
+    factory = lambda **kwargs: httpx.AsyncClient(transport=transport, base_url=kwargs["base_url"])  # noqa: E731
+    monkeypatch.setattr(loadgen, "httpx", SimpleNamespace(AsyncClient=factory, Limits=httpx.Limits, Timeout=httpx.Timeout))
+
+
+@pytest.mark.anyio
+async def test_a_result_records_what_the_server_says_it_is_or_that_it_does_not_say(monkeypatch, tmp_path, capsys):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    assert await loadgen.main_async(cli_args(tmp_path)) == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert result["meta"]["server"] == {"commit": "unknown", "dirty": "unknown", "config": "unknown"}
+    assert "does not report its commit, dirty flag and config in full" in capsys.readouterr().err
+    assert "Server code and settings, as the server reports them: unknown commit, dirty flag unknown; settings: unknown" in (tmp_path / "toy.md").read_text()
+    assert [run["problems"] for run in result["runs"]] == [[], []]  # a run is checked before the next starts
+
+    server = {"commit": "abc1234", "dirty": True, "config": {"n_ctx": 4096, "flash_attn": True, "n_gpu_layers": -1}}
+    snapshot = Metrics.snapshot
+    monkeypatch.setattr(Metrics, "snapshot", lambda self: {**snapshot(self), "server": server})
+    assert await loadgen.main_async(cli_args(tmp_path, out="toy2")) == 0
+    result = json.loads((tmp_path / "toy2.json").read_text())
+    assert result["meta"]["server"] == server
+    assert "abc1234, uncommitted changes; settings: n_ctx=4096, flash_attn=True, n_gpu_layers=-1" in (tmp_path / "toy2.md").read_text()
+    assert "does not report" not in capsys.readouterr().err
+
+
+@pytest.mark.anyio
+async def test_a_run_that_shared_the_server_stops_the_command(monkeypatch, tmp_path):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, SecondClient(app, at=5))
+    with pytest.raises(RuntimeError, match="run 1 was not the server's only traffic: the server counted 6 requests during the run but this client sent 5"):
+        await loadgen.main_async(cli_args(tmp_path))
