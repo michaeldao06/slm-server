@@ -57,6 +57,9 @@ def summarize(records: list[dict], wall_s: float) -> dict:
         for p in (50, 95, 99):
             summary[f"{key}_p{p}"] = percentile(_values(ok, key), p)
         summary[f"{key}_max"] = max(_values(ok, key), default=None)
+    lags = [r["started_s"] - r["scheduled_s"] for r in records if r.get("scheduled_s") is not None]
+    if lags:  # an open loop: how late the client was in sending, the largest of them
+        summary["arrival_lag_s_max"] = max(lags)
     return summary
 
 
@@ -145,6 +148,8 @@ def headline_rows(summaries: list[dict]) -> tuple[list[str], list[list[str]]]:
         header = ["metric", f"median of {len(summaries)}"] + [f"run {i + 1}" for i in range(len(summaries))]
         columns = [median_summary(summaries)] + summaries
     spec = headline_spec(min(s["n_ok"] for s in summaries))
+    if "arrival_lag_s_max" in summaries[0]:
+        spec.insert(len(spec) - 1, ("arrival_lag_s_max", "Client arrival lag, max (s)", "{:.3f}"))
     rows = [[label] + [_fmt(c.get(key), fmt) for c in columns] for key, label, fmt in spec]
     return header, rows
 

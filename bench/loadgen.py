@@ -1,12 +1,19 @@
-"""Closed-loop async load generator for the server's chat completions endpoint.
+"""Async load generator for the server's chat completions endpoint.
 
     python -m bench.loadgen bench/scenarios/smoke.json
     python -m bench.loadgen bench/scenarios/baseline_mix.json --runs 3 --out baseline --note "..."
 
-Each of `concurrency` workers sends a request, waits for it to finish, then
-sends the next, until `num_requests` are done. `warmup_requests` run first and
-are not measured. Results are written to bench/results/<out>.md, .json and
-chart SVGs; existing result files are never overwritten.
+A scenario sets one of two ways to offer load:
+- `concurrency` (closed loop, the default): that many workers each send a
+  request, wait for it to finish, then send the next, until `num_requests`
+  are done. The load adapts to the server: a faster server is sent more.
+- `arrival_rate` (open loop): requests per second. The requests arrive at
+  seeded Poisson times whatever the server is doing, with no cap on how many
+  are in flight, so two servers see the same arrivals and a slow one builds a
+  queue. Every run replays the same arrival times.
+`warmup_requests` run first, one at a time in an open loop, and are not
+measured. Results are written to bench/results/<out>.md, .json and chart
+SVGs; existing result files are never overwritten.
 
 Prompts are built to keep the numbers honest:
 - Every request opens with a different word. llama-cpp-python reuses the KV
@@ -27,7 +34,7 @@ import random
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -70,18 +77,25 @@ INSTRUCTION = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Scenario:
     name: str
-    concurrency: int
     num_requests: int
     warmup_requests: int
     seed: int
     prompt_words: list[int]
     max_tokens: list[int]
+    concurrency: int | None = None  # closed loop: clients
+    arrival_rate: float | None = None  # open loop: requests per second
     stream: bool = True
     temperature: float = 0.7
     description: str = ""
+
+    def __post_init__(self) -> None:
+        if (self.concurrency is None) == (self.arrival_rate is None):
+            raise ValueError("a scenario sets concurrency (closed loop) or arrival_rate (open loop): exactly one of the two")
+        if self.arrival_rate is not None and self.arrival_rate <= 0:
+            raise ValueError(f"arrival_rate is requests per second and must be positive, not {self.arrival_rate}")
 
     @classmethod
     def load(cls, path: Path) -> "Scenario":
@@ -95,6 +109,7 @@ class PlannedRequest:
     max_tokens: int
     seed: int
     prompt: str
+    arrival_s: float | None = None  # open loop: seconds after the run starts at which it is sent
 
 
 def make_prompt(rng: random.Random, opener: str, n_words: int) -> str:
@@ -114,8 +129,21 @@ def _mix(rng: random.Random, scenario: Scenario, n: int) -> list[tuple[int, int]
     return picks
 
 
+def arrival_times(scenario: Scenario, n: int) -> list[float]:
+    """Seconds after the start of a run at which n requests arrive, as a
+    Poisson process of `scenario.arrival_rate` per second. Seeded apart from
+    the prompts, so the requests are the ones a closed loop would send."""
+    rng = random.Random(f"arrivals:{scenario.seed}")
+    t, times = 0.0, []
+    for _ in range(n):
+        t += rng.expovariate(scenario.arrival_rate)
+        times.append(t)
+    return times
+
+
 def plan(scenario: Scenario) -> tuple[list[PlannedRequest], list[PlannedRequest]]:
-    """(warm-up requests, measured requests), fully determined by the scenario."""
+    """(warm-up requests, measured requests), fully determined by the scenario.
+    In an open loop the measured requests carry their arrival times."""
     rng = random.Random(scenario.seed)
     openers = rng.sample(WORDS, len(WORDS))
     mix = _mix(rng, scenario, scenario.warmup_requests) + _mix(rng, scenario, scenario.num_requests)
@@ -129,7 +157,10 @@ def plan(scenario: Scenario) -> tuple[list[PlannedRequest], list[PlannedRequest]
         )
         for i, (words, max_tokens) in enumerate(mix)
     ]
-    return requests[: scenario.warmup_requests], requests[scenario.warmup_requests :]
+    warmup, measured = requests[: scenario.warmup_requests], requests[scenario.warmup_requests :]
+    if scenario.arrival_rate is not None:
+        measured = [replace(r, arrival_s=t) for r, t in zip(measured, arrival_times(scenario, len(measured)))]
+    return warmup, measured
 
 
 async def send(client: httpx.AsyncClient, model: str, scenario: Scenario, req: PlannedRequest, t_run: float) -> dict:
@@ -148,6 +179,7 @@ async def send(client: httpx.AsyncClient, model: str, scenario: Scenario, req: P
         "prompt_words": req.prompt_words,
         "max_tokens": req.max_tokens,
         "started_s": None,
+        "scheduled_s": req.arrival_s,
         "ttft_s": None,
         "latency_s": None,
         "prompt_tokens": None,
@@ -201,8 +233,10 @@ async def send(client: httpx.AsyncClient, model: str, scenario: Scenario, req: P
     return record
 
 
-async def closed_loop(client, model: str, scenario: Scenario, requests: list[PlannedRequest]) -> tuple[list[dict], float]:
-    """Run the requests with `concurrency` workers. Returns (records in request order, wall seconds)."""
+async def closed_loop(
+    client, model: str, scenario: Scenario, requests: list[PlannedRequest], workers: int | None = None
+) -> tuple[list[dict], float]:
+    """Run the requests with `workers` (default: the scenario's concurrency) workers. Returns (records in request order, wall seconds)."""
     pending = iter(requests)
     records = []
     t_run = time.perf_counter()
@@ -211,7 +245,21 @@ async def closed_loop(client, model: str, scenario: Scenario, requests: list[Pla
         for req in pending:
             records.append(await send(client, model, scenario, req, t_run))
 
-    await asyncio.gather(*(worker() for _ in range(min(scenario.concurrency, len(requests)))))
+    await asyncio.gather(*(worker() for _ in range(min(workers or scenario.concurrency, len(requests)))))
+    wall_s = time.perf_counter() - t_run
+    return sorted(records, key=lambda r: r["index"]), wall_s
+
+
+async def open_loop(client, model: str, scenario: Scenario, requests: list[PlannedRequest]) -> tuple[list[dict], float]:
+    """Send each request at its arrival time, whether or not earlier ones have
+    finished. Returns (records in request order, wall seconds until the last one is done)."""
+    t_run = time.perf_counter()
+
+    async def arrive(req: PlannedRequest) -> dict:
+        await asyncio.sleep(max(0.0, req.arrival_s - (time.perf_counter() - t_run)))
+        return await send(client, model, scenario, req, t_run)
+
+    records = await asyncio.gather(*(arrive(req) for req in requests))
     wall_s = time.perf_counter() - t_run
     return sorted(records, key=lambda r: r["index"]), wall_s
 
@@ -252,11 +300,12 @@ async def run_once(client: httpx.AsyncClient, model: str, scenario: Scenario) ->
         raise ServerNotIdle(f"the server has {before['requests_active']} requests in flight before the run starts")
     warmup, measured = plan(scenario)
     if warmup:
-        warm_records, _ = await closed_loop(client, model, scenario, warmup)
+        warm_records, _ = await closed_loop(client, model, scenario, warmup, workers=None if scenario.concurrency else 1)
         failed = [r["error"] for r in warm_records if r["error"]]
         if failed:
             raise RuntimeError(f"warm-up request failed: {failed[0]}")
-    records, wall_s = await closed_loop(client, model, scenario, measured)
+    drive = closed_loop if scenario.arrival_rate is None else open_loop
+    records, wall_s = await drive(client, model, scenario, measured)
     after = await read_counters(client)
     return {
         "summary": stats.summarize(records, wall_s),
@@ -303,6 +352,17 @@ def describe_server(server: dict) -> str:
     return f"{commit}{state}; settings: {settings}"
 
 
+def offered_load(sc: Scenario) -> str:
+    """How the scenario's load is offered, as one phrase for the report."""
+    if sc.arrival_rate is None:
+        return f"closed loop, concurrency {sc.concurrency}"
+    last = plan(sc)[1][-1].arrival_s
+    return (
+        f"open loop, Poisson arrivals at {sc.arrival_rate:g} requests/s "
+        f"(the seeded arrivals of this plan average {sc.num_requests / last:.3g} requests/s, the last at {last:.1f} s)"
+    )
+
+
 def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict], charts: dict[str, str]) -> str:
     pooled = [r for run in runs for r in run["requests"]]
     summaries = [run["summary"] for run in runs]
@@ -316,7 +376,7 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
         f"- Machine: {meta['platform']}, Python {meta['python']}, power: {meta['power']}",
         f"- Load generator commit: {meta['commit']}",
         f"- Server code and settings, as the server reports them: {describe_server(meta['server'])}",
-        f"- Scenario `{sc.name}`: closed loop, concurrency {sc.concurrency}, {sc.num_requests} measured requests "
+        f"- Scenario `{sc.name}`: {offered_load(sc)}, {sc.num_requests} measured requests "
         f"after {sc.warmup_requests} warm-up, seed {sc.seed}, stream={str(sc.stream).lower()}, temperature {sc.temperature}",
         f"- Mix: prompt length {'/'.join(map(str, sc.prompt_words))} words, "
         f"max_tokens {'/'.join(map(str, sc.max_tokens))}, every combination equally often (to within one)",
@@ -346,7 +406,18 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
         "- Per-request decode tok/s is (completion_tokens - 1) / (last delta - first delta).",
         "- Percentiles use linear interpolation between closest ranks. A p99 needs at least 100 requests to be anything but the largest value, so a table or chart built from fewer reports the maximum under that name instead. "
         "Runs of a scenario replay the same requests, so pooling them adds none: it is the number of distinct requests that is compared with 100.",
-        "- Each run starts against an idle server, so its first `concurrency` requests see a shorter queue than the rest. They are included, which pulls the low end of the TTFT and latency distributions down.",
+        *(
+            [
+                "- Each run starts against an idle server, so its first `concurrency` requests see a shorter queue than the rest. They are included, which pulls the low end of the TTFT and latency distributions down.",
+            ]
+            if sc.arrival_rate is None
+            else [
+                "- Requests are sent at their scheduled arrival times whatever the server is doing, with no limit on how many are in flight, so the offered load does not adapt to the server and the same arrivals can be replayed against another one. "
+                "Every run replays the same arrival times. Warm-up requests are sent one at a time before the arrivals start.",
+                "- The first arrival is one inter-arrival gap after the run starts and the run ends when the last response is complete, so the wall time is longer than the arrivals alone and throughput is measured over all of it. Nothing is discarded from the start of a run.",
+                "- \"Client arrival lag\" is how much later than scheduled the client sent a request; it should be a few milliseconds, and a large value means the load generator, not the server, shaped the arrivals.",
+            ]
+        ),
         "- Before each run the server's `requests_active` was 0. After it, `requests_total` had advanced by exactly the warm-up plus measured requests and `requests_cancelled` had not moved, so this client was the only one the server served.",
         "- Every prompt opens with a different word, so llama-cpp-python's prefix reuse between consecutive requests is limited to the chat template's leading token.",
         "- Every prompt asks for a story of at least 1000 words; the finish_reason rows show how many requests actually ran to max_tokens.",
@@ -393,7 +464,8 @@ async def main_async(args: argparse.Namespace) -> int:
         print(f"refusing to overwrite {', '.join(existing)}: results are append-only", file=sys.stderr)
         return 2
 
-    limits = httpx.Limits(max_connections=scenario.concurrency + 2)
+    # An open loop must not be capped by the client: a connection limit would queue requests unseen.
+    limits = httpx.Limits(max_connections=None if scenario.arrival_rate else scenario.concurrency + 2)
     timeout = httpx.Timeout(None, connect=10.0)
     async with httpx.AsyncClient(base_url=args.base_url, limits=limits, timeout=timeout) as client:
         model = (await client.get("/v1/models")).json()["data"][0]["id"]
@@ -420,7 +492,7 @@ async def main_async(args: argparse.Namespace) -> int:
         write_json(targets[1], raw)
         try:
             for i in range(args.runs):
-                print(f"run {i + 1}/{args.runs}: {scenario.num_requests} requests at concurrency {scenario.concurrency} ...", flush=True)
+                print(f"run {i + 1}/{args.runs}: {scenario.num_requests} requests, {offered_load(scenario)} ...", flush=True)
                 runs.append(await run_once(client, model, scenario))
                 write_json(targets[1], raw)
                 if runs[-1]["problems"]:
@@ -459,7 +531,7 @@ async def main_async(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Closed-loop load generator for slm-server.")
+    ap = argparse.ArgumentParser(description="Load generator for slm-server: closed loop (concurrency) or open loop (arrival_rate).")
     ap.add_argument("scenario", type=Path, help="scenario JSON, e.g. bench/scenarios/smoke.json")
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--runs", type=int, default=1, help="repeat the scenario and report per-metric medians")

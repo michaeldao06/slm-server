@@ -1,14 +1,17 @@
 import argparse
 import asyncio
+import hashlib
 import json
 import re
+import statistics
 import subprocess
 import sys
 import threading
 import time
-from types import SimpleNamespace
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import numpy as np
@@ -1401,3 +1404,120 @@ async def test_a_report_says_how_many_requests_it_is_made_of_and_what_its_top_pe
     assert "| max_tokens | requests | mean prompt tokens | mean output tokens | TTFT p50 (s) | latency p50 (s) | latency max (s) |" in report
     assert "reports the maximum under that name instead" in report and "it is the number of distinct requests" in report
     assert "latency max (s)" in capsys.readouterr().out  # the console tables are the same tables
+
+
+def open_scenario(**overrides) -> Scenario:
+    return scenario(**{"concurrency": None, "arrival_rate": 500.0, "num_requests": 8, "warmup_requests": 1, **overrides})
+
+
+def test_a_scenario_is_a_closed_loop_or_an_open_loop_and_closed_is_what_the_files_say():
+    with pytest.raises(ValueError, match="exactly one of the two"):
+        scenario(arrival_rate=2.0)  # both
+    with pytest.raises(ValueError, match="exactly one of the two"):
+        scenario(concurrency=None)  # neither
+    for rate in (0, -1.5):
+        with pytest.raises(ValueError, match="must be positive"):
+            scenario(concurrency=None, arrival_rate=rate)
+    assert (scenario().concurrency, scenario().arrival_rate) == (3, None)
+    assert (open_scenario().concurrency, open_scenario().arrival_rate) == (None, 500.0)
+    for name in ("smoke", "baseline_mix", "baseline_mix_c16"):
+        committed = Scenario.load(Path(loadgen.__file__).parent / "scenarios" / f"{name}.json")
+        assert committed.concurrency and committed.arrival_rate is None
+
+
+def test_closed_loop_plans_are_the_ones_the_committed_results_were_made_with():
+    """The requests of the committed scenarios, hashed from bench/loadgen.py at 86ac2b2, before open loop existed."""
+    expected = {"baseline_mix": "b6b22de137003e24", "baseline_mix_c16": "b6b22de137003e24", "smoke": "7ca45c361ed35a98"}
+    for name, digest in expected.items():
+        warmup, measured = plan(Scenario.load(Path(loadgen.__file__).parent / "scenarios" / f"{name}.json"))
+        assert all(r.arrival_s is None for r in warmup + measured)
+        rows = [[r.index, r.prompt_words, r.max_tokens, r.seed, r.prompt] for r in warmup + measured]
+        assert hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:16] == digest
+
+
+def test_open_loop_arrivals_are_seeded_poisson_and_the_requests_are_the_closed_loop_ones():
+    sc = open_scenario(num_requests=2000, arrival_rate=4.0, prompt_words=[40])
+    warmup, measured = plan(sc)
+    assert (warmup, measured) == plan(sc)  # every run replays the same plan
+    assert all(r.arrival_s is None for r in warmup)
+    times = [r.arrival_s for r in measured]
+    assert times == sorted(times) and times[0] > 0 and len(set(times)) == 2000
+    gaps = [b - a for a, b in zip([0.0] + times, times)]
+    # Poisson: independent exponential gaps, whose mean is 1/rate and whose spread is as large as their mean
+    assert statistics.mean(gaps) == pytest.approx(1 / 4.0, rel=0.1)
+    assert statistics.stdev(gaps) == pytest.approx(statistics.mean(gaps), rel=0.1)
+    assert 2000 / times[-1] == pytest.approx(4.0, rel=0.1)
+    assert max(gaps) > 5 * min(gaps)  # not a metronome
+
+    assert [r.arrival_s for r in plan(replace(sc, seed=sc.seed + 1))[1]] != times  # a different seed, different arrivals
+    assert [r.arrival_s for r in plan(replace(sc, arrival_rate=8.0))[1]] == pytest.approx([t / 2 for t in times])  # same draws, faster
+    assert loadgen.arrival_times(sc, 10) == times[:10]  # asking for fewer requests does not move the first ones
+    closed = plan(replace(sc, concurrency=3, arrival_rate=None))
+    assert [replace(r, arrival_s=None) for r in measured] == closed[1] and warmup == closed[0]
+
+
+class InFlight(httpx.AsyncBaseTransport):
+    """The app, counting how many chat requests are being served at once."""
+
+    def __init__(self, app) -> None:
+        self.inner, self.now, self.peak = httpx.ASGITransport(app=app), 0, 0
+
+    async def handle_async_request(self, request):
+        chat = request.method == "POST"
+        self.now += chat
+        self.peak = max(self.peak, self.now)
+        try:
+            return await self.inner.handle_async_request(request)
+        finally:
+            self.now -= chat
+
+
+@pytest.mark.anyio
+async def test_open_loop_sends_requests_on_schedule_however_slowly_the_server_answers():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3, token_delay_s=0.02))  # 60 ms a request, one at a time
+    transport = InFlight(app)
+    sc = open_scenario()
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        first = await run_once(client, "mock", sc)
+        second = await run_once(client, "mock", sc)
+    for run in (first, second):
+        assert run["problems"] == [] and run["summary"]["errors"] == 0
+        records = run["requests"]
+        assert [r["index"] for r in records] == list(range(8))
+        assert [r["scheduled_s"] for r in records] == [r.arrival_s for r in plan(sc)[1]]
+        for r in records:
+            assert r["started_s"] >= r["scheduled_s"] - 0.005  # never early
+        assert 0 <= run["summary"]["arrival_lag_s_max"] < 0.3
+        # the server needs about half a second for the eight, but the arrivals are over long before
+        assert max(r["started_s"] for r in records) < 0.3 < records[-1]["latency_s"] + records[-1]["started_s"]
+        assert records[-1]["latency_s"] > records[0]["latency_s"]  # a queue formed
+    assert transport.peak >= 5  # no cap of a few clients: most of the eight were in flight together
+    assert [r["scheduled_s"] for r in first["requests"]] == [r["scheduled_s"] for r in second["requests"]]
+
+
+@pytest.mark.anyio
+async def test_closed_loop_records_have_no_schedule_and_no_arrival_lag():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        run = await run_once(client, "mock", scenario())
+    assert all(r["scheduled_s"] is None for r in run["requests"]) and "arrival_lag_s_max" not in run["summary"]
+
+
+@pytest.mark.anyio
+async def test_an_open_loop_result_says_how_the_load_was_offered(monkeypatch, tmp_path):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    args = cli_args(tmp_path, runs=2)
+    args.scenario.write_text(
+        json.dumps(dict(name="toy", arrival_rate=500.0, num_requests=8, warmup_requests=1, seed=3, prompt_words=[40], max_tokens=[4, 8]))
+    )
+    assert await loadgen.main_async(args) == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert result["scenario"]["arrival_rate"] == 500.0 and result["scenario"]["concurrency"] is None
+    assert result["status"] == "complete" and all(len(run["requests"]) == 8 for run in result["runs"])
+    report = (tmp_path / "toy.md").read_text()
+    assert "open loop, Poisson arrivals at 500 requests/s (the seeded arrivals of this plan average" in report
+    assert "closed loop" not in report and "concurrency" not in report
+    assert "| Client arrival lag, max (s) |" in report
+    assert "Requests are sent at their scheduled arrival times whatever the server is doing" in report
+    assert "Warm-up requests are sent one at a time" in report
