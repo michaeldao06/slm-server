@@ -1076,6 +1076,10 @@ def serve_through(monkeypatch, tmp_path, transport) -> None:
 
 @pytest.mark.anyio
 async def test_a_result_records_what_the_server_says_it_is_or_that_it_does_not_say(monkeypatch, tmp_path, capsys):
+    import server.api
+
+    # A server from before /metrics reported itself: everything is "unknown", and the run still counts.
+    monkeypatch.setattr(server.api, "server_info", lambda config: None)
     app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
     serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
     assert await loadgen.main_async(cli_args(tmp_path)) == 0
@@ -1085,13 +1089,26 @@ async def test_a_result_records_what_the_server_says_it_is_or_that_it_does_not_s
     assert "Server code and settings, as the server reports them: unknown commit, dirty flag unknown; settings: unknown" in (tmp_path / "toy.md").read_text()
     assert [run["problems"] for run in result["runs"]] == [[], []]  # a run is checked before the next starts
 
-    server = {"commit": "abc1234", "dirty": True, "config": {"n_ctx": 4096, "flash_attn": True, "n_gpu_layers": -1}}
-    snapshot = Metrics.snapshot
-    monkeypatch.setattr(Metrics, "snapshot", lambda self: {**snapshot(self), "server": server})
+    # A server that reports itself: recorded exactly as reported.
+    reported = {"commit": "abc1234", "dirty": True, "config": {"n_ctx": 4096, "flash_attn": True, "n_gpu_layers": -1}}
+    monkeypatch.setattr(server.api, "server_info", lambda config: reported)
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
     assert await loadgen.main_async(cli_args(tmp_path, out="toy2")) == 0
     result = json.loads((tmp_path / "toy2.json").read_text())
-    assert result["meta"]["server"] == server
+    assert result["meta"]["server"] == reported
     assert "abc1234, uncommitted changes; settings: n_ctx=4096, flash_attn=True, n_gpu_layers=-1" in (tmp_path / "toy2.md").read_text()
+    assert "does not report" not in capsys.readouterr().err
+
+    # This repo's own server, unpatched: what /metrics reports is what the result records.
+    monkeypatch.undo()
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    assert await loadgen.main_async(cli_args(tmp_path, out="toy3")) == 0
+    recorded = json.loads((tmp_path / "toy3.json").read_text())["meta"]["server"]
+    assert recorded == server.api.server_info(Config(engine="mock"))
+    assert isinstance(recorded["commit"], str) and isinstance(recorded["dirty"], bool)
+    assert recorded["config"]["engine"] == "mock"
     assert "does not report" not in capsys.readouterr().err
 
 
