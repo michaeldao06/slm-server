@@ -272,7 +272,10 @@ def chart_svg(title: str, subtitle: str, groups: list[tuple[str, dict[str, dict]
             for s, numbers in enumerate(results.values()):
                 y = y_rows + band * s + (band - thick) / 2
                 w = max(numbers[key] / tops[c] * bar_max, r)
-                change = f'<tspan dx="8" fill="{secondary}">{numbers[key] / first - 1:+.0%}</tspan>' if s else ""
+                delta = numbers[key] / first - 1
+                # The repeats differ from the first row by a fraction of a percent, which +0% would hide.
+                percent = "0.0%" if abs(delta) < 0.0005 else f"{delta:+.1%}" if abs(delta) < 0.00995 else f"{delta:+.0%}"
+                change = f'<tspan dx="8" fill="{secondary}">{percent}</tspan>' if s else ""
                 body += [
                     f'<path d="M{x0},{y} h{w - r:.1f} a{r},{r} 0 0 1 {r},{r} v{thick - 2 * r} '
                     f'a{r},{r} 0 0 1 -{r},{r} h-{w - r:.1f} z" fill="{series}"/>',

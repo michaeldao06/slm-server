@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1032 424" width="1032" height="424" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Chunked prefill: prompt tokens per decode step beside the running requests">
+<rect width="1032" height="424" fill="#ffffff"/>
+<text x="16" y="26" font-size="14" font-weight="600" fill="#191919">Chunked prefill: prompt tokens per decode step beside the running requests</text>
+<text x="16" y="44" font-size="12" fill="#666666">Continuous batching, one slot per client; median of 3 runs, by-length columns pool all runs; percentages are against the block&#x27;s first row</text>
+<text x="176" y="72" font-size="12" font-weight="600" fill="#191919">Aggregate throughput</text>
+<text x="176" y="88" font-size="11" fill="#666666">tok/s, higher is better</text>
+<text x="388" y="72" font-size="12" font-weight="600" fill="#191919">Time to first token, p50</text>
+<text x="388" y="88" font-size="11" fill="#666666">seconds, lower is better</text>
+<text x="600" y="72" font-size="12" font-weight="600" fill="#191919">Short requests: p99 latency</text>
+<text x="600" y="88" font-size="11" fill="#666666">seconds, lower is better</text>
+<text x="812" y="72" font-size="12" font-weight="600" fill="#191919">256-token requests: p50 latency</text>
+<text x="812" y="88" font-size="11" fill="#666666">seconds, lower is better</text>
+<text x="16" y="112" font-size="12" font-weight="600" fill="#191919">8 clients (baseline_mix)</text>
+<text x="28" y="140.0" font-size="12" fill="#191919">whole prompt (chunk 0)</text>
+<text x="28" y="164.0" font-size="12" fill="#191919">chunk 128</text>
+<text x="28" y="188.0" font-size="12" fill="#191919">chunk 256</text>
+<text x="28" y="212.0" font-size="12" fill="#191919">chunk 512</text>
+<text x="28" y="236.0" font-size="12" fill="#191919">chunk 0, repeated</text>
+<line x1="176" y1="122" x2="176" y2="246" stroke="#e3e3e3" stroke-width="1"/>
+<path d="M176,129.0 h61.2 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-61.2 z" fill="#257de0"/>
+<text x="247.2" y="140.0" font-size="12" fill="#191919">36.8</text>
+<path d="M176,153.0 h58.6 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-58.6 z" fill="#257de0"/>
+<text x="244.6" y="164.0" font-size="12" fill="#191919">35.3<tspan dx="8" fill="#666666">-4%</tspan></text>
+<path d="M176,177.0 h59.8 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-59.8 z" fill="#257de0"/>
+<text x="245.8" y="188.0" font-size="12" fill="#191919">36.0<tspan dx="8" fill="#666666">-2%</tspan></text>
+<path d="M176,201.0 h60.5 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-60.5 z" fill="#257de0"/>
+<text x="246.5" y="212.0" font-size="12" fill="#191919">36.4<tspan dx="8" fill="#666666">-1%</tspan></text>
+<path d="M176,225.0 h61.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-61.3 z" fill="#257de0"/>
+<text x="247.3" y="236.0" font-size="12" fill="#191919">36.8<tspan dx="8" fill="#666666">+0.1%</tspan></text>
+<line x1="388" y1="122" x2="388" y2="246" stroke="#e3e3e3" stroke-width="1"/>
+<path d="M388,129.0 h20.6 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-20.6 z" fill="#257de0"/>
+<text x="418.6" y="140.0" font-size="12" fill="#191919">1.26 s</text>
+<path d="M388,153.0 h59.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-59.3 z" fill="#257de0"/>
+<text x="457.3" y="164.0" font-size="12" fill="#191919">3.24 s<tspan dx="8" fill="#666666">+157%</tspan></text>
+<path d="M388,177.0 h27.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-27.3 z" fill="#257de0"/>
+<text x="425.3" y="188.0" font-size="12" fill="#191919">1.60 s<tspan dx="8" fill="#666666">+27%</tspan></text>
+<path d="M388,201.0 h24.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-24.3 z" fill="#257de0"/>
+<text x="422.3" y="212.0" font-size="12" fill="#191919">1.45 s<tspan dx="8" fill="#666666">+15%</tspan></text>
+<path d="M388,225.0 h19.7 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-19.7 z" fill="#257de0"/>
+<text x="417.7" y="236.0" font-size="12" fill="#191919">1.21 s<tspan dx="8" fill="#666666">-4%</tspan></text>
+<line x1="600" y1="122" x2="600" y2="246" stroke="#e3e3e3" stroke-width="1"/>
+<path d="M600,129.0 h35.4 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-35.4 z" fill="#257de0"/>
+<text x="645.4" y="140.0" font-size="12" fill="#191919">17.3 s</text>
+<path d="M600,153.0 h42.7 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-42.7 z" fill="#257de0"/>
+<text x="652.7" y="164.0" font-size="12" fill="#191919">20.5 s<tspan dx="8" fill="#666666">+19%</tspan></text>
+<path d="M600,177.0 h43.5 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-43.5 z" fill="#257de0"/>
+<text x="653.5" y="188.0" font-size="12" fill="#191919">20.9 s<tspan dx="8" fill="#666666">+21%</tspan></text>
+<path d="M600,201.0 h41.8 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-41.8 z" fill="#257de0"/>
+<text x="651.8" y="212.0" font-size="12" fill="#191919">20.1 s<tspan dx="8" fill="#666666">+16%</tspan></text>
+<path d="M600,225.0 h34.8 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-34.8 z" fill="#257de0"/>
+<text x="644.8" y="236.0" font-size="12" fill="#191919">17.1 s<tspan dx="8" fill="#666666">-1%</tspan></text>
+<line x1="812" y1="122" x2="812" y2="246" stroke="#e3e3e3" stroke-width="1"/>
+<path d="M812,129.0 h87.5 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-87.5 z" fill="#257de0"/>
+<text x="909.5" y="140.0" font-size="12" fill="#191919">53.0 s</text>
+<path d="M812,153.0 h88.5 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-88.5 z" fill="#257de0"/>
+<text x="910.5" y="164.0" font-size="12" fill="#191919">53.6 s<tspan dx="8" fill="#666666">+1%</tspan></text>
+<path d="M812,177.0 h88.4 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-88.4 z" fill="#257de0"/>
+<text x="910.4" y="188.0" font-size="12" fill="#191919">53.5 s<tspan dx="8" fill="#666666">+0.9%</tspan></text>
+<path d="M812,201.0 h88.1 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-88.1 z" fill="#257de0"/>
+<text x="910.1" y="212.0" font-size="12" fill="#191919">53.3 s<tspan dx="8" fill="#666666">+0.6%</tspan></text>
+<path d="M812,225.0 h87.5 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-87.5 z" fill="#257de0"/>
+<text x="909.5" y="236.0" font-size="12" fill="#191919">53.0 s<tspan dx="8" fill="#666666">0.0%</tspan></text>
+<text x="16" y="272" font-size="12" font-weight="600" fill="#191919">16 clients (baseline_mix_c16)</text>
+<text x="28" y="300.0" font-size="12" fill="#191919">whole prompt (chunk 0)</text>
+<text x="28" y="324.0" font-size="12" fill="#191919">chunk 128</text>
+<text x="28" y="348.0" font-size="12" fill="#191919">chunk 256</text>
+<text x="28" y="372.0" font-size="12" fill="#191919">chunk 512</text>
+<text x="28" y="396.0" font-size="12" fill="#191919">chunk 0, repeated</text>
+<line x1="176" y1="282" x2="176" y2="406" stroke="#e3e3e3" stroke-width="1"/>
+<path d="M176,289.0 h99.8 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-99.8 z" fill="#257de0"/>
+<text x="285.8" y="300.0" font-size="12" fill="#191919">58.5</text>
+<path d="M176,313.0 h92.8 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-92.8 z" fill="#257de0"/>
+<text x="278.8" y="324.0" font-size="12" fill="#191919">54.6<tspan dx="8" fill="#666666">-7%</tspan></text>
+<path d="M176,337.0 h97.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-97.3 z" fill="#257de0"/>
+<text x="283.3" y="348.0" font-size="12" fill="#191919">57.1<tspan dx="8" fill="#666666">-2%</tspan></text>
+<path d="M176,361.0 h99.7 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-99.7 z" fill="#257de0"/>
+<text x="285.7" y="372.0" font-size="12" fill="#191919">58.4<tspan dx="8" fill="#666666">-0.2%</tspan></text>
+<path d="M176,385.0 h100.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-100.0 z" fill="#257de0"/>
+<text x="286.0" y="396.0" font-size="12" fill="#191919">58.6<tspan dx="8" fill="#666666">+0.1%</tspan></text>
+<line x1="388" y1="282" x2="388" y2="406" stroke="#e3e3e3" stroke-width="1"/>
+<path d="M388,289.0 h67.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-67.3 z" fill="#257de0"/>
+<text x="465.3" y="300.0" font-size="12" fill="#191919">3.65 s</text>
+<path d="M388,313.0 h100.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-100.0 z" fill="#257de0"/>
+<text x="498.0" y="324.0" font-size="12" fill="#191919">5.32 s<tspan dx="8" fill="#666666">+46%</tspan></text>
+<path d="M388,337.0 h71.7 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-71.7 z" fill="#257de0"/>
+<text x="469.7" y="348.0" font-size="12" fill="#191919">3.88 s<tspan dx="8" fill="#666666">+6%</tspan></text>
+<path d="M388,361.0 h65.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-65.0 z" fill="#257de0"/>
+<text x="463.0" y="372.0" font-size="12" fill="#191919">3.53 s<tspan dx="8" fill="#666666">-3%</tspan></text>
+<path d="M388,385.0 h67.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-67.3 z" fill="#257de0"/>
+<text x="465.3" y="396.0" font-size="12" fill="#191919">3.65 s<tspan dx="8" fill="#666666">+0.1%</tspan></text>
+<line x1="600" y1="282" x2="600" y2="406" stroke="#e3e3e3" stroke-width="1"/>
+<path d="M600,289.0 h63.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-63.3 z" fill="#257de0"/>
+<text x="673.3" y="300.0" font-size="12" fill="#191919">29.6 s</text>
+<path d="M600,313.0 h100.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-100.0 z" fill="#257de0"/>
+<text x="710.0" y="324.0" font-size="12" fill="#191919">45.7 s<tspan dx="8" fill="#666666">+54%</tspan></text>
+<path d="M600,337.0 h86.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-86.0 z" fill="#257de0"/>
+<text x="696.0" y="348.0" font-size="12" fill="#191919">39.5 s<tspan dx="8" fill="#666666">+34%</tspan></text>
+<path d="M600,361.0 h78.9 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-78.9 z" fill="#257de0"/>
+<text x="688.9" y="372.0" font-size="12" fill="#191919">36.4 s<tspan dx="8" fill="#666666">+23%</tspan></text>
+<path d="M600,385.0 h63.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-63.3 z" fill="#257de0"/>
+<text x="673.3" y="396.0" font-size="12" fill="#191919">29.6 s<tspan dx="8" fill="#666666">0.0%</tspan></text>
+<line x1="812" y1="282" x2="812" y2="406" stroke="#e3e3e3" stroke-width="1"/>
+<path d="M812,289.0 h93.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-93.3 z" fill="#257de0"/>
+<text x="915.3" y="300.0" font-size="12" fill="#191919">56.3 s</text>
+<path d="M812,313.0 h100.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-100.0 z" fill="#257de0"/>
+<text x="922.0" y="324.0" font-size="12" fill="#191919">60.2 s<tspan dx="8" fill="#666666">+7%</tspan></text>
+<path d="M812,337.0 h92.9 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-92.9 z" fill="#257de0"/>
+<text x="914.9" y="348.0" font-size="12" fill="#191919">56.1 s<tspan dx="8" fill="#666666">-0.3%</tspan></text>
+<path d="M812,361.0 h92.1 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-92.1 z" fill="#257de0"/>
+<text x="914.1" y="372.0" font-size="12" fill="#191919">55.7 s<tspan dx="8" fill="#666666">-1%</tspan></text>
+<path d="M812,385.0 h93.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-93.3 z" fill="#257de0"/>
+<text x="915.3" y="396.0" font-size="12" fill="#191919">56.4 s<tspan dx="8" fill="#666666">0.0%</tspan></text>
+</svg>

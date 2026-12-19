@@ -735,3 +735,108 @@ Two candidate causes, which the data so far cannot separate: my runner (`bench/c
 Control: the same server settings as `chunked_c8_chunk0`, measured with Phase 5's harness, `python -m bench.loadgen bench/scenarios/baseline_mix.json --runs 3`, into `chunked_c8_chunk0_loadgen`.
 
 My prediction (Claude's): throughput 36.7 to 36.9 tok/s and the 256-token median 52.9 to 53.1 s either way. On the order I am not confident: 60% that the CLI shows Phase 5's shortest-first order again (TTFT p50 near 1.68 s), which would make the runner the cause; 40% that it shows tonight's order (near 1.25 s).
+
+### Outcome of the control (03:10 to 03:20)
+
+`chunked_c8_chunk0_loadgen`: 36.8 tok/s, 256-token median 52.95 s, 0 errors, as predicted. On the order my 60% guess was wrong: the loadgen command line shows tonight's order, not Phase 5's, so the runner is not the cause. TTFT p50 of its three runs: 1.21, 1.97 and 1.26 s from one server.
+
+A correction to what I wrote above before measuring: "requests 0 and 1 go first in all six chunk-0 runs" is true of four of the six. What holds in all nine chunk-0 runs tonight is narrower: request 0 is served first and the 1,608-token request 1 second to fourth, where Phase 5's three runs served request 1 sixth, after every shorter prompt. I do not know what differs between the two sessions.
+
+Calls: the control is an eleventh result the brief did not ask for; it cost 10 minutes and removes the question whether a harness I wrote moved the numbers. Its preconditions were checked once, before the server started, not between runs. Its metadata says "8dc9940 + uncommitted changes" because the chart file was in the tree, untracked. I had typed the time of the preflight into its note as 03:21 from a guess; I corrected that to 03:10 in the `.md` and `.json` before committing, which is the only hand edit of a result file tonight.
+
+## Phase 5.5, step 4: benchmarks of chunked prefill
+
+Results and chart: `bench/results/chunked_prefill.md`. Ten results by the driver between 01:38 and 03:07, each 3 runs on a fresh server, each committed before the next; 0 errors, no re-measurement needed, no foreign process seen, AC power throughout.
+
+| clients | chunk | tok/s | TTFT p50 (s) | short p99 (s) | 256-token p50 (s) |
+|---|---|---:|---:|---:|---:|
+| 8 | 0 | 36.8 | 1.26 | 17.31 | 53.00 |
+| 8 | 128 | 35.3 | 3.24 | 20.52 | 53.55 |
+| 8 | 256 | 36.0 | 1.60 | 20.87 | 53.49 |
+| 8 | 512 | 36.4 | 1.45 | 20.11 | 53.34 |
+| 8 | 0 again | 36.8 | 1.21 | 17.07 | 52.98 |
+| 16 | 0 | 58.5 | 3.65 | 29.58 | 56.33 |
+| 16 | 128 | 54.6 | 5.32 | 45.70 | 60.22 |
+| 16 | 256 | 57.1 | 3.88 | 39.54 | 56.14 |
+| 16 | 512 | 58.4 | 3.53 | 36.42 | 55.65 |
+| 16 | 0 again | 58.6 | 3.65 | 29.57 | 56.35 |
+
+What it says, in the order it matters:
+
+- **The long requests are not faster.** Within 1% of chunk 0 with 8 clients (slower), 0.3% and 1.2% faster at chunk 256 and 512 with 16 clients, 7% slower at chunk 128. The 53 s of a 256-token request is 256 steps plus everyone else's prefill during its lifetime, and chunking does the same prefill in the same lifetime.
+- **The short p99 is worse at every chunk size**, 16 to 21% with 8 clients and 23 to 54% with 16. It is set by the first wave: the request at the back of the queue now waits for the tokens of those ahead of it as well as their prompts.
+- **Running requests no longer stand still**: about 12 s (8 clients) and 25 s (16 clients) in one step under chunk 0, against steps of 0.3, 0.5 and 0.8 s on average at 128, 256 and 512. This is from the engine logs; loadgen does not record gaps between tokens.
+- **The cost is one extra pass per chunk step**, 18 to 29 ms, so throughput falls 1, 2 and 4% with 8 clients and 0.2, 2.5 and 7% with 16.
+- **Chunk 512 measures better than 256 in every column** at both client counts. What 256 buys over 512 is a shorter step (0.5 against 0.8 s on average, about 0.6 against 1.0 s for a full chunk), which is the bound on a pause and on cancellation.
+- **TTFT p50 on this scenario depends on the order of the first wave** and ranged from 1.21 to 1.97 s between runs of one chunk-0 server. Phase 5's 1.68 s is inside that range. This also touches the Phase 5 write-up, which quotes "1.7 s at the median"; I did not edit it.
+
+Calls made in this step:
+
+- The runner calls loadgen's `run_once`, `report_markdown` and `stats.median_summary` instead of its command line, so that it can check the preconditions before each of the three runs. No file of the other agent was edited. The control above shows the two harnesses agree.
+- Preconditions before the server starts and before every run: AC power, Low Power Mode off, three GPU readings of at most 10% (an idle desktop read 0 to 5%), and no `pytest`, `uvicorn` or `python -m server` process anywhere other than the runner's own server. The brief says "from other folders"; I did not try to tell folders apart, any such process blocks a run. None was seen at any check: before each run, and every 5 s during the runner's runs.
+- A closing repeat of chunk 0 for each client count, not in the brief, to bound drift: 0.2% on throughput, 0.04% on the 256-token median.
+- The engine's log lines of every result are in `bench/results/<name>.server.log`. The full server output is only in the scratchpad and will not survive a reboot.
+- The chart shows the repeat rows too, and differences under 1% with one decimal, since "+0%" hid what the repeats are there to show.
+- The results page reports TTFT p50 as loadgen computes it and adds two figures that do not depend on the first wave's order. I did not change how any existing figure is computed.
+- Rule from the last phase kept: nothing in the repository was edited and no test was run while a timed run was going.
+
+## Phase 5.5: prediction scorecard
+
+Predicted (01d66e0, before any code) against measured. Chunk 0 rows are the re-measurement.
+
+| clients | chunk | tok/s: predicted | measured | TTFT p50 (s): predicted | measured | short p99 (s): predicted | measured | 256-token p50 (s): predicted | measured |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 0 | 36.7 | 36.8 | 1.7 | 1.26 | 17.1 | 17.31 | 53.0 | 53.00 |
+| 8 | 128 | 35.4 | 35.3 | 2.0 | 3.24 | 15.5 | 20.52 | 53.7 | 53.55 |
+| 8 | 256 | 36.1 | 36.0 | 1.5 | 1.60 | 19.8 | 20.87 | 53.1 | 53.49 |
+| 8 | 512 | 36.4 | 36.4 | 1.4 | 1.45 | 19.6 | 20.11 | 53.2 | 53.34 |
+| 16 | 0 | 58.5 | 58.5 | 3.1 | 3.65 | 29.6 | 29.58 | 56.4 | 56.33 |
+| 16 | 128 | 55.9 | 54.6 | 4.6 | 5.32 | 43.9 | 45.70 | 58.2 | 60.22 |
+| 16 | 256 | 57.9 | 57.1 | 3.0 | 3.88 | 38.6 | 39.54 | 55.2 | 56.14 |
+| 16 | 512 | 59.1 | 58.4 | 3.1 | 3.53 | 35.8 | 36.42 | 54.2 | 55.65 |
+
+The six claims:
+
+1. *Chunk 0 reproduces Phase 5 within 2% on throughput.* Right: 36.8 against 36.7 and 58.5 against 58.4. I did not expect TTFT p50 to move, and it did, by 25% and 17%, for the reason in the control.
+2. *The 256-token median stays within 4% of chunk 0 at every chunk size, so the gate's first clause fails or passes trivially.* Right in five of six: +1.0, +0.9, +0.6% with 8 clients, -0.3 and -1.2% at 256 and 512 with 16. Wrong at chunk 128 with 16 clients: +6.9%.
+3. *Throughput never more than 1% above chunk 0; about 1% lower at 512, 2% at 256, 4 to 5% at 128.* Right with 8 clients (-1.1, -2.2, -4.1%). With 16 clients -0.2, -2.5 and -6.7%, and my table had 512 above chunk 0 (59.1), which it is not.
+4. *Short p99 worse with 16 clients by 20 to 50%, worst at 128; within about 15% either side of 17.1 s with 8 clients.* Right with 16 clients in direction and order (+23, +34, +54%). Wrong with 8: +16 to +21% at every chunk size, and my table had chunk 128 improving it to 15.5 s where it measured 20.5 s.
+5. *TTFT p50 within 15% of chunk 0 at 256 and 512, worse at 128 (+20% with 8 clients, +50% with 16); mean TTFT 2.5 to 2.6/2.8/3.8 s and 5.3 to 5.4/6.0/8.0 s.* Mixed. With 16 clients right (+6%, -3%, +46%). With 8 clients +27% at 256 and +15% at 512, which is less than the chunk-0 median moves between runs of one server (1.21 to 1.97 s), and +157% at 128, which is not. The means came out as 2.61 to 2.82/2.94/3.77 s and 5.77 to 5.80/6.40/8.33 s: the increases are close to predicted, the baselines are not.
+6. *Latency p99 over all requests rises: 65 to 67-71 s, 79 to 81-85 s.* Right in direction: 67.7, 69.6 and 71.9 s; 83.2, 83.2 and 87.2 s, with chunk 128 beyond the range both times.
+
+What I got wrong and why:
+
+- The short p99 with 8 clients. My model let the first wave's short requests finish earlier under chunking. It missed that the one at the back of the queue waits longer for its turn, because every step ahead of it now also carries tokens, and then generates beside the prompts of the requests that replaced the early finishers.
+- Chunk 128 with 16 clients, on every metric. 909 chunk steps at 29 ms extra each is 7% of the engine's time; I had assumed about 4%.
+- The TTFT p50 baseline. I took Phase 5's 1.68 s and 3.13 s as properties of chunk 0. They are properties of chunk 0 and of one order of the first wave.
+
+## Phase 5.5, step 5: a proposed gate (not closed; Michael decides)
+
+The gate suggested in the brief: "long requests faster than Phase 5 continuous, with TTFT p50 and short p99 within 10% of Phase 5's". Against tonight's chunk 0:
+
+| clients | chunk | long requests faster? | TTFT p50 within 10%? | short p99 within 10%? |
+|---|---|---|---|---|
+| 8 | 128 | no, +1.0% | no, +157% | no, +19% |
+| 8 | 256 | no, +0.9% | no, +27% | no, +21% |
+| 8 | 512 | no, +0.6% | no, +15% | no, +16% |
+| 16 | 128 | no, +6.9% | no, +46% | no, +54% |
+| 16 | 256 | yes, -0.3% | yes, +6% | no, +34% |
+| 16 | 512 | yes, -1.2% | yes, -3% | no, +23% |
+
+Against Phase 5's file instead, four TTFT cells flip: with 8 clients chunk 256 and 512 pass (-5% and -14% against 1.68 s), with 16 clients they fail (+24% and +13% against 3.13 s). That is the order of the first wave again. The other two columns and the verdict do not change.
+
+**As suggested, the gate is not met at any chunk size**, and no chunk size can meet its first clause by more than a percent: chunking moves prefill work between steps, it does not remove any. If this is the gate, Phase 5.5 fails it and `SLM_PREFILL_CHUNK` should default to 0.
+
+What I would propose instead, since the change does deliver the other half of the brief's "why" (a prefill can be cancelled, and nobody pauses for a whole prompt):
+
+1. A disconnect during a prefill frees its slot within one step. Met, by tests; not timed on Phi-4-mini.
+2. No running request waits longer than one chunk step between tokens: at most 1.5 s at the default chunk, where chunk 0 pauses for 12 s (8 clients) and 25 s (16 clients). Supported by the engine logs (full-chunk steps average 0.45 to 0.62 s at chunk 256) but **not measured as stated**: it needs the longest gap between tokens per request, which loadgen does not record and which I could not add tonight.
+3. The cost stays bounded against a same-day chunk 0: throughput within 3%, the 256-token median within 2%, mean TTFT of the requests after the first wave within 10%. Chunk 256 meets it (-2.2 and -2.5%; +0.9 and -0.3%; +8 and -3%), chunk 512 meets it (-1.1 and -0.2%; +0.6 and -1.2%; +2 and -20%), chunk 128 does not.
+4. The short p99 on this scenario gets 16 to 34% worse at chunk 256 and 512, and the gate has to say so and accept it or not. This is the decision I cannot make for Michael: whether a pause bounded at about a second is worth the slowest short request of a simultaneous start finishing 3 to 10 s later.
+
+Two things that bear on that decision:
+
+- The default. The brief asked for 256 and that is what the code has. On every column loadgen measures, 512 is better than 256 at both client counts; 256 only has the shorter step. If clause 4 is accepted I would look at 512 as the default; if the suggested gate stands, 0.
+- The scenario. Its short p99 is the first wave of a closed loop in which every client starts in the same millisecond. A scenario with staggered arrivals has no such wave and might rank the chunk sizes differently. I did not write or run one: it is a new measurement that needs its own prediction, and it is not in the brief.
+
+Left for a later phase, none of it started: recording the gap between tokens in loadgen; the staggered scenario; a single-pass mixed step (`kv_unified`) to remove the per-chunk overhead; and why another Metal process beside a 16-slot server makes `llama_decode` return -3 (step 3 above).
