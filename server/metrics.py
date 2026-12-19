@@ -22,14 +22,19 @@ class Metrics:
         self._started = time.monotonic()
         self._recent: deque[float] = deque()
 
+    def _prune(self, now: float) -> None:
+        while self._recent and self._recent[0] < now - self.WINDOW_S:
+            self._recent.popleft()
+
     def record_delta(self) -> None:
         """One streamed delta, counted as one token for the tok_s_10s window."""
-        self._recent.append(time.monotonic())
+        now = time.monotonic()
+        self._recent.append(now)
+        self._prune(now)
 
     def snapshot(self) -> dict:
         now = time.monotonic()
-        while self._recent and self._recent[0] < now - self.WINDOW_S:
-            self._recent.popleft()
+        self._prune(now)
         return {
             "uptime_s": round(now - self._started, 1),
             "engine": self.engine,
