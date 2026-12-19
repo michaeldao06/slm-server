@@ -1,0 +1,13 @@
+{
+  "name": "shared_system_prompt",
+  "description": "Phase 6 workload: every request starts with the same system message of about 1,000 tokens, then a user message of its own. Short outputs, so prefill is most of a request. Do not compare engines without noting which of them reuse a KV prefix between requests.",
+  "concurrency": 8,
+  "num_requests": 48,
+  "warmup_requests": 2,
+  "seed": 42,
+  "stream": true,
+  "temperature": 0.7,
+  "system_prompt_words": 940,
+  "prompt_words": [50, 200],
+  "max_tokens": [32, 128]
+}

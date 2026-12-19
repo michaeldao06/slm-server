@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import hashlib
+import itertools
 import json
 import re
 import statistics
@@ -1521,3 +1522,99 @@ async def test_an_open_loop_result_says_how_the_load_was_offered(monkeypatch, tm
     assert "| Client arrival lag, max (s) |" in report
     assert "Requests are sent at their scheduled arrival times whatever the server is doing" in report
     assert "Warm-up requests are sent one at a time" in report
+
+
+SCENARIOS = Path(loadgen.__file__).parent / "scenarios"
+
+
+def common_prefix_words(a: str, b: str) -> int:
+    n = 0
+    for x, y in zip(a.split(), b.split()):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def test_a_shared_system_prompt_is_the_same_for_every_request_and_the_user_parts_are_not():
+    sc = scenario(system_prompt_words=60, prompt_words=[40, 120])
+    warmup, measured = plan(sc)
+    systems = {r.system for r in warmup + measured}
+    (system,) = systems
+    assert len(system.split()) == 60 and system.startswith(loadgen.SYSTEM_PREAMBLE)
+    assert (warmup, measured) == plan(sc)
+    assert plan(replace(sc, seed=8))[1][0].system != system  # seeded
+
+    # the user prompts are exactly the ones the scenario has without a system message
+    plain_warmup, plain_measured = plan(scenario(prompt_words=[40, 120]))
+    assert [r.prompt for r in warmup + measured] == [r.prompt for r in plain_warmup + plain_measured]
+    assert all(r.system is None for r in plain_warmup + plain_measured)
+
+    # what any two requests have in common is the system message and nothing of the user part
+    requests = warmup + measured
+    for a, b in itertools.combinations(requests, 2):
+        assert common_prefix_words(f"{a.system} {a.prompt}", f"{b.system} {b.prompt}") == 60
+
+    for words in (1, 10):
+        with pytest.raises(ValueError, match="no system message"):
+            scenario(system_prompt_words=words)
+
+
+@pytest.mark.anyio
+async def test_every_request_reaches_the_server_with_the_system_message_first():
+    class Recording(MockEngine):
+        seen: list = []
+
+        def generate_stream(self, messages, params):
+            self.seen.append(messages)
+            return super().generate_stream(messages, params)
+
+    engine = Recording(reply_tokens=3)
+    app = create_app(Config(engine="mock"), engine)
+    sc = scenario(system_prompt_words=60, stream=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        run = await run_once(client, "mock", sc)
+    assert run["summary"]["errors"] == 0 and len(Recording.seen) == 14
+    assert [[m["role"] for m in messages] for messages in Recording.seen] == [["system", "user"]] * 14
+    assert len({messages[0]["content"] for messages in Recording.seen}) == 1
+    assert len({messages[1]["content"] for messages in Recording.seen}) == 14
+    for r in run["requests"]:  # the mock counts 1 + words per message
+        assert r["prompt_tokens"] == (1 + 60) + (1 + r["prompt_words"])
+
+
+def test_the_committed_shared_prefix_scenario_is_about_a_thousand_tokens_of_system_prompt():
+    sc = Scenario.load(SCENARIOS / "shared_system_prompt.json")
+    assert sc.arrival_rate is None and sc.concurrency and sc.system_prompt_words == 940
+    warmup, measured = plan(sc)
+    assert len(warmup + measured) == 50 and len({r.system for r in warmup + measured}) == 1
+    assert len(measured[0].system.split()) == 940
+
+    # Nothing was tokenized: the estimate is the baseline's own words-to-tokens ratio on its longest prompts.
+    baseline = json.loads((SCENARIOS.parent / "results" / "baseline.json").read_text())
+    longest = [r for run in baseline["runs"] for r in run["requests"] if r["prompt_words"] == 1500 and r["error"] is None]
+    tokens_per_word = statistics.mean(r["prompt_tokens"] / r["prompt_words"] for r in longest)
+    assert 950 <= 940 * tokens_per_word <= 1050
+    assert {r.prompt_words for r in measured} == {50, 200} and {r.max_tokens for r in measured} == {32, 128}
+
+
+@pytest.mark.anyio
+async def test_a_shared_prefix_report_does_not_claim_the_prompts_diverge_at_once(monkeypatch, tmp_path):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    args = cli_args(tmp_path, runs=1)
+    args.scenario.write_text(
+        json.dumps(dict(name="toy", concurrency=2, num_requests=4, warmup_requests=1, seed=3, prompt_words=[40], max_tokens=[4, 8], system_prompt_words=60))
+    )
+    assert await loadgen.main_async(args) == 0
+    report = (tmp_path / "toy.md").read_text()
+    assert "- Shared prefix: every request starts with the same 60-word system message, then its own user message" in report
+    assert "- Mix: user prompt length 40 words" in report and "| user prompt words |" in report
+    assert "consecutive requests share a prefix of that length" in report
+    assert "limited to the chat template's leading token" not in report
+    assert json.loads((tmp_path / "toy.json").read_text())["scenario"]["system_prompt_words"] == 60
+
+    # and a scenario without one still says what it always said
+    args = cli_args(tmp_path, runs=1, out="plain")
+    assert await loadgen.main_async(args) == 0
+    plain = (tmp_path / "plain.md").read_text()
+    assert "limited to the chat template's leading token" in plain and "Shared prefix" not in plain and "| prompt words |" in plain

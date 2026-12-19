@@ -22,6 +22,11 @@ Prompts are built to keep the numbers honest:
   template's leading token.
 - Every prompt asks for a long answer, so requests run to max_tokens. The
   share that actually did is reported (finish_reason "length" vs "stop").
+- The exception to the first point is a scenario with `system_prompt_words`:
+  every request then starts with the same system message of that many words,
+  followed by the usual distinct user message. Consecutive requests share a
+  prefix as long as that system message, on purpose: it is the workload for
+  measuring prefix reuse.
 """
 
 import argparse
@@ -70,6 +75,8 @@ WORDS = (
     "pebble rafter sphere tablet upward vendor weasel zenith"
 ).split()
 
+SYSTEM_PREAMBLE = "You are a storyteller. Answer every request in the user's message."
+
 INSTRUCTION = (
     "Using the words above as loose inspiration, write a very long and detailed story. "
     "Keep writing for at least 1000 words. Do not summarize, do not ask questions, "
@@ -87,6 +94,7 @@ class Scenario:
     max_tokens: list[int]
     concurrency: int | None = None  # closed loop: clients
     arrival_rate: float | None = None  # open loop: requests per second
+    system_prompt_words: int = 0  # > 0: every request starts with the same system message of this many words
     stream: bool = True
     temperature: float = 0.7
     description: str = ""
@@ -96,6 +104,9 @@ class Scenario:
             raise ValueError("a scenario sets concurrency (closed loop) or arrival_rate (open loop): exactly one of the two")
         if self.arrival_rate is not None and self.arrival_rate <= 0:
             raise ValueError(f"arrival_rate is requests per second and must be positive, not {self.arrival_rate}")
+        shortest = len(SYSTEM_PREAMBLE.split())
+        if self.system_prompt_words and self.system_prompt_words < shortest:
+            raise ValueError(f"system_prompt_words is 0 (no system message) or at least {shortest}, not {self.system_prompt_words}")
 
     @classmethod
     def load(cls, path: Path) -> "Scenario":
@@ -110,6 +121,7 @@ class PlannedRequest:
     seed: int
     prompt: str
     arrival_s: float | None = None  # open loop: seconds after the run starts at which it is sent
+    system: str | None = None  # the system message that precedes `prompt`, the same for every request of a scenario
 
 
 def make_prompt(rng: random.Random, opener: str, n_words: int) -> str:
@@ -117,6 +129,14 @@ def make_prompt(rng: random.Random, opener: str, n_words: int) -> str:
     then the fixed instruction."""
     n_filler = max(1, n_words - len(INSTRUCTION.split()))
     return " ".join([opener] + rng.choices(WORDS, k=n_filler - 1)) + "\n\n" + INSTRUCTION
+
+
+def make_system_prompt(seed: int, n_words: int) -> str:
+    """A system message of exactly n_words words: a fixed sentence, then words drawn
+    from a stream of their own, so that adding it to a scenario leaves the user
+    prompts as they were."""
+    rng = random.Random(f"system:{seed}")
+    return " ".join([SYSTEM_PREAMBLE] + rng.choices(WORDS, k=n_words - len(SYSTEM_PREAMBLE.split())))
 
 
 def _mix(rng: random.Random, scenario: Scenario, n: int) -> list[tuple[int, int]]:
@@ -157,6 +177,9 @@ def plan(scenario: Scenario) -> tuple[list[PlannedRequest], list[PlannedRequest]
         )
         for i, (words, max_tokens) in enumerate(mix)
     ]
+    if scenario.system_prompt_words:
+        system = make_system_prompt(scenario.seed, scenario.system_prompt_words)
+        requests = [replace(r, system=system) for r in requests]
     warmup, measured = requests[: scenario.warmup_requests], requests[scenario.warmup_requests :]
     if scenario.arrival_rate is not None:
         measured = [replace(r, arrival_s=t) for r, t in zip(measured, arrival_times(scenario, len(measured)))]
@@ -166,9 +189,12 @@ def plan(scenario: Scenario) -> tuple[list[PlannedRequest], list[PlannedRequest]
 async def send(client: httpx.AsyncClient, model: str, scenario: Scenario, req: PlannedRequest, t_run: float) -> dict:
     """One request. Timings are relative to when it was sent; TTFT is the
     first content delta, which includes any time spent queued on the server."""
+    messages = [{"role": "user", "content": req.prompt}]
+    if req.system:
+        messages.insert(0, {"role": "system", "content": req.system})
     body = {
         "model": model,
-        "messages": [{"role": "user", "content": req.prompt}],
+        "messages": messages,
         "max_tokens": req.max_tokens,
         "temperature": scenario.temperature,
         "seed": req.seed,
@@ -378,8 +404,13 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
         f"- Server code and settings, as the server reports them: {describe_server(meta['server'])}",
         f"- Scenario `{sc.name}`: {offered_load(sc)}, {sc.num_requests} measured requests "
         f"after {sc.warmup_requests} warm-up, seed {sc.seed}, stream={str(sc.stream).lower()}, temperature {sc.temperature}",
-        f"- Mix: prompt length {'/'.join(map(str, sc.prompt_words))} words, "
+        f"- Mix: {'user ' if sc.system_prompt_words else ''}prompt length {'/'.join(map(str, sc.prompt_words))} words, "
         f"max_tokens {'/'.join(map(str, sc.max_tokens))}, every combination equally often (to within one)",
+        *(
+            [f"- Shared prefix: every request starts with the same {sc.system_prompt_words}-word system message, then its own user message"]
+            if sc.system_prompt_words
+            else []
+        ),
         "",
         "## Results" + (f" (median of {len(runs)} runs)" if len(runs) > 1 else ""),
         "",
@@ -391,7 +422,7 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
         "",
         "## By prompt length" + (f" (all {len(runs)} runs pooled)" if len(runs) > 1 else ""),
         "",
-        stats.markdown_table(*stats.breakdown_rows(pooled, "prompt_words", "prompt words")),
+        stats.markdown_table(*stats.breakdown_rows(pooled, "prompt_words", "user prompt words" if sc.system_prompt_words else "prompt words")),
         "",
     ]
     if charts:
@@ -419,7 +450,17 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
             ]
         ),
         "- Before each run the server's `requests_active` was 0. After it, `requests_total` had advanced by exactly the warm-up plus measured requests and `requests_cancelled` had not moved, so this client was the only one the server served.",
-        "- Every prompt opens with a different word, so llama-cpp-python's prefix reuse between consecutive requests is limited to the chat template's leading token.",
+        *(
+            [
+                f"- Every request starts with the same {sc.system_prompt_words}-word system message, so consecutive requests share a prefix of that length plus the chat template's opening tokens. "
+                "Only the user message differs, and it opens with a different word each time. An engine that reuses a KV prefix (llama-cpp-python's single-sequence path does, between consecutive prompts) does so here; one that clears its slots does not. "
+                "Compare servers on this workload only with that in view.",
+            ]
+            if sc.system_prompt_words
+            else [
+                "- Every prompt opens with a different word, so llama-cpp-python's prefix reuse between consecutive requests is limited to the chat template's leading token.",
+            ]
+        ),
         "- Every prompt asks for a story of at least 1000 words; the finish_reason rows show how many requests actually ran to max_tokens.",
         "",
     ]
