@@ -14,11 +14,11 @@ import httpx
 import numpy as np
 import pytest
 
-from bench import batch_check, batch_sweep, compare, continuous_check, kv_layout, loadgen, stats
+from bench import batch_check, batch_sweep, compare, continuous_check, kv_layout, loadgen, prefill, stats
 from bench.loadgen import INSTRUCTION, WORDS, Scenario, plan, run_once
 from server.api import create_app
 from server.config import Config
-from server.engine import BatchedEngine, BatchRun, BatchStep, MockEngine
+from server.engine import BatchedEngine, BatchRun, BatchStep, GenResult, MockEngine
 from server.metrics import Metrics
 from server.scheduler import StepResult
 
@@ -1264,3 +1264,58 @@ def test_a_sweep_in_which_no_batch_size_keeps_its_shape_fails_with_the_records_o
     result = json.loads((tmp_path / "toy.json").read_text())
     assert result["status"].startswith("failed: no batch size") and len(result["runs"]) == 4
     assert not (tmp_path / "toy.md").exists()
+
+
+class ScriptedEngine:
+    """An engine whose generate_stream() plays back the events it is given and writes down the prompts."""
+
+    def __init__(self, events) -> None:
+        self.events, self.prompts, self.drained = events, [], False
+
+    def count_tokens(self, messages):
+        return 1 + len(messages[0]["content"].split())
+
+    def generate_stream(self, messages, params):
+        self.prompts.append(messages[0]["content"])
+        assert params.max_tokens == 1
+        yield from self.events
+        self.drained = True
+
+
+def test_prefill_timing_survives_a_first_token_with_no_text():
+    done = ("done", GenResult(prompt_tokens=7, completion_tokens=1, finish_reason="stop"))
+    ended_at_once = ScriptedEngine([done])  # the one token sampled was end-of-turn: no delta, only "done"
+    tokens, seconds = prefill.time_prefill(ended_at_once, [{"role": "user", "content": "x"}])
+    assert (tokens, seconds > 0, ended_at_once.drained) == (7, True, True)
+
+    with_text = ScriptedEngine([("delta", "w"), done])
+    assert prefill.time_prefill(with_text, [{"role": "user", "content": "x"}])[0] == 7
+    assert with_text.drained  # the stream is read to the end either way
+
+    with pytest.raises(RuntimeError, match="without a done event"):
+        prefill.time_prefill(ScriptedEngine([("delta", "w")]), [{"role": "user", "content": "x"}])
+    with pytest.raises(RuntimeError, match="without a done event"):
+        prefill.time_prefill(ScriptedEngine([]), [{"role": "user", "content": "x"}])
+
+
+def test_prefill_can_make_more_prompts_than_there_are_opening_words():
+    done = ("done", GenResult(prompt_tokens=50, completion_tokens=1, finish_reason="length"))
+    engine = ScriptedEngine([("delta", "w"), done])
+    repeats = len(WORDS) + 10  # one opening word per prompt, so this used to end in StopIteration
+    samples = prefill.measure(engine, [50, 100], repeats=repeats)
+    assert [len(runs) for runs in samples.values()] == [repeats, repeats]
+    assert len(engine.prompts) == 1 + 2 * repeats
+    openers = [prompt.split()[0] for prompt in engine.prompts]
+    assert all(a != b for a, b in zip(openers, openers[1:]))  # neighbours never share a prefix, wrap-around included
+    assert len(set(openers)) == len(WORDS)
+    assert [1 + len(p.split()) for p in engine.prompts[1:3]] == [50, 100]  # the toy tokenizer counts 1 + words; both hit their target
+
+
+def test_prefill_table_reports_the_median_and_the_range():
+    samples = {500: [(498, 1.0), (500, 2.0), (502, 4.0)], 50: [(50, 0.5)] * 3}
+    assert prefill.table(samples) == [
+        "| target | prompt tokens | time to first token, median of 3 (ms) | prefill tok/s, median | min–max |",
+        "|---|---|---|---|---|",
+        "| ~500 | 498–502 | 2000 | 250 | 126–498 |",
+        "| ~50 | 50 | 500 | 100 | 100–100 |",
+    ]
