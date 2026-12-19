@@ -24,7 +24,6 @@ result files are never overwritten.
 """
 
 import argparse
-import json
 import math
 import random
 import re
@@ -38,7 +37,7 @@ from server.config import Config
 from server.engine import N_BATCH, BatchedLlama, generate_static
 
 from . import stats
-from .loadgen import INSTRUCTION, RESULTS_DIR, WORDS, _command, environment
+from .loadgen import INSTRUCTION, RESULTS_DIR, WORDS, _command, environment, write_json
 
 PROMPT_TOKENS = 64  # default prompt length; bench.batch_check rebuilds the sweep's prompts with it
 WARMUP_TOKENS = 8
@@ -103,32 +102,46 @@ def measure(llm, prompts: list[list[int]], max_new: int, batch_size: int) -> dic
 
 
 def summarize(records: list[dict]) -> list[dict]:
-    """One row per batch size: medians over its runs. Speedup is relative to
-    the smallest batch size, and `of_linear` is that speedup as a share of
-    what scaling in proportion to batch size would give."""
+    """One row per batch size: medians over its valid runs. A run in which a
+    sequence ended early has a different shape and is left out of the medians
+    and of the lowest and highest run; a size with no valid run has no row.
+    Speedup is relative to the smallest batch size that has a row, and
+    `of_linear` is that speedup as a share of what scaling in proportion to
+    batch size would give."""
     rows = []
     for size in sorted({r["batch_size"] for r in records}):
         runs = [r for r in records if r["batch_size"] == size]
-        tok_s = [r["tok_s"] for r in runs]
+        valid = [r for r in runs if r["valid"]]
+        if not valid:
+            continue
+        tok_s = [r["tok_s"] for r in valid]
         rows.append(
             {
                 "batch_size": size,
                 "runs": len(runs),
-                "valid_runs": sum(r["valid"] for r in runs),
+                "valid_runs": len(valid),
                 "tok_s": statistics.median(tok_s),
                 "tok_s_min": min(tok_s),
                 "tok_s_max": max(tok_s),
-                "step_ms": statistics.median(r["step_ms"] for r in runs),
-                "sample_ms": statistics.median(r["sample_ms"] for r in runs),
-                "prefill_tok_s": statistics.median(r["prefill_tokens"] / r["prefill_s"] for r in runs),
+                "step_ms": statistics.median(r["step_ms"] for r in valid),
+                "sample_ms": statistics.median(r["sample_ms"] for r in valid),
+                "prefill_tok_s": statistics.median(r["prefill_tokens"] / r["prefill_s"] for r in valid),
             }
         )
-    base = rows[0]
-    for row in rows:
-        row["seq_tok_s"] = row["tok_s"] / row["batch_size"]
-        row["speedup"] = row["tok_s"] / base["tok_s"]
-        row["of_linear"] = row["speedup"] * base["batch_size"] / row["batch_size"]
+    if rows:
+        base = rows[0]
+        for row in rows:
+            row["seq_tok_s"] = row["tok_s"] / row["batch_size"]
+            row["speedup"] = row["tok_s"] / base["tok_s"]
+            row["of_linear"] = row["speedup"] * base["batch_size"] / row["batch_size"]
     return rows
+
+
+def median_of(rows: list[dict], runs: int) -> str:
+    """What the medians in `rows` are medians of."""
+    if all(row["valid_runs"] == row["runs"] for row in rows):
+        return f"median of {runs} runs"
+    return f"median of the valid runs, of {runs} per batch size"
 
 
 SUMMARY_COLUMNS = [
@@ -163,7 +176,7 @@ def chart_svg(meta: dict, rows: list[dict]) -> str:
     base = rows[0]
     return stats.line_chart_svg(
         "Decode throughput by batch size",
-        f"{meta['model']}: aggregate tok/s, median of {meta['runs']} runs; {meta['prompt_tokens']}-token prompts, "
+        f"{meta['model']}: aggregate tok/s, {median_of(rows, meta['runs'])}; {meta['prompt_tokens']}-token prompts, "
         f"{meta['max_new']} new tokens each",
         [(row["batch_size"], row["tok_s"]) for row in rows],
         "batch size (sequences decoded together), log scale",
@@ -175,6 +188,7 @@ def chart_svg(meta: dict, rows: list[dict]) -> str:
 def report_markdown(title: str, meta: dict, rows: list[dict], records: list[dict], chart_name: str) -> str:
     m = meta
     invalid = sum(not r["valid"] for r in records)
+    left_out = sorted({r["batch_size"] for r in records} - {row["batch_size"] for row in rows})
     battery = ""
     if None not in (m["battery_start"], m["battery_end"]):
         battery = f", battery {m['battery_start']}% at the start and {m['battery_end']}% at the end"
@@ -192,7 +206,7 @@ def report_markdown(title: str, meta: dict, rows: list[dict], records: list[dict
         f"its own prompt of exactly {m['prompt_tokens']} tokens and generates {m['max_new']} tokens, greedy sampling",
         f"- {m['runs']} runs per batch size, round-robin, after one untimed {m['warmup_tokens']}-token run of each",
         "",
-        f"## Results (median of {m['runs']} runs)",
+        f"## Results ({median_of(rows, m['runs'])})",
         "",
         stats.markdown_table(*table(SUMMARY_COLUMNS, rows)),
         "",
@@ -202,13 +216,26 @@ def report_markdown(title: str, meta: dict, rows: list[dict], records: list[dict
         "",
         stats.markdown_table(*table(RUN_COLUMNS, records)),
         "",
-        *([f"{invalid} of {len(records)} runs did not keep the fixed shape: a sequence ended before {m['max_new']} tokens.", ""] if invalid else []),
+        *(
+            [
+                f"{invalid} of {len(records)} runs did not keep the fixed shape: a sequence ended before {m['max_new']} tokens. "
+                "They are left out of the medians and of the lowest and highest run.",
+                "",
+            ]
+            if invalid
+            else []
+        ),
+        *(
+            [f"Batch size {', '.join(map(str, left_out))} had no run that kept the fixed shape and has no row above or point in the chart.", ""]
+            if left_out
+            else []
+        ),
         "## Method",
         "",
         "- The first step of a batch evaluates all its prompts and yields each sequence's first token. It is reported as prefill and is not part of the decode numbers.",
         "- Every later step is one `llama_decode()` of one token per sequence, then an argmax over each sequence's logits. Step time is both together; the clock stops after the GPU has finished, because fetching the logits waits for it.",
         "- Aggregate decode tok/s is the number of tokens those steps produced divided by their total time. Tok/s per sequence is that divided by the batch size: what one client would see.",
-        "- Speedup is relative to the smallest batch size. `of linear` is the speedup as a share of what scaling in proportion to batch size would give.",
+        "- Speedup is relative to the smallest batch size in the table. `of linear` is the speedup as a share of what scaling in proportion to batch size would give.",
         "- The dashed line in the chart is that proportional scaling.",
         "- Nothing is detokenized or streamed and there is no HTTP in the path, so these are engine numbers, not server numbers.",
         "",
@@ -245,22 +272,10 @@ def main() -> int:
     llm.load()
     with closing(llm):
         prompts = [llm.tokenize(c) for c in fixed_conversations(llm.tokenize, sizes[-1], args.prompt_tokens)]
-        for size in sizes:
-            measure(llm, prompts, WARMUP_TOKENS, size)
-        records = []
-        for round_number in range(1, args.runs + 1):
-            for size in sizes:
-                record = {"round": round_number, **measure(llm, prompts, args.max_new, size)}
-                records.append(record)
-                print(
-                    f"round {round_number}  batch {size:>3}  {record['tok_s']:7.1f} tok/s  "
-                    f"step {record['step_ms']:6.1f} ms{'' if record['valid'] else '  INVALID: a sequence ended early'}",
-                    flush=True,
-                )
         meta = {
             **environment(),
             "battery_start": battery_start,
-            "battery_end": battery_percent(),
+            "battery_end": None,
             "note": args.note,
             "model": config.model_id,
             "n_ctx": llm.n_ctx,
@@ -275,11 +290,40 @@ def main() -> int:
             "runs": args.runs,
             "warmup_tokens": WARMUP_TOKENS,
         }
+        # Each run goes to disk as it finishes, so a failure part-way keeps the runs before it.
+        records = []
+        raw = {"meta": meta, "status": "running", "runs": records}
+        RESULTS_DIR.mkdir(exist_ok=True)
+        write_json(targets[1], raw)
+        try:
+            for size in sizes:
+                measure(llm, prompts, WARMUP_TOKENS, size)
+            for round_number in range(1, args.runs + 1):
+                for size in sizes:
+                    record = {"round": round_number, **measure(llm, prompts, args.max_new, size)}
+                    records.append(record)
+                    write_json(targets[1], raw)
+                    print(
+                        f"round {round_number}  batch {size:>3}  {record['tok_s']:7.1f} tok/s  "
+                        f"step {record['step_ms']:6.1f} ms{'' if record['valid'] else '  INVALID: a sequence ended early'}",
+                        flush=True,
+                    )
+        except BaseException as exc:
+            raw["status"] = f"failed: {type(exc).__name__}: {exc}" if isinstance(exc, Exception) else "interrupted"
+            write_json(targets[1], raw)
+            print(f"{len(records)} runs finished before the failure; their raw records are in {targets[1]}", file=sys.stderr)
+            raise
+        meta["battery_end"] = battery_percent()
 
     rows = summarize(records)
-    RESULTS_DIR.mkdir(exist_ok=True)
+    if not rows:
+        raw["status"] = "failed: no batch size had a run that kept the fixed shape"
+        write_json(targets[1], raw)
+        print(f"{raw['status']}; the raw records are in {targets[1]}", file=sys.stderr)
+        return 1
+    raw.update(status="complete", summary=rows)
+    write_json(targets[1], raw)
     targets[0].write_text(report_markdown(f"Batch-size sweep: {out}", meta, rows, records, chart_name))
-    targets[1].write_text(json.dumps({"meta": meta, "summary": rows, "runs": records}, indent=1) + "\n")
     targets[2].write_text(chart_svg(meta, rows))
     print()
     print(stats.text_table(*table(SUMMARY_COLUMNS, rows)))
