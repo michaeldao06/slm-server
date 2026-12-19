@@ -1,0 +1,99 @@
+# the runner
+02:50:05 quiet before the server starts, GPU [0, 3, 0]% busy
+02:50:09 run 1/3: quiet, GPU [0, 0, 0]% busy
+02:53:18 run 1/3: 36.80 tok/s over 183.5 s, 0 errors
+02:53:21 waiting: GPU [98, 0, 0]% busy
+02:53:39 run 2/3: quiet, GPU [0, 0, 0]% busy
+02:56:47 run 2/3: 36.85 tok/s over 183.2 s, 0 errors
+02:56:50 waiting: GPU [98, 0, 0]% busy
+02:57:09 run 3/3: quiet, GPU [0, 0, 0]% busy
+03:00:17 run 3/3: 36.80 tok/s over 183.5 s, 0 errors
+03:00:17 server memory after the runs: 6.5 GiB
+
+# the engine
+2026-12-19 02:50:09,734 slm.engine step 1: admitted 2, 2 running, 0 waiting
+2026-12-19 02:50:14,572 slm.engine step 34: admitted 1, 1 running, 0 waiting
+2026-12-19 02:50:15,556 slm.engine step 35: admitted 7, 8 running, 0 waiting
+2026-12-19 02:50:31,768 slm.engine step 68: admitted 2, 8 running, 0 waiting
+2026-12-19 02:50:51,137 slm.engine step 163: admitted 2, 7 running, 0 waiting
+2026-12-19 02:50:52,335 slm.engine step 164: admitted 1, 8 running, 0 waiting
+2026-12-19 02:50:59,946 slm.engine step 197: admitted 3, 8 running, 0 waiting
+2026-12-19 02:51:08,531 slm.engine step 230: admitted 1, 8 running, 0 waiting
+2026-12-19 02:51:20,080 slm.engine step 292: admitted 5, 8 running, 0 waiting
+2026-12-19 02:51:31,618 slm.engine step 325: admitted 2, 8 running, 0 waiting
+2026-12-19 02:51:46,157 slm.engine step 421: admitted 1, 8 running, 0 waiting
+2026-12-19 02:51:53,679 slm.engine step 454: admitted 3, 8 running, 0 waiting
+2026-12-19 02:52:00,278 slm.engine step 487: admitted 3, 8 running, 0 waiting
+2026-12-19 02:52:08,870 slm.engine step 520: admitted 1, 8 running, 0 waiting
+2026-12-19 02:52:13,095 slm.engine step 549: admitted 3, 8 running, 0 waiting
+2026-12-19 02:52:17,616 slm.engine step 553: admitted 1, 8 running, 0 waiting
+2026-12-19 02:52:24,582 slm.engine step 582: admitted 2, 8 running, 0 waiting
+2026-12-19 02:52:27,012 slm.engine step 586: admitted 1, 8 running, 0 waiting
+2026-12-19 02:52:31,368 slm.engine step 616: admitted 1, 8 running, 0 waiting
+2026-12-19 02:52:42,978 slm.engine step 678: admitted 1, 8 running, 0 waiting
+2026-12-19 02:52:47,747 slm.engine step 711: admitted 1, 8 running, 0 waiting
+2026-12-19 02:52:52,485 slm.engine step 744: admitted 3, 8 running, 0 waiting
+2026-12-19 02:53:02,212 slm.engine step 806: admitted 1, 7 running, 0 waiting
+2026-12-19 02:53:03,272 slm.engine step 807: admitted 1, 8 running, 0 waiting
+2026-12-19 02:53:08,614 slm.engine step 839: admitted 1, 6 running, 0 waiting
+2026-12-19 02:53:39,508 slm.engine step 1001: admitted 1, 1 running, 0 waiting
+2026-12-19 02:53:40,473 slm.engine step 1002: admitted 1, 2 running, 0 waiting
+2026-12-19 02:53:44,377 slm.engine step 1035: admitted 1, 1 running, 0 waiting
+2026-12-19 02:53:45,349 slm.engine step 1036: admitted 7, 8 running, 0 waiting
+2026-12-19 02:54:01,565 slm.engine step 1069: admitted 2, 8 running, 0 waiting
+2026-12-19 02:54:20,990 slm.engine step 1164: admitted 2, 7 running, 0 waiting
+2026-12-19 02:54:22,173 slm.engine step 1165: admitted 1, 8 running, 0 waiting
+2026-12-19 02:54:29,768 slm.engine step 1198: admitted 3, 8 running, 0 waiting
+2026-12-19 02:54:38,322 slm.engine step 1231: admitted 1, 8 running, 0 waiting
+2026-12-19 02:54:49,820 slm.engine step 1293: admitted 5, 8 running, 0 waiting
+2026-12-19 02:55:01,352 slm.engine step 1326: admitted 2, 8 running, 0 waiting
+2026-12-19 02:55:15,915 slm.engine step 1422: admitted 1, 8 running, 0 waiting
+2026-12-19 02:55:23,430 slm.engine step 1455: admitted 3, 8 running, 0 waiting
+2026-12-19 02:55:30,034 slm.engine step 1488: admitted 3, 8 running, 0 waiting
+2026-12-19 02:55:38,610 slm.engine step 1521: admitted 1, 8 running, 0 waiting
+2026-12-19 02:55:42,832 slm.engine step 1550: admitted 3, 8 running, 0 waiting
+2026-12-19 02:55:47,351 slm.engine step 1554: admitted 1, 8 running, 0 waiting
+2026-12-19 02:55:54,336 slm.engine step 1583: admitted 2, 8 running, 0 waiting
+2026-12-19 02:55:56,761 slm.engine step 1587: admitted 1, 8 running, 0 waiting
+2026-12-19 02:56:01,109 slm.engine step 1617: admitted 1, 8 running, 0 waiting
+2026-12-19 02:56:12,673 slm.engine step 1679: admitted 1, 8 running, 0 waiting
+2026-12-19 02:56:17,415 slm.engine step 1712: admitted 1, 8 running, 0 waiting
+2026-12-19 02:56:22,125 slm.engine step 1745: admitted 3, 8 running, 0 waiting
+2026-12-19 02:56:31,800 slm.engine step 1807: admitted 1, 7 running, 0 waiting
+2026-12-19 02:56:32,856 slm.engine step 1808: admitted 1, 8 running, 0 waiting
+2026-12-19 02:56:38,171 slm.engine step 1840: admitted 1, 6 running, 0 waiting
+2026-12-19 02:57:09,052 slm.engine step 2002: admitted 1, 1 running, 0 waiting
+2026-12-19 02:57:10,015 slm.engine step 2003: admitted 1, 2 running, 0 waiting
+2026-12-19 02:57:13,919 slm.engine step 2036: admitted 1, 1 running, 0 waiting
+2026-12-19 02:57:14,892 slm.engine step 2037: admitted 7, 8 running, 0 waiting
+2026-12-19 02:57:31,097 slm.engine step 2070: admitted 2, 8 running, 0 waiting
+2026-12-19 02:57:50,455 slm.engine step 2165: admitted 2, 7 running, 0 waiting
+2026-12-19 02:57:51,639 slm.engine step 2166: admitted 1, 8 running, 0 waiting
+2026-12-19 02:57:59,248 slm.engine step 2199: admitted 3, 8 running, 0 waiting
+2026-12-19 02:58:07,836 slm.engine step 2232: admitted 1, 8 running, 0 waiting
+2026-12-19 02:58:19,381 slm.engine step 2294: admitted 5, 8 running, 0 waiting
+2026-12-19 02:58:30,909 slm.engine step 2327: admitted 2, 8 running, 0 waiting
+2026-12-19 02:58:45,463 slm.engine step 2423: admitted 1, 8 running, 0 waiting
+2026-12-19 02:58:52,984 slm.engine step 2456: admitted 3, 8 running, 0 waiting
+2026-12-19 02:58:59,593 slm.engine step 2489: admitted 3, 8 running, 0 waiting
+2026-12-19 02:59:08,208 slm.engine step 2522: admitted 1, 8 running, 0 waiting
+2026-12-19 02:59:12,444 slm.engine step 2551: admitted 3, 8 running, 0 waiting
+2026-12-19 02:59:16,988 slm.engine step 2555: admitted 1, 8 running, 0 waiting
+2026-12-19 02:59:23,988 slm.engine step 2584: admitted 2, 8 running, 0 waiting
+2026-12-19 02:59:26,414 slm.engine step 2588: admitted 1, 8 running, 0 waiting
+2026-12-19 02:59:30,771 slm.engine step 2618: admitted 1, 8 running, 0 waiting
+2026-12-19 02:59:42,386 slm.engine step 2680: admitted 1, 8 running, 0 waiting
+2026-12-19 02:59:47,149 slm.engine step 2713: admitted 1, 8 running, 0 waiting
+2026-12-19 02:59:51,879 slm.engine step 2746: admitted 3, 8 running, 0 waiting
+2026-12-19 03:00:01,591 slm.engine step 2808: admitted 1, 7 running, 0 waiting
+2026-12-19 03:00:02,674 slm.engine step 2809: admitted 1, 8 running, 0 waiting
+2026-12-19 03:00:08,014 slm.engine step 2841: admitted 1, 6 running, 0 waiting
+2026-12-19 03:00:17,555 slm.engine decode steps of 1 sequences: 202, mean 21.6 ms
+2026-12-19 03:00:17,556 slm.engine decode steps of 2 sequences: 280, mean 31.8 ms
+2026-12-19 03:00:17,556 slm.engine decode steps of 3 sequences: 6, mean 68.8 ms
+2026-12-19 03:00:17,556 slm.engine decode steps of 4 sequences: 3, mean 82.1 ms
+2026-12-19 03:00:17,556 slm.engine decode steps of 5 sequences: 123, mean 99.0 ms
+2026-12-19 03:00:17,556 slm.engine decode steps of 6 sequences: 27, mean 103.4 ms
+2026-12-19 03:00:17,557 slm.engine decode steps of 7 sequences: 63, mean 135.0 ms
+2026-12-19 03:00:17,557 slm.engine decode steps of 8 sequences: 2286, mean 140.8 ms
+2026-12-19 03:00:17,557 slm.engine prefill: 113325 prompt tokens in 205.1 s
