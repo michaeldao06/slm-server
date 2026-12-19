@@ -5,6 +5,7 @@ import time
 import httpx
 import pytest
 
+from server import api
 from server.api import create_app
 from server.config import Config
 from server.engine import MockEngine
@@ -27,8 +28,10 @@ def make_app(**engine_kwargs):
     return create_app(Config(engine="mock"), MockEngine(**engine_kwargs))
 
 
-def client_for(app) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+def client_for(app, raise_app_exceptions: bool = True) -> httpx.AsyncClient:
+    """With raise_app_exceptions off, an unhandled error is the 500 response a real server sends."""
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions)
+    return httpx.AsyncClient(transport=transport, base_url="http://test")
 
 
 def make_client(**engine_kwargs) -> httpx.AsyncClient:
@@ -393,3 +396,32 @@ async def test_disconnect_while_queued_non_streaming_never_reaches_engine():
         metrics = (await client.get("/metrics")).json()
         assert metrics["tokens_generated_total"] == 30
         assert metrics["requests_active"] == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_engine_lock_is_released_when_generation_cannot_start(monkeypatch, stream):
+    """Generation() raising after the lock is taken (the executor refusing work
+    at shutdown) must not leave the lock held for every later request."""
+    real = api.Generation
+    calls = 0
+
+    def refuses_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "Generation", refuses_once)
+    async with client_for(make_app(reply_tokens=3), raise_app_exceptions=False) as client:
+        first = await chat(client, stream=stream)
+        assert first.status_code == (200 if stream else 500)
+        assert "Internal server error" in first.text
+
+        second = await asyncio.wait_for(chat(client, stream=stream), timeout=2)
+        if stream:
+            assert streamed_text(parse_sse(second)) == "w0 w1 w2"
+        else:
+            assert second.json()["choices"][0]["message"]["content"] == "w0 w1 w2"
+        metrics = (await client.get("/metrics")).json()
+        assert (metrics["requests_active"], metrics["queue_depth"]) == (0, 0)

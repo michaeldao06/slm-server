@@ -172,7 +172,11 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
                     )
 
             if not batched:
-                generation = Generation(engine, messages, params)
+                try:
+                    generation = Generation(engine, messages, params)
+                except BaseException:
+                    engine_lock.release()  # `release` is only attached once a worker exists
+                    raise
             generation.finished.add_done_callback(release)
             acquired = time.monotonic()
             first_delta = None
