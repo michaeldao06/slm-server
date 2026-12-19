@@ -149,8 +149,6 @@ Chunked prefill; priority scheduling with a starvation guard; speculative decodi
 - **Scope creep:** the dashboard cap and non-goals list exist for a reason. New feature ideas go to the stretch list, not the current phase.
 - **Subtle scheduler bugs:** deterministic tiny-model tests from Phase 5 onward; any correctness fix gets a regression test.
 
-## Session 1 agenda (when we pick this up)
+## Status
 
-1. Phase 0 end to end: environment, models, first tokens, prediction vs. measurement in NOTES.md.
-2. Set up commit hygiene: main branch, small commits, NOTES.md convention.
-3. If time remains, start the Phase 1 request/response schema.
+Phases 0-5 are done. Chunked prefill is next.

@@ -36,6 +36,13 @@ class ChatCompletionRequest(BaseModel):
     stream_options: StreamOptions | None = None
     n: int = Field(1, ge=1, le=1)
     seed: int | None = None
+    # Declared only so that unsupported_parameter() can refuse them: the server
+    # applies none of these, and at their defaults they change nothing.
+    tools: list | None = None
+    response_format: dict | None = None
+    logit_bias: dict | None = None
+    frequency_penalty: float | None = None
+    presence_penalty: float | None = None
 
     @field_validator("stop", mode="before")
     @classmethod
@@ -45,6 +52,23 @@ class ChatCompletionRequest(BaseModel):
         if isinstance(v, str):
             v = [v]
         return [s for s in v if s != ""] if isinstance(v, list) else v
+
+    def unsupported_parameter(self) -> str | None:
+        """The first parameter set to a value that would change the output if
+        this server honored it, or None. An empty tools list, a text
+        response_format, an empty logit_bias and zero penalties are the
+        defaults, so they pass."""
+        if self.tools:
+            return "tools"
+        if self.response_format is not None and self.response_format.get("type") != "text":
+            return "response_format"
+        if self.logit_bias:
+            return "logit_bias"
+        if self.frequency_penalty:
+            return "frequency_penalty"
+        if self.presence_penalty:
+            return "presence_penalty"
+        return None
 
 
 class ResponseMessage(BaseModel):

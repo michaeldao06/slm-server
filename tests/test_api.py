@@ -1,10 +1,13 @@
 import asyncio
+import dataclasses
 import json
 import time
 
 import httpx
+import jinja2
 import pytest
 
+from server import api
 from server.api import create_app
 from server.config import Config
 from server.engine import MockEngine
@@ -27,8 +30,10 @@ def make_app(**engine_kwargs):
     return create_app(Config(engine="mock"), MockEngine(**engine_kwargs))
 
 
-def client_for(app) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+def client_for(app, raise_app_exceptions: bool = True) -> httpx.AsyncClient:
+    """With raise_app_exceptions off, an unhandled error is the 500 response a real server sends."""
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions)
+    return httpx.AsyncClient(transport=transport, base_url="http://test")
 
 
 def make_client(**engine_kwargs) -> httpx.AsyncClient:
@@ -180,6 +185,7 @@ async def test_metrics_after_requests(client):
         "tokens_generated_total",
         "tok_s_10s",
         "ttft_ms_last",
+        "server",
     }
     assert metrics["engine"] == "mock"
     assert metrics["model"] == "mock"
@@ -393,3 +399,243 @@ async def test_disconnect_while_queued_non_streaming_never_reaches_engine():
         metrics = (await client.get("/metrics")).json()
         assert metrics["tokens_generated_total"] == 30
         assert metrics["requests_active"] == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_engine_lock_is_released_when_generation_cannot_start(monkeypatch, stream):
+    """Generation() raising after the lock is taken (the executor refusing work
+    at shutdown) must not leave the lock held for every later request."""
+    real = api.Generation
+    calls = 0
+
+    def refuses_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "Generation", refuses_once)
+    async with client_for(make_app(reply_tokens=3), raise_app_exceptions=False) as client:
+        first = await chat(client, stream=stream)
+        assert first.status_code == (200 if stream else 500)
+        assert "Internal server error" in first.text
+
+        second = await asyncio.wait_for(chat(client, stream=stream), timeout=2)
+        if stream:
+            assert streamed_text(parse_sse(second)) == "w0 w1 w2"
+        else:
+            assert second.json()["choices"][0]["message"]["content"] == "w0 w1 w2"
+        metrics = (await client.get("/metrics")).json()
+        assert (metrics["requests_active"], metrics["queue_depth"]) == (0, 0)
+
+
+class RejectingEngine(MockEngine):
+    """An engine whose chat template refuses the messages."""
+
+    def __init__(self, exc: Exception) -> None:
+        super().__init__()
+        self._exc = exc
+
+    def count_tokens(self, messages):
+        raise self._exc
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ValueError("Conversation roles must alternate user/assistant/user/assistant/..."),
+        jinja2.TemplateError("template failed"),
+        jinja2.UndefinedError("'tools' is undefined"),
+    ],
+    ids=["raise_exception", "TemplateError", "UndefinedError"],
+)
+async def test_chat_template_rejection_is_400(exc, stream):
+    app = create_app(Config(engine="mock"), RejectingEngine(exc))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        resp = await chat(client, stream=stream)
+    assert_error(resp, param="messages")
+    assert str(exc) in resp.json()["error"]["message"]
+
+
+async def test_real_chat_template_rejection_is_400():
+    """The exception llama-cpp-python's formatter raises for a template's raise_exception()."""
+    chat_format = pytest.importorskip("llama_cpp.llama_chat_format")
+    formatter = chat_format.Jinja2ChatFormatter(
+        template="{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}x",
+        eos_token="",
+        bos_token="",
+    )
+
+    class TemplateEngine(MockEngine):
+        def count_tokens(self, messages):
+            formatter(messages=messages)
+            return super().count_tokens(messages)
+
+    async with client_for(create_app(Config(engine="mock"), TemplateEngine())) as client:
+        resp = await chat(client)  # MESSAGES opens with a system message
+        assert_error(resp, param="messages")
+        assert "System role not supported" in resp.json()["error"]["message"]
+
+        ok = await client.post("/v1/chat/completions", json={"messages": MESSAGES[1:]})
+        assert ok.status_code == 200
+
+
+async def test_other_engine_errors_in_count_tokens_stay_500():
+    app = create_app(Config(engine="mock"), RejectingEngine(RuntimeError("model is gone")))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        resp = await chat(client)
+    assert resp.status_code == 500
+    assert resp.json()["error"]["type"] == "server_error"
+
+
+class FailingEngine(MockEngine):
+    """Raises after `fail_after` tokens in each of its first `failures` generations."""
+
+    def __init__(self, fail_after: int = 3, failures: int = 1, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.fail_after = fail_after
+        self.failures = failures
+        self.started = 0
+
+    def _pieces(self):
+        failing = self.started < self.failures
+        self.started += 1
+        for i, piece in enumerate(super()._pieces()):
+            if failing and i == self.fail_after:
+                raise RuntimeError("Metal command buffer failed")
+            yield piece
+
+
+async def assert_engine_serves_again(client, expected_text="w0 w1 w2 w3 w4 w5 w6 w7"):
+    """The engine lock was released: a request that needs the engine completes."""
+    resp = await asyncio.wait_for(chat(client), timeout=2)
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == expected_text
+    metrics = (await client.get("/metrics")).json()
+    assert (metrics["requests_active"], metrics["queue_depth"], metrics["requests_cancelled"]) == (0, 0, 0)
+
+
+async def test_engine_failing_mid_generation_is_500_and_releases_the_lock():
+    app = create_app(Config(engine="mock"), FailingEngine(reply_tokens=8))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        resp = await chat(client)
+        assert resp.status_code == 500
+        assert resp.json() == {
+            "error": {"message": "Internal server error.", "type": "server_error", "param": None, "code": None}
+        }
+        await assert_engine_serves_again(client)
+
+
+async def test_engine_failing_mid_stream_ends_with_an_error_chunk_and_releases_the_lock():
+    app = create_app(Config(engine="mock"), FailingEngine(reply_tokens=8))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        resp = await chat(client, stream=True)
+        assert resp.status_code == 200  # the status line was sent before the engine failed
+        events = resp.text.split("\n\n")
+        assert events[-1] == "" and all(e.startswith("data: ") for e in events[:-1])
+        chunks = [json.loads(e[len("data: "):]) for e in events[:-1]]
+
+        assert chunks[-1] == {
+            "error": {"message": "Internal server error.", "type": "server_error", "param": None, "code": None}
+        }
+        assert streamed_text(chunks[:-1]) == "w0 w1 w2"
+        assert all(c["choices"][0]["finish_reason"] is None for c in chunks[:-1])
+        await assert_engine_serves_again(client)
+
+
+async def test_engine_failing_every_time_does_not_wedge_the_queue():
+    app = create_app(Config(engine="mock"), FailingEngine(reply_tokens=8, failures=3))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        responses = await asyncio.wait_for(
+            asyncio.gather(chat(client), chat(client, stream=True), chat(client)), timeout=5
+        )
+        assert [r.status_code for r in responses] == [500, 200, 500]
+        await assert_engine_serves_again(client)
+
+
+async def test_metrics_say_which_code_and_config_are_serving():
+    config = Config(engine="mock", n_ctx=1234, max_seqs=3, scheduler="continuous")
+    async with client_for(create_app(config, MockEngine())) as client:
+        server = (await client.get("/metrics")).json()["server"]
+    assert set(server) == {"commit", "dirty", "config"}
+    assert isinstance(server["commit"], str) and server["commit"]
+    assert isinstance(server["dirty"], bool)
+    assert server["config"] == dataclasses.asdict(config)
+    assert (server["config"]["n_ctx"], server["config"]["max_seqs"]) == (1234, 3)
+    assert (server["config"]["scheduler"], server["config"]["flash_attn"]) == ("continuous", True)
+
+
+async def test_metrics_config_follows_new_config_fields():
+    @dataclasses.dataclass(frozen=True)
+    class LaterConfig(Config):
+        prefix_cache_mb: int = 512
+
+    async with client_for(create_app(LaterConfig(engine="mock"), MockEngine())) as client:
+        server = (await client.get("/metrics")).json()["server"]
+    assert server["config"]["prefix_cache_mb"] == 512
+
+
+TOOL = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}
+
+
+@pytest.mark.parametrize(
+    "extra, param",
+    [
+        ({"tools": [TOOL]}, "tools"),
+        ({"response_format": {"type": "json_object"}}, "response_format"),
+        ({"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {}}}}, "response_format"),
+        ({"logit_bias": {"50256": -100}}, "logit_bias"),
+        ({"frequency_penalty": 0.5}, "frequency_penalty"),
+        ({"frequency_penalty": -0.5}, "frequency_penalty"),
+        ({"presence_penalty": 1}, "presence_penalty"),
+        ({"presence_penalty": -2}, "presence_penalty"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_parameters_that_would_change_the_output_are_rejected(client, extra, param, stream):
+    resp = await chat(client, stream=stream, **extra)
+    assert_error(resp, param=param, code="unsupported_parameter")
+    assert param in resp.json()["error"]["message"]
+
+    metrics = (await client.get("/metrics")).json()
+    assert (metrics["requests_total"], metrics["tokens_generated_total"]) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"tools": None},
+        {"tools": []},
+        {"response_format": None},
+        {"response_format": {"type": "text"}},
+        {"logit_bias": None},
+        {"logit_bias": {}},
+        {"frequency_penalty": None},
+        {"frequency_penalty": 0},
+        {"frequency_penalty": 0.0},
+        {"presence_penalty": None},
+        {"presence_penalty": 0},
+        {"presence_penalty": 0.0},
+        {"tools": None, "response_format": {"type": "text"}, "logit_bias": {}, "frequency_penalty": 0, "presence_penalty": 0},
+    ],
+)
+async def test_those_parameters_at_their_defaults_are_accepted(client, extra):
+    resp = await chat(client, **extra)
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "w0 w1 w2 w3 w4 w5 w6 w7"
+
+
+@pytest.mark.parametrize(
+    "extra, param",
+    [
+        ({"frequency_penalty": "lots"}, "frequency_penalty"),
+        ({"tools": "lookup"}, "tools"),
+        ({"logit_bias": [1, 2]}, "logit_bias"),
+    ],
+)
+async def test_unsupported_parameters_of_the_wrong_type_are_still_400(client, extra, param):
+    resp = await chat(client, **extra)
+    assert resp.status_code == 400
+    assert resp.json()["error"]["param"] == param

@@ -1,6 +1,16 @@
 # slm-server
 
-An OpenAI-compatible HTTP server for a local small language model on llama.cpp (Metal). Work in progress; the roadmap is in [PLAN.md](PLAN.md) and the measurement log is in [NOTES.md](NOTES.md).
+An OpenAI-compatible HTTP server for a local small language model on llama.cpp (Metal). The roadmap is in [PLAN.md](PLAN.md) and the measurement log is in [NOTES.md](NOTES.md).
+
+## Results
+
+![Aggregate throughput, p99 latency of the short requests and median time to first token, by mode, for 8 and for 16 clients](bench/results/phase5.money.svg)
+
+- 8 clients, median TTFT 31.7 s -> 1.7 s
+- 16 clients, 58.4 vs 32.1 tok/s sequential (1.8x)
+- Short requests at 8 clients, p99 17.1 s vs 36.6 s static
+
+Details: [bench/results/phase5.md](bench/results/phase5.md).
 
 ## Running
 
@@ -62,7 +72,7 @@ Scenarios are JSON files in `bench/scenarios/`. Each run writes a markdown repor
 
 **Config — flash_attn on by default.** Phase 3 measured `flash_attn` 9.2% faster on the standard mix, so it is now the default (`SLM_FLASH_ATTN=0` turns it off). The sequential baseline Phase 5 is compared against is therefore the flash_attn-on run in [bench/results/flash_attn.md](bench/results/flash_attn.md): 31.5 tok/s aggregate, TTFT p50 31.7 s. The flash_attn-off numbers in [bench/results/baseline.md](bench/results/baseline.md) stay as the historical record.
 
-**Phase 5 groundwork — scheduler.** `server/scheduler.py` is the continuous-batching policy as pure bookkeeping, with no model behind it yet: a FIFO queue in front of `max_seqs` slots, driven one step at a time, where a step stands for one future `llama_decode()` and runs retire, then admit, then advance. A `KVBudget` gates admission under either a `worst_case` reservation (prompt + max_new_tokens up front) or a `current` one (what the sequence holds now, which admits more and can overcommit). Admission is strictly first-come-first-served, so a head of the queue that does not fit the budget blocks everything behind it. `run_static_batching()` is the reference to compare against: for output lengths [100, 5, 5, 5] on two slots, the three short sequences finish at steps 5, 10 and 15 under continuous batching and at steps 5, 105 and 105 under static. Those are step counts from a simulation, not measurements. Nothing is wired into the server yet, Phase 4 has not been started, and Phase 5's gate (the measured chart) is still open.
+**Phase 5 groundwork — scheduler.** `server/scheduler.py` is the continuous-batching policy as pure bookkeeping, with no model behind it yet: a FIFO queue in front of `max_seqs` slots, driven one step at a time, where a step stands for one future `llama_decode()` and runs retire, then admit, then advance. A `KVBudget` gates admission under either a `worst_case` reservation (prompt + max_new_tokens up front) or a `current` one (what the sequence holds now, which admits more and can overcommit). Admission is strictly first-come-first-served, so a head of the queue that does not fit the budget blocks everything behind it. `run_static_batching()` is the reference to compare against: for output lengths [100, 5, 5, 5] on two slots, the three short sequences finish at steps 5, 10 and 15 under continuous batching and at steps 5, 105 and 105 under static. Those are step counts from a simulation, not measurements. Phase 4 and the Phase 5 gate are now done; the two paragraphs below describe them.
 
 **Phase 4 — static batching and the batch-size sweep.** `BatchedLlama` in `server/engine.py` drives llama.cpp's low-level API beside the untouched sequential `LlamaEngine`: one context, one KV stream per sequence, and `generate_static()` admits a batch and advances every sequence by one token per `llama_decode()` until all have finished, as `run_static_batching()` describes. Nothing is wired into the server yet. `bench/batch_sweep.py` measures aggregate decode throughput for static batches (64-token prompts, 128 new tokens each, greedy, median of 3 runs): 48.0, 65.4, 58.4, 59.7, 191.6, 345.5 and 380.0 tok/s at batch sizes 1, 2, 4, 8, 16, 32 and 64, in [bench/results/batch_sweep.md](bench/results/batch_sweep.md). There is no near-linear region on this hardware: 4 or 8 sequences together are slower than 2, throughput jumps at 16 and 32, and it flattens from 32 to 64 at 7.9x one sequence. The steps line up with the Metal backend's choice of matmul kernel by tokens per pass (1–3, 4–8, more than 8), and the flattening with the second block of 32 columns that the largest kernel needs past 32. The sweep ran on battery; NOTES.md has the reasoning and both predictions against the measurement. `bench/batch_check.py` compares every sequence in a batch with the same prompt run alone: on the sweep's prompts, at batch sizes of 4 and up about a third of the generations pick a different token somewhere, each time at a near-tie and with logits within a quarter of a logit of the solo run. That is float drift between kernels, not cross-talk between sequences. Gate closed as amended (Michael, 2026-12-16): the sweep found no near-linear region on this backend, and that finding replaces the gate's assumption.
 

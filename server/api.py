@@ -21,10 +21,11 @@ from contextlib import aclosing, asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from jinja2 import TemplateError
 
 from .config import Config
 from .engine import BatchedEngine, EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
-from .metrics import Metrics
+from .metrics import Metrics, server_info
 from .schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -75,6 +76,7 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
     engine = engine or build_engine(config)
     batched = isinstance(engine, BatchedEngine)
     metrics = Metrics(engine.name, engine.model_id)
+    info = server_info(config)
     engine_lock = asyncio.Lock()
     started = int(time.time())
 
@@ -172,7 +174,11 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
                     )
 
             if not batched:
-                generation = Generation(engine, messages, params)
+                try:
+                    generation = Generation(engine, messages, params)
+                except BaseException:
+                    engine_lock.release()  # `release` is only attached once a worker exists
+                    raise
             generation.finished.add_done_callback(release)
             acquired = time.monotonic()
             first_delta = None
@@ -272,11 +278,25 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
                 "The 'stream_options' parameter is only allowed when 'stream' is enabled.",
                 param="stream_options",
             )
+        if (unsupported := req.unsupported_parameter()) is not None:
+            raise APIError(
+                400,
+                f"Unsupported parameter: '{unsupported}' is not supported by this server. "
+                "Remove it or leave it at its default.",
+                param=unsupported,
+                code="unsupported_parameter",
+            )
         received = time.monotonic()
         request_id = f"chatcmpl-{uuid.uuid4().hex}"
         metrics.requests_total += 1
         messages = [m.model_dump() for m in req.messages]
-        prompt_tokens = await asyncio.to_thread(engine.count_tokens, messages)
+        try:
+            prompt_tokens = await asyncio.to_thread(engine.count_tokens, messages)
+        except (ValueError, TemplateError) as exc:
+            # The chat template refuses these messages (a role order it does
+            # not allow, a system message it cannot place): the client's doing.
+            log.warning("%s chat template rejected the messages: %s", request_id, exc)
+            raise APIError(400, f"The model's chat template rejected the messages: {exc}", param="messages") from exc
         params = gen_params(req, prompt_tokens)
         if req.stream:
             include_usage = req.stream_options is not None and req.stream_options.include_usage
@@ -326,6 +346,6 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
 
     @app.get("/metrics")
     async def get_metrics():
-        return metrics.snapshot()
+        return {**metrics.snapshot(), "server": info}
 
     return app
