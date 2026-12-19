@@ -344,7 +344,8 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
         "- TTFT is measured at the client from sending the request to the first content delta, so it includes time spent queued behind other requests.",
         "- Throughput is the sum of `usage.completion_tokens` over the measured requests divided by the wall time of the measured window. Warm-up requests are excluded.",
         "- Per-request decode tok/s is (completion_tokens - 1) / (last delta - first delta).",
-        "- Percentiles use linear interpolation between closest ranks.",
+        "- Percentiles use linear interpolation between closest ranks. A p99 needs at least 100 requests to be anything but the largest value, so a table or chart built from fewer reports the maximum under that name instead. "
+        "Runs of a scenario replay the same requests, so pooling them adds none: it is the number of distinct requests that is compared with 100.",
         "- Each run starts against an idle server, so its first `concurrency` requests see a shorter queue than the rest. They are included, which pulls the low end of the TTFT and latency distributions down.",
         "- Before each run the server's `requests_active` was 0. After it, `requests_total` had advanced by exactly the warm-up plus measured requests and `requests_cancelled` had not moved, so this client was the only one the server served.",
         "- Every prompt opens with a different word, so llama-cpp-python's prefix reuse between consecutive requests is limited to the chat template's leading token.",
@@ -367,9 +368,11 @@ def build_charts(out: str, runs: list[dict]) -> dict[str, tuple[str, str]]:
         )
     latencies = [r["latency_s"] for r in pooled]
     if len(latencies) > 1:
+        # The top mark is the maximum unless there are enough different requests for a p99 to exist.
+        marks = (50, 99) if stats.distinct_requests(pooled) >= stats.MIN_REQUESTS_FOR_P99 else (50, 100)
         charts[f"{out}.latency_sorted.svg"] = (
             "Request latency, sorted",
-            stats.sorted_curve_svg("Request latency, every measured request in sorted order", f"Seconds; {scope}", latencies, "s"),
+            stats.sorted_curve_svg("Request latency, every measured request in sorted order", f"Seconds; {scope}", latencies, "s", marks),
         )
     return charts
 

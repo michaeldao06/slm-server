@@ -1319,3 +1319,85 @@ def test_prefill_table_reports_the_median_and_the_range():
         "| ~500 | 498–502 | 2000 | 250 | 126–498 |",
         "| ~50 | 50 | 500 | 100 | 100–100 |",
     ]
+
+
+def timed(n: int, **overrides) -> list[dict]:
+    """n successful requests whose latencies are 1, 2, ... n seconds."""
+    return [record(index=i, latency_s=float(i + 1), ttft_s=(i + 1) / 10, **overrides) for i in range(n)]
+
+
+def row(rows: list[list[str]], start: str) -> list[str]:
+    (found,) = [r for r in rows if r[0].startswith(start)]
+    return found
+
+
+def test_summary_keeps_the_p99_and_adds_the_maximum():
+    summary = stats.summarize(timed(48), wall_s=10.0)
+    assert summary["latency_s_max"] == 48.0 and summary["ttft_s_max"] == pytest.approx(4.8)
+    assert summary["latency_s_p99"] == pytest.approx(47.53)  # between the two largest values: what compare.py reads
+    assert stats.summarize([record(error="boom", latency_s=None, ttft_s=None, completion_tokens=None)], 1.0)["latency_s_max"] is None
+
+
+def test_under_a_hundred_requests_the_top_percentile_is_reported_as_the_maximum():
+    header, rows = stats.headline_rows([stats.summarize(timed(48), wall_s=10.0)])
+    assert row(rows, "Requests measured") == ["Requests measured (n)", "48"]
+    assert row(rows, "Latency p50") == ["Latency p50 (s)", "24.50"]  # the rest of the table is as before
+    assert row(rows, "Latency max") == ["Latency max (s) (n < 100: no p99)", "48.00"]  # the largest, not the interpolated 47.53
+    assert row(rows, "TTFT max") == ["TTFT max (s) (n < 100: no p99)", "4.80"]
+    assert not [r for r in rows if "p99" in r[0].replace("no p99", "")]
+
+    _, rows = stats.headline_rows([stats.summarize(timed(120), wall_s=10.0)])
+    assert row(rows, "Latency p99") == ["Latency p99 (s)", "118.81"]
+    assert row(rows, "Requests measured")[1] == "120" and not [r for r in rows if "max" in r[0]]
+
+    # one run short of a hundred puts every column on the maximum
+    _, rows = stats.headline_rows([stats.summarize(timed(120), 10.0), stats.summarize(timed(99), 10.0), stats.summarize(timed(120), 10.0)])
+    assert row(rows, "Latency max") == ["Latency max (s) (n < 100: no p99)", "120.00", "120.00", "99.00", "120.00"]
+    # failed requests are not observations
+    failed = timed(100)[:99] + [record(index=99, error="boom", latency_s=None, ttft_s=None, completion_tokens=None)]
+    _, rows = stats.headline_rows([stats.summarize(failed, 10.0)])
+    assert row(rows, "Requests measured")[1] == "99" and row(rows, "Latency max")[1] == "99.00"
+
+
+def test_breakdown_counts_distinct_requests_because_replayed_runs_add_none():
+    one_run = [record(index=i, max_tokens=32 if i % 2 else 256, latency_s=float(i + 1)) for i in range(40)]
+    pooled = one_run * 3  # three runs of the same plan: 120 records, 40 requests
+    buckets = stats.breakdown(pooled, "max_tokens")
+    assert [(b["max_tokens"], b["requests"], b["distinct_requests"]) for b in buckets] == [(32, 60, 20), (256, 60, 20)]
+    header, rows = stats.breakdown_rows(pooled, "max_tokens", "max_tokens")
+    assert header[-2] == "latency max (s)" and [r[-2] for r in rows] == ["40.00", "39.00"]
+    assert [r[1] for r in rows] == ["60", "60"]  # the pooled count stays visible
+
+    many = [record(index=i, max_tokens=32, latency_s=float(i + 1)) for i in range(150)]
+    header, rows = stats.breakdown_rows(many * 2, "max_tokens", "max_tokens")
+    assert header[-2] == "latency p99 (s)" and rows[0][-2] == "149.00"
+    # a table with a short bucket and a long one uses one statistic down the column
+    header, rows = stats.breakdown_rows(many + [record(index=i, max_tokens=256) for i in range(10)], "max_tokens", "max_tokens")
+    assert header[-2] == "latency max (s)" and rows[0][-2] == "150.00"
+
+
+def test_the_latency_chart_marks_the_maximum_unless_there_are_enough_requests_for_a_p99():
+    def chart(distinct: int, runs: int = 3) -> str:
+        requests = [timed(distinct)] * runs
+        svg = loadgen.build_charts("c", [{"requests": r} for r in requests])["c.latency_sorted.svg"][1]
+        return re.findall(r">(p\d+|max): ", svg)
+
+    assert chart(48) == ["p50", "max"]  # 144 pooled latencies, but 48 requests
+    assert chart(99) == ["p50", "max"]
+    assert chart(100) == ["p50", "p99"]
+    assert chart(150, runs=1) == ["p50", "p99"]
+    svg = stats.sorted_curve_svg("T", "S", [1.0, 2.0, 3.0, 10.0], "s", marks=(50, 100))
+    assert "max: 10.0 s" in svg and "p100" not in svg
+
+
+@pytest.mark.anyio
+async def test_a_report_says_how_many_requests_it_is_made_of_and_what_its_top_percentile_is(monkeypatch, tmp_path, capsys):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    assert await loadgen.main_async(cli_args(tmp_path)) == 0
+    report = (tmp_path / "toy.md").read_text()
+    assert "| Requests measured (n) | 4 | 4 | 4 |" in report
+    assert "| Latency max (s) (n < 100: no p99) |" in report and "Latency p99" not in report
+    assert "| max_tokens | requests | mean prompt tokens | mean output tokens | TTFT p50 (s) | latency p50 (s) | latency max (s) |" in report
+    assert "reports the maximum under that name instead" in report and "it is the number of distinct requests" in report
+    assert "latency max (s)" in capsys.readouterr().out  # the console tables are the same tables

@@ -15,6 +15,18 @@ def percentile(values: list[float], p: float) -> float | None:
     return xs[lo] + (xs[hi] - xs[lo]) * (k - lo)
 
 
+# A 99th percentile needs a hundred observations to be anything but the largest
+# of them: below that it sits between the two largest values.
+MIN_REQUESTS_FOR_P99 = 100
+
+
+def distinct_requests(records: list[dict]) -> int:
+    """How many different requests the successful records are of. Runs of
+    one scenario replay the same plan, so pooling them does not add requests:
+    a request is identified by its index in the plan."""
+    return len({r["index"] for r in records if r["error"] is None})
+
+
 def _values(records: list[dict], key: str) -> list[float]:
     return [r[key] for r in records if r[key] is not None]
 
@@ -44,6 +56,7 @@ def summarize(records: list[dict], wall_s: float) -> dict:
     for key in ("ttft_s", "latency_s"):
         for p in (50, 95, 99):
             summary[f"{key}_p{p}"] = percentile(_values(ok, key), p)
+        summary[f"{key}_max"] = max(_values(ok, key), default=None)
     return summary
 
 
@@ -66,43 +79,54 @@ def breakdown(records: list[dict], key: str) -> list[dict]:
             {
                 key: value,
                 "requests": len(group),
+                "distinct_requests": distinct_requests(group),
                 "prompt_tokens_mean": statistics.mean(r["prompt_tokens"] for r in group),
                 "completion_tokens_mean": statistics.mean(r["completion_tokens"] for r in group),
                 "ttft_s_p50": percentile(_values(group, "ttft_s"), 50),
                 "latency_s_p50": percentile(_values(group, "latency_s"), 50),
                 "latency_s_p99": percentile(_values(group, "latency_s"), 99),
+                "latency_s_max": max(_values(group, "latency_s"), default=None),
                 "finish_length_frac": _fraction(group, "length"),
             }
         )
     return rows
 
 
-HEADLINE = [
-    ("throughput_tok_s", "Aggregate throughput (tok/s)", "{:.1f}"),
-    ("requests_per_s", "Requests/s", "{:.3f}"),
-    ("ttft_s_p50", "TTFT p50 (s)", "{:.2f}"),
-    ("ttft_s_p95", "TTFT p95 (s)", "{:.2f}"),
-    ("ttft_s_p99", "TTFT p99 (s)", "{:.2f}"),
-    ("latency_s_p50", "Latency p50 (s)", "{:.2f}"),
-    ("latency_s_p95", "Latency p95 (s)", "{:.2f}"),
-    ("latency_s_p99", "Latency p99 (s)", "{:.2f}"),
-    ("decode_tok_s_p50", "Per-request decode tok/s, p50", "{:.1f}"),
-    ("output_tokens", "Output tokens", "{:.0f}"),
-    ("wall_s", "Wall time (s)", "{:.1f}"),
-    ("finish_length_frac", 'Ended with finish_reason "length"', "{:.0%}"),
-    ("finish_stop_frac", 'Ended with finish_reason "stop"', "{:.0%}"),
-    ("errors", "Errors", "{:.0f}"),
-]
+def headline_spec(n: int) -> list[tuple[str, str, str]]:
+    """(key, label, format) of the headline rows for runs of n requests. Below
+    MIN_REQUESTS_FOR_P99 the top percentile is the maximum and is labelled as such."""
+    few = n < MIN_REQUESTS_FOR_P99
+    top = ("max", "max") if few else ("p99", "p99")
+    note = " (n < 100: no p99)" if few else ""
+    return [
+        ("throughput_tok_s", "Aggregate throughput (tok/s)", "{:.1f}"),
+        ("requests_per_s", "Requests/s", "{:.3f}"),
+        ("n_ok", "Requests measured (n)", "{:.0f}"),
+        ("ttft_s_p50", "TTFT p50 (s)", "{:.2f}"),
+        ("ttft_s_p95", "TTFT p95 (s)", "{:.2f}"),
+        (f"ttft_s_{top[0]}", f"TTFT {top[1]} (s){note}", "{:.2f}"),
+        ("latency_s_p50", "Latency p50 (s)", "{:.2f}"),
+        ("latency_s_p95", "Latency p95 (s)", "{:.2f}"),
+        (f"latency_s_{top[0]}", f"Latency {top[1]} (s){note}", "{:.2f}"),
+        ("decode_tok_s_p50", "Per-request decode tok/s, p50", "{:.1f}"),
+        ("output_tokens", "Output tokens", "{:.0f}"),
+        ("wall_s", "Wall time (s)", "{:.1f}"),
+        ("finish_length_frac", 'Ended with finish_reason "length"', "{:.0%}"),
+        ("finish_stop_frac", 'Ended with finish_reason "stop"', "{:.0%}"),
+        ("errors", "Errors", "{:.0f}"),
+    ]
 
-BREAKDOWN = [
-    ("requests", "requests", "{:.0f}"),
-    ("prompt_tokens_mean", "mean prompt tokens", "{:.0f}"),
-    ("completion_tokens_mean", "mean output tokens", "{:.1f}"),
-    ("ttft_s_p50", "TTFT p50 (s)", "{:.2f}"),
-    ("latency_s_p50", "latency p50 (s)", "{:.2f}"),
-    ("latency_s_p99", "latency p99 (s)", "{:.2f}"),
-    ("finish_length_frac", '"length"', "{:.0%}"),
-]
+
+def breakdown_spec(few: bool) -> list[tuple[str, str, str]]:
+    return [
+        ("requests", "requests", "{:.0f}"),
+        ("prompt_tokens_mean", "mean prompt tokens", "{:.0f}"),
+        ("completion_tokens_mean", "mean output tokens", "{:.1f}"),
+        ("ttft_s_p50", "TTFT p50 (s)", "{:.2f}"),
+        ("latency_s_p50", "latency p50 (s)", "{:.2f}"),
+        ("latency_s_max", "latency max (s)", "{:.2f}") if few else ("latency_s_p99", "latency p99 (s)", "{:.2f}"),
+        ("finish_length_frac", '"length"', "{:.0%}"),
+    ]
 
 
 def _fmt(value, fmt: str) -> str:
@@ -111,20 +135,27 @@ def _fmt(value, fmt: str) -> str:
 
 def headline_rows(summaries: list[dict]) -> tuple[list[str], list[list[str]]]:
     """Header and rows: one column per run, preceded by the median when there
-    is more than one run."""
+    is more than one run. The top percentile row is the maximum when any run
+    has fewer than MIN_REQUESTS_FOR_P99 successful requests."""
+    summaries = [{**s, "n_ok": s["requests"] - s["errors"]} for s in summaries]
     if len(summaries) == 1:
         header = ["metric", "value"]
         columns = summaries
     else:
         header = ["metric", f"median of {len(summaries)}"] + [f"run {i + 1}" for i in range(len(summaries))]
         columns = [median_summary(summaries)] + summaries
-    rows = [[label] + [_fmt(c.get(key), fmt) for c in columns] for key, label, fmt in HEADLINE]
+    spec = headline_spec(min(s["n_ok"] for s in summaries))
+    rows = [[label] + [_fmt(c.get(key), fmt) for c in columns] for key, label, fmt in spec]
     return header, rows
 
 
 def breakdown_rows(records: list[dict], key: str, label: str) -> tuple[list[str], list[list[str]]]:
-    header = [label] + [name for _, name, _ in BREAKDOWN]
-    rows = [[str(b[key])] + [_fmt(b[k], fmt) for k, _, fmt in BREAKDOWN] for b in breakdown(records, key)]
+    """A table of buckets. Its last latency column is the maximum when any
+    bucket holds fewer than MIN_REQUESTS_FOR_P99 distinct requests."""
+    buckets = breakdown(records, key)
+    spec = breakdown_spec(any(b["distinct_requests"] < MIN_REQUESTS_FOR_P99 for b in buckets))
+    header = [label] + [name for _, name, _ in spec]
+    rows = [[str(b[key])] + [_fmt(b[k], fmt) for k, _, fmt in spec] for b in buckets]
     return header, rows
 
 
@@ -203,7 +234,8 @@ def bar_chart_svg(title: str, subtitle: str, rows: list[tuple[str, float]], valu
 
 
 def sorted_curve_svg(title: str, subtitle: str, values: list[float], unit: str, marks: tuple[int, ...] = (50, 99)) -> str:
-    """Every value, sorted, against its percentile rank; a few percentiles labelled."""
+    """Every value, sorted, against its percentile rank; a few percentiles
+    labelled. A mark at 100 is labelled "max"."""
     width, height = 640, 320
     left, right, top, bottom = 56, 24, 64, 44
     xs = sorted(values)
@@ -237,9 +269,10 @@ def sorted_curve_svg(title: str, subtitle: str, values: list[float], unit: str, 
     for p in marks:
         value = percentile(xs, p)
         x, y = px(p), py(value)
+        name = "max" if p == 100 else f"p{p}"
         body += [
             f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5" fill="{_SERIES}" stroke="#ffffff" stroke-width="2"/>',
-            f'<text x="{x - 10:.1f}" y="{y - 10:.1f}" font-size="12" text-anchor="end" fill="{_TEXT}">p{p}: {value:.1f} {escape(unit)}</text>',
+            f'<text x="{x - 10:.1f}" y="{y - 10:.1f}" font-size="12" text-anchor="end" fill="{_TEXT}">{name}: {value:.1f} {escape(unit)}</text>',
         ]
     return _svg(width, height, title, subtitle, body)
 
