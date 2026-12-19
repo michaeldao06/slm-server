@@ -840,3 +840,5 @@ Two things that bear on that decision:
 - The scenario. Its short p99 is the first wave of a closed loop in which every client starts in the same millisecond. A scenario with staggered arrivals has no such wave and might rank the chunk sizes differently. I did not write or run one: it is a new measurement that needs its own prediction, and it is not in the brief.
 
 Left for a later phase, none of it started: recording the gap between tokens in loadgen; the staggered scenario; a single-pass mixed step (`kv_unified`) to remove the per-chunk overhead; and why another Metal process beside a 16-slot server makes `llama_decode` return -3 (step 3 above).
+
+State at the end (03:45): full suite 290 passed at af9b26c, run after the last timed run. Everything is on branch `chunked-prefill`; `main` is still 86ac2b2, nothing pushed or merged, the worktrees untouched.
