@@ -675,3 +675,51 @@ Tests: 290 pass (210 before). New: the scheduler's chunk plan step by step, with
 Mutation check: 27 breakages of the new code, 26 caught. The survivor was a condition that could not be false (a request listed in `prefilled` is never one that has ended, since the inbox is read before the step is planned), so I removed the condition.
 
 One existing test needed a decision. `test_seeded_sampling_matches_the_sequential_engine` failed at 2 slots once 256 became the default: the reply to "Count from one to twenty in words" came out as "from 1 to" instead of "from one to twenty", the same reply and the same token that Phase 5 saw leave at 4 slots. I checked that it is drift and not bookkeeping before touching the test. On the tiny model, alone on the engine: with the prompt in one chunk the logits are bit-identical to chunk 0; with chunks of 4 or 7 they move by at most 0.026 over the top 8 logits of every step, and all greedy replies are identical at 1, 2 and 4 slots. So the prompt's KV entries are the same up to the kernel that computed them, and a sampled draw next to a boundary can still tip. The test now prefills whole (chunk 0), which is what it was written to compare, and a new greedy test covers the chunked path. Consequence for users: with a chunk, a fixed seed reproduces a reply in fewer situations than before, since even a request alone on the server has its prompt computed in other passes than the sequential engine uses once the prompt is longer than the chunk.
+
+## 2026-12-19 — Phase 5.5, step 3: correctness of chunked prefill on Phi-4-mini
+
+`bench/chunked_check.py` (new; it reuses `bench/continuous_check.py` and `bench/batch_check.py` without changing them). Untimed, 01:00 to 01:20, AC power.
+
+    python -m bench.chunked_check --chunks 16 128 256 512 --max-seqs 8 16 --max-new 200
+
+Phase 5's check could not exercise chunks: its 16 questions are 10 to 21 prompt tokens. Here the same questions stand behind preambles of 0, 450 and 1,400 filler words in turn, so the prompts are 10 to 21, 491 to 507 and 1,493 to 1,516 tokens. Greedy, up to 200 new tokens. Chunk 16 is not a setting anyone would run; it is there because it puts 639 chunk steps into a pass where 512 puts 26.
+
+- Reference: every question alone on a continuous server with `SLM_PREFILL_CHUNK=0`. 1,795 tokens, 9 replies end on their own, 7 run to the limit. The top logit leads the runner-up by 1.82 at the median and by under 0.028 in 1% of the 1,804 steps.
+- Control, as in Phase 5: measured against the wrong question's reference run, the shift is 28.80 at the median and never under 4.32 (443 steps).
+- Per chunk size and slot count, two passes against a server with that chunk: every question alone (only the chunking differs from the reference), then all 16 as streams 0.25 s apart (14 or 15 of 16 admitted into a running batch, up to 14 running, up to 12 waiting, every chunk step but one beside requests that were generating, 2 to 11 moves to another seq id).
+
+| chunk | slots | pass | identical | forked | shift: median | p99 | max |
+|---|---|---|---|---:|---:|---:|---:|
+| 16 | 8 | alone | 16 of 16 | 0 | 0.0049 | 0.0406 | 0.5185 |
+| 16 | 8 | together | 15 of 16 | 1 | 0.0231 | 0.1418 | 1.3442 |
+| 16 | 16 | alone | 16 of 16 | 0 | 0.0049 | 0.0406 | 0.5185 |
+| 16 | 16 | together | 15 of 16 | 1 | 0.0229 | 0.1464 | 1.3442 |
+| 128 | 8 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 128 | 8 | together | 13 of 16 | 3 | 0.0353 | 0.1435 | 1.0592 |
+| 128 | 16 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 128 | 16 | together | 13 of 16 | 3 | 0.0387 | 0.1470 | 1.2264 |
+| 256 | 8 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 256 | 8 | together | 14 of 16 | 2 | 0.0349 | 0.1454 | 0.5990 |
+| 256 | 16 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 256 | 16 | together | 13 of 16 | 3 | 0.0389 | 0.1509 | 1.3702 |
+| 512 | 8 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 512 | 8 | together | 14 of 16 | 2 | 0.0349 | 0.1469 | 1.1099 |
+| 512 | 16 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 512 | 16 | together | 14 of 16 | 2 | 0.0380 | 0.1408 | 0.2945 |
+
+What it shows:
+
+- **Chunking alone changes nothing at 128, 256 and 512**: a request alone on a chunked server gets logits bit-identical to its prompt decoded whole, at every step of all 16 replies, including the 1,500-token prompts that take 3 to 12 chunks. At 16 the logits move (0.005 at the median) and all 16 replies are still identical.
+- **Flips only at near-ties.** Over the 16 server passes there are 17 forks, and they are 3 places: question 12 at token 24 (reference margin 0.0109), question 0 at token 41 (0.0109) and question 10 at token 57 (0.0006), against a median margin of 1.82. Each picked the reference's runner-up, with a shift of 0.03 to 0.05 at the fork and at most 0.16 before it; against another question's reference run the same rows are 5.6 to 10.5 away. All 17 get the verdict "float drift".
+- **The forks come from company, not from chunks.** No "alone" pass forks. A chunk-0 server sent the same staggered requests forks questions 10 and 12 at the same tokens (scratch run, 8 slots), which is the Phase 5 behaviour on these prompts.
+- **The sequential engine** gives all 16 reference replies to the character.
+- **One step carries every shift above 0.3.** The maxima in the table (0.5 to 1.37) are larger than Phase 5's 0.27, so I looked before calling them drift. They are all the same step: question 11, token 40 of 102, where the reference's top logit leads by 12.3. At that step a chunk-0 server in company moves 0.19 (its third-largest shift), chunk 16 alone 0.52, chunk 256 in company 0.60, chunk 16 in company 1.34. Leaving that step out, no pass exceeds 0.24. Question 11's reply is identical in every pass. A wrong prompt slice or a wrong seq id would show at the control's scale from the first step on, not at one step in the middle of one reply. Why this step is that sensitive, I did not isolate.
+
+Not covered: sampled replies (temperature above 0) through the chunked server on Phi-4-mini, which Phase 5 did not compare either; the tiny-model test pins that comparison to chunk 0 for the reason given in step 2.
+
+### A failure on the way that is not about chunks: two processes on the GPU
+
+The first run of the check died at chunk 16 with 16 slots: `llama_decode returned -3` (llama.cpp's "compute failed") for a request alone on the server, HTTP 500. The same configuration then passed twice. It reproduces when my own `pytest` run (the tiny model on Metal) overlaps a 16-slot Phi-4-mini server: on the second try the failing step was a plain one-token decode on the chunk-0 reference server, so the Phase 5 path fails the same way. One suite run that overlapped the first check also had 2 failures (I ran it through `tail -1` and did not capture which tests); the suite passed 290 of 290 in the nine runs since, including runs under GPU load from an 8-slot server and under 16 CPU-bound processes.
+
+- This is a finding about the server, not about tonight's change: with 16 slots (10.4 GiB) on this 18 GiB machine, another Metal process can make a decode step fail, and a failed step fails every request in it. I did not look for the cause (memory or command-buffer contention) and did not see it with 8 slots.
+- For the benchmarks it means the brief's rule matters for more than timing: a `pytest` from a worktree during a 16-client run could produce errors, not only noise. The runner checks before the server starts and before each of the three runs, keeps watching during a run, and a result with errors or with such a process seen is measured again under a new name.

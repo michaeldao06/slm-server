@@ -21,6 +21,10 @@ lines (admissions, and at shutdown the cost of its decode steps).
 bench/results/<out>.svg. Headline numbers are per-metric medians over a
 result's runs; rows by max_tokens pool the requests of all runs, as in the
 loadgen reports.
+
+`logs` adds up what the engines logged at shutdown, over each server's life:
+its plain decode steps, its steps that carried a prompt chunk, and the prompts
+it decoded whole.
 """
 
 import argparse
@@ -50,6 +54,12 @@ BUSY = re.compile(r"pytest|uvicorn|python\S* -m server")
 GPU_IDLE_PERCENT = 5
 
 
+def stop(message: str) -> None:
+    """A precondition failed. Exit status 3; 1 is for a result that was measured and has errors."""
+    print(message, file=sys.stderr)
+    sys.exit(3)
+
+
 def _out(*args: str) -> str:
     return subprocess.run(args, capture_output=True, text=True, cwd=REPO).stdout
 
@@ -76,9 +86,9 @@ def wait_until_quiet(own: int | None, limit_s: float, say) -> list[int]:
     deadline = time.monotonic() + limit_s
     while True:
         if "AC Power" not in _out("pmset", "-g", "batt"):
-            sys.exit("not on AC power: not measuring")
+            stop("not on AC power: not measuring")
         if not re.search(r"lowpowermode\s+0", _out("pmset", "-g")):
-            sys.exit("Low Power Mode is on: not measuring")
+            stop("Low Power Mode is on: not measuring")
         running = others(own)
         gpu = []
         if not running:
@@ -88,7 +98,7 @@ def wait_until_quiet(own: int | None, limit_s: float, say) -> list[int]:
             if max(gpu) <= GPU_IDLE_PERCENT and not others(own):
                 return gpu
         if time.monotonic() > deadline:
-            sys.exit(f"not quiet after {limit_s / 60:.0f} minutes ({running or f'GPU {gpu}% busy'}): not measuring")
+            stop(f"not quiet after {limit_s / 60:.0f} minutes ({running or f'GPU {gpu}% busy'}): not measuring")
         say(f"waiting: {'; '.join(running) if running else f'GPU {gpu}% busy'}")
         time.sleep(15)
 
@@ -97,11 +107,11 @@ async def measure(args: argparse.Namespace) -> int:
     scenario = Scenario.load(REPO / "bench" / "scenarios" / SCENARIOS[args.clients])
     targets = [RESULTS_DIR / f"{args.out}{suffix}" for suffix in (".md", ".json", ".server.log")]
     if existing := [str(p) for p in targets if p.exists()]:
-        sys.exit(f"refusing to overwrite {', '.join(existing)}: results are append-only")
+        stop(f"refusing to overwrite {', '.join(existing)}: results are append-only")
     if dirty := _out("git", "status", "--porcelain"):
-        sys.exit(f"uncommitted changes, not measuring:\n{dirty}")
+        stop(f"uncommitted changes, not measuring:\n{dirty}")
     if "Phase 5.5 (chunked prefill): predictions" not in (REPO / "NOTES.md").read_text():
-        sys.exit("no prediction in NOTES.md: not measuring")
+        stop("no prediction in NOTES.md: not measuring")
 
     notes = []
 
@@ -137,7 +147,7 @@ async def measure(args: argparse.Namespace) -> int:
         async with httpx.AsyncClient(base_url=BASE_URL, timeout=httpx.Timeout(None, connect=10.0)) as client:
             for _ in range(240):
                 if server.poll() is not None:
-                    sys.exit(f"the server exited with {server.returncode}, see {log_path}")
+                    stop(f"the server exited with {server.returncode}, see {log_path}")
                 try:
                     if (await client.get("/healthz")).status_code == 200:
                         break
@@ -145,7 +155,7 @@ async def measure(args: argparse.Namespace) -> int:
                     pass
                 await asyncio.sleep(0.5)
             else:
-                sys.exit("the server did not come up in 2 minutes")
+                stop("the server did not come up in 2 minutes")
             model = (await client.get("/v1/models")).json()["data"][0]["id"]
             engine = (await client.get("/metrics")).json()["engine"]
             note = (
@@ -306,6 +316,78 @@ def report(args: argparse.Namespace) -> int:
     return 0
 
 
+PLAIN = re.compile(r"decode steps of (\d+) sequences: (\d+), mean ([\d.]+) ms")
+WHOLE = re.compile(r"prefill: (\d+) prompt tokens in ([\d.]+) s")
+CHUNK = re.compile(r"steps with a prompt chunk and (\d+) tokens out: (\d+), mean ([\d.]+) ms, (\d+) prompt tokens")
+
+
+def engine_totals(name: str) -> dict:
+    text = (RESULTS_DIR / f"{name}.server.log").read_text()
+    plain = {int(n): (int(steps), float(ms)) for n, steps, ms in PLAIN.findall(text)}
+    chunk = {int(n): (int(steps), float(ms), int(tokens)) for n, steps, ms, tokens in CHUNK.findall(text)}
+    whole = WHOLE.search(text)
+    return {
+        "plain": plain,
+        "chunk": chunk,
+        "plain_steps": sum(steps for steps, _ in plain.values()),
+        "plain_tokens": sum(n * steps for n, (steps, _) in plain.items()),
+        "plain_s": sum(steps * ms for steps, ms in plain.values()) / 1000,
+        "chunk_steps": sum(steps for steps, _, _ in chunk.values()),
+        "chunk_tokens": sum(n * steps for n, (steps, _, _) in chunk.items()),
+        "chunk_prompt_tokens": sum(tokens for _, _, tokens in chunk.values()),
+        "chunk_s": sum(steps * ms for steps, ms, _ in chunk.values()) / 1000,
+        "whole_prompt_tokens": int(whole[1]),
+        "whole_s": float(whole[2]),
+    }
+
+
+def logs(args: argparse.Namespace) -> int:
+    header = [
+        "result",
+        "plain steps",
+        "tokens out",
+        "time (s)",
+        "steps with a chunk",
+        "tokens out",
+        "prompt tokens",
+        "time (s)",
+        "prompts decoded whole: tokens",
+        "time (s)",
+        "engine time (s)",
+    ]
+    rows, every = [], {}
+    for name in args.results:
+        t = every[name] = engine_totals(name)
+        rows.append(
+            [
+                f"`{name}`",
+                f"{t['plain_steps']:,}",
+                f"{t['plain_tokens']:,}",
+                f"{t['plain_s']:.1f}",
+                f"{t['chunk_steps']:,}",
+                f"{t['chunk_tokens']:,}",
+                f"{t['chunk_prompt_tokens']:,}",
+                f"{t['chunk_s']:.1f}",
+                f"{t['whole_prompt_tokens']:,}",
+                f"{t['whole_s']:.1f}",
+                f"{t['plain_s'] + t['chunk_s'] + t['whole_s']:.1f}",
+            ]
+        )
+    print(stats.markdown_table(header, rows))
+    sizes = sorted({n for t in every.values() for n in (*t["plain"], *t["chunk"])})
+    print("\nMean step (ms) by the number of requests that got a token from it: plain / with a prompt chunk (prompt tokens per such step)\n")
+    rows = []
+    for name, t in every.items():
+        cells = []
+        for n in sizes:
+            plain = f"{t['plain'][n][1]:.0f}" if n in t["plain"] else "-"
+            chunk = f"{t['chunk'][n][1]:.0f} ({t['chunk'][n][2] / t['chunk'][n][0]:.0f})" if n in t["chunk"] else "-"
+            cells.append(f"{plain} / {chunk}")
+        rows.append([f"`{name}`", *cells])
+    print(stats.markdown_table(["result", *map(str, sizes)], rows))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Benchmark chunked prefill: one loadgen result per server, and the comparison.")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -320,8 +402,9 @@ def main() -> int:
     rep.add_argument("--group", nargs="+", action="append", required=True, metavar="LABEL_OR_NAME=RESULT")
     rep.add_argument("--out", help="name of the chart under bench/results/ (<out>.svg)")
     rep.add_argument("--title", default="Chunked prefill: prompt tokens per decode step beside the running requests")
+    sub.add_parser("logs", help="what the engines of these results logged").add_argument("results", nargs="+")
     args = ap.parse_args()
-    return asyncio.run(measure(args)) if args.command == "run" else report(args)
+    return asyncio.run(measure(args)) if args.command == "run" else report(args) if args.command == "report" else logs(args)
 
 
 if __name__ == "__main__":
