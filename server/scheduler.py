@@ -39,10 +39,19 @@ nothing behind it is admitted either, even when a slot is free and a smaller
 sequence further back would fit. That idle capacity is the price of FCFS;
 letting small sequences jump ahead could starve a large one indefinitely.
 
-Prefill. Phase 5 starts with pause-the-world prefill: a joining sequence's
-prompt is decoded in its own llama_decode() calls before the shared one, so a
-step with admissions costs more than one decode of wall time. The scheduler
-counts it as one step either way.
+Prefill. By default it is pause-the-world: a joining sequence's prompt is
+decoded in its own llama_decode() calls before the shared one, so a step with
+admissions costs more than one decode of wall time. The scheduler counts it
+as one step either way.
+
+With prefill_chunk=N it is chunked instead: a step carries at most N prompt
+tokens, in the same llama_decode() as the running sequences' tokens. The
+budget goes to the sequence whose prompt is part-way in, then to the head of
+the queue, which is admitted only if at least one token of budget is left
+for it. So at most one sequence is part-way through its prompt at any time,
+every sequence that holds a slot is in every step's llama_decode(), and a
+sequence gets its first token in the step that carries the last of its
+prompt.
 
 Not thread-safe: one thread, the engine loop, owns the scheduler.
 """
@@ -56,7 +65,7 @@ from dataclasses import dataclass, field
 
 class SeqState(enum.Enum):
     WAITING = "waiting"  # queued; holds no slot and no KV
-    RUNNING = "running"  # owns a slot; gets one token per step
+    RUNNING = "running"  # owns a slot; gets one token per step once its prompt is in
     FINISHED = "finished"  # produced its last token
     CANCELLED = "cancelled"  # abandoned before finishing
 
@@ -74,6 +83,9 @@ class Seq:
     generated is the number of steps the sequence has been advanced, one
     sampled token each. If the last of them was an end-of-turn token, that is
     one more than the completion tokens the API reports.
+
+    prefilled is how many of its prompt tokens the steps so far have carried:
+    all of them from its admission on, unless prefill is chunked.
     """
 
     id: Hashable
@@ -82,6 +94,7 @@ class Seq:
     state: SeqState = field(default=SeqState.WAITING, init=False)
     slot: int | None = field(default=None, init=False)
     generated: int = field(default=0, init=False)
+    prefilled: int = field(default=0, init=False)
     submitted_step: int | None = field(default=None, init=False)
     admitted_step: int | None = field(default=None, init=False)
     finished_step: int | None = field(default=None, init=False)
@@ -165,13 +178,19 @@ class StepResult:
     `advanced` is every sequence that gets a token from this step's
     llama_decode(): those also in `admitted` by decoding their prompt, the
     rest by decoding their previous token. `finished` lists the ids that
-    reached max_new_tokens in this step."""
+    reached max_new_tokens in this step.
+
+    `prefilled` is empty unless prefill is chunked. Then it is (sequence id,
+    slot, prompt tokens) for each sequence whose prompt tokens this step's
+    llama_decode() carries, oldest first, and a sequence is in `advanced`
+    only from the step that carries the last of its prompt."""
 
     step: int
     retired: tuple[tuple[Hashable, int], ...]
     admitted: tuple[tuple[Hashable, int], ...]
     advanced: tuple[tuple[Hashable, int], ...]
     finished: tuple[Hashable, ...]
+    prefilled: tuple[tuple[Hashable, int, int], ...] = ()
 
 
 def _advance(seq: Seq, step: int) -> bool:
@@ -194,18 +213,30 @@ class Scheduler:
     admitted and who advances at each step is run_static_batching()'s. The
     one difference is that a finished sequence gives its slot back at the
     next step instead of when its batch ends; nothing can use the slot
-    before then either way."""
+    before then either way.
 
-    def __init__(self, max_seqs: int, budget: KVBudget | None = None, static: bool = False) -> None:
+    prefill_chunk is the most prompt tokens one step may carry; 0 means a
+    prompt is decoded whole in the step that admits its sequence. See
+    "Prefill" in the module docstring. Not available with static=True."""
+
+    def __init__(
+        self, max_seqs: int, budget: KVBudget | None = None, static: bool = False, prefill_chunk: int = 0
+    ) -> None:
         if max_seqs < 1:
             raise ValueError(f"max_seqs must be >= 1, got {max_seqs}")
+        if prefill_chunk < 0:
+            raise ValueError(f"prefill_chunk must be >= 0, got {prefill_chunk}")
+        if static and prefill_chunk:
+            raise ValueError("static batching has no chunked prefill")
         self.max_seqs = max_seqs
         self.static = static
+        self.prefill_chunk = prefill_chunk
         self.budget = budget if budget is not None else KVBudget(math.inf)
         self.step_count = 0
         self._queue: deque[Seq] = deque()
         self._slots: list[Seq | None] = [None] * max_seqs
         self._tracked: dict[Hashable, Seq] = {}  # waiting, or holding a slot
+        self._joining: Seq | None = None  # chunked prefill: the sequence whose prompt is part-way in
 
     @property
     def waiting(self) -> tuple[Seq, ...]:
@@ -214,7 +245,9 @@ class Scheduler:
 
     @property
     def running(self) -> tuple[Seq, ...]:
-        """Sequences that will advance in the next step, in slot order."""
+        """Sequences that will be in the next step's llama_decode(), in slot
+        order. Each gets a token from it, except one whose prompt is still
+        part-way in."""
         return tuple(s for s in self._slots if s is not None and s.state is SeqState.RUNNING)
 
     @property
@@ -288,10 +321,28 @@ class Scheduler:
                 del self._tracked[seq.id]
                 self.budget.release(seq)
                 retired.append((seq.id, slot))
+                if seq is self._joining:
+                    self._joining = None
+
+        chunked = self.prefill_chunk > 0
+        room = self.prefill_chunk  # prompt tokens this step can still carry
+        prefilled = []
+
+        def prefill(seq: Seq) -> None:
+            nonlocal room
+            tokens = min(seq.prompt_tokens - seq.prefilled, room)
+            seq.prefilled += tokens
+            room -= tokens
+            if tokens:
+                prefilled.append((seq.id, seq.slot, tokens))
+            self._joining = seq if seq.prefilled < seq.prompt_tokens else None
+
+        if self._joining is not None:
+            prefill(self._joining)
 
         admitted = []
         batch_open = not self.static or all(seq is None for seq in self._slots)
-        while batch_open and self._queue and None in self._slots:
+        while batch_open and self._queue and None in self._slots and (room or not chunked):
             head = self._queue[0]
             if not self.budget.can_admit(head):
                 break  # head-of-line blocking: nothing behind the head may jump it
@@ -303,18 +354,23 @@ class Scheduler:
             self._slots[slot] = head
             self.budget.charge(head)
             admitted.append((head.id, slot))
+            if chunked:
+                prefill(head)
+            else:
+                head.prefilled = head.prompt_tokens
 
         advanced = []
         finished = []
         for slot, seq in enumerate(self._slots):
             if seq is None:
                 continue
-            advanced.append((seq.id, slot))
-            if _advance(seq, step):
-                finished.append(seq.id)
+            if seq is not self._joining:
+                advanced.append((seq.id, slot))
+                if _advance(seq, step):
+                    finished.append(seq.id)
             self.budget.charge(seq)
 
-        return StepResult(step, tuple(retired), tuple(admitted), tuple(advanced), tuple(finished))
+        return StepResult(step, tuple(retired), tuple(admitted), tuple(advanced), tuple(finished), tuple(prefilled))
 
     def run(self) -> list[StepResult]:
         """Step until idle and return every step taken. For simulation; a
@@ -322,7 +378,7 @@ class Scheduler:
         results = []
         while not self.idle:
             result = self.step()
-            if not (result.retired or result.admitted or result.advanced):
+            if not (result.retired or result.admitted or result.advanced or result.prefilled):
                 raise RuntimeError(f"scheduler is stuck at step {result.step}: work is pending but nothing can move")
             results.append(result)
         return results

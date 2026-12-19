@@ -9,8 +9,10 @@ from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 
 import llama_cpp
+import numpy as np
 import pytest
 
+from bench.loadgen import WORDS
 from server.api import create_app
 from server.config import Config
 from server.engine import (
@@ -95,8 +97,8 @@ def tokens_of(text: str) -> list[int]:
     return [int(t) for t in text.split()]
 
 
-def manual_engine(llm, static: bool = False) -> BatchedEngine:
-    engine = BatchedEngine(llm, "toy", llm.n_ctx_seq, static=static, manual=True)
+def manual_engine(llm, static: bool = False, prefill_chunk: int = 0) -> BatchedEngine:
+    engine = BatchedEngine(llm, "toy", llm.n_ctx_seq, static=static, manual=True, prefill_chunk=prefill_chunk)
     engine.load()
     return engine
 
@@ -367,6 +369,171 @@ async def test_a_request_too_long_for_a_sequence_is_refused_without_touching_the
     assert llm.calls == []
 
 
+# --- chunked prefill, hand-stepped on the same toy model ---
+
+
+@pytest.mark.parametrize("chunk", [1, 3, 8])
+@pytest.mark.parametrize("max_new, slots", [([5, 3, 8], 2), ([100, 5, 5, 5], 2), ([2, 9, 3, 1, 7, 7, 2], 3), ([4], 2)])
+async def test_with_a_prefill_chunk_each_tick_is_one_decode_of_what_the_scheduler_plans(chunk, max_new, slots):
+    prompts = prompts_of(*range(2, 2 + len(max_new)))
+    plan = Scheduler(slots, prefill_chunk=chunk)
+    for i, (prompt, n) in enumerate(zip(prompts, max_new)):
+        plan.submit(Seq(i, len(prompt), n))
+
+    llm = Toy(slots)
+    engine = manual_engine(llm, prefill_chunk=chunk)
+    generations = start_all(engine, prompts, max_new)
+    ids: list[int] = []  # the request under each seq id
+    sent = [0] * len(prompts)  # how much of each prompt the model has been given
+    for step in plan.run():
+        seen = len(llm.calls)
+        engine.tick()
+        expected = []
+        for i, _ in step.retired:
+            gap = ids.index(i)
+            expected.append(("clear", gap))
+            last = ids.pop()
+            if last != i:
+                expected.append(("move", len(ids), gap))
+                ids[gap] = last
+        ids += [i for i, _ in step.admitted]
+        calls = llm.calls[seen:]
+        assert calls[: len(expected)] == expected
+        if not ids:
+            assert calls[len(expected) :] == []
+            continue
+        ((kind, feed),) = calls[len(expected) :]  # one llama_decode() for the whole step
+        assert kind == "decode"
+        assert sorted(feed) == list(range(len(ids)))  # every request that holds a seq id, so no gap between them
+        chunks = {i: tokens for i, _, tokens in step.prefilled}
+        assert sum(chunks.values()) <= chunk
+        for seq_id, i in enumerate(ids):
+            if i in chunks:  # the next part of its prompt, in order
+                assert feed[seq_id] == prompts[i][sent[i] : sent[i] + chunks[i]]
+                sent[i] += chunks[i]
+            else:  # the token it was given last step
+                assert len(feed[seq_id]) == 1 and sent[i] == len(prompts[i])
+
+    seen = len(llm.calls)
+    engine.tick()
+    assert llm.calls[seen:] == []  # idle
+    assert sent == [len(prompt) for prompt in prompts]
+    replies = [await reply(g) for g in generations]
+    assert [len(tokens_of(text)) for text, _ in replies] == max_new
+    assert [result for _, result in replies] == [GenResult(len(p), n, "length") for p, n in zip(prompts, max_new)]
+
+
+@pytest.mark.parametrize("chunk", [1, 4, 100])
+@pytest.mark.parametrize("slots", [1, 2, 3, 5])
+async def test_with_a_prefill_chunk_a_request_generates_the_same_tokens_alone_and_in_any_company(chunk, slots):
+    prompts = prompts_of(3, 5, 2, 4, 6, 3, 2)
+    max_new = [6, 8, 9, 4, 7, 1, 12]
+
+    def ends(held):  # the second prompt's turn ends after two tokens, the fifth's after three
+        return (held[0], len(held)) in {(prompts[1][0], len(prompts[1]) + 2), (prompts[4][0], len(prompts[4]) + 3)}
+
+    alone = generate_static(FakeLlama(1, ends=ends), prompts, max_new, 1)
+    engine = manual_engine(Toy(slots, ends=ends), prefill_chunk=chunk)
+    generations = start_all(engine, prompts, max_new)
+    await drive(engine, *generations)
+    replies = [await reply(g) for g in generations]
+    assert [tokens_of(text) for text, _ in replies] == alone.outputs
+    assert [result.finish_reason for _, result in replies] == alone.finish_reasons
+    assert [result.completion_tokens for _, result in replies] == [len(output) for output in alone.outputs]
+
+
+async def test_a_running_request_gets_a_token_in_every_step_of_a_joiners_chunked_prefill():
+    prompts = prompts_of(3, 20)
+    alone = generate_static(FakeLlama(1), prompts, [12, 3], 1).outputs
+    llm = Toy(2)
+    engine = manual_engine(llm, prefill_chunk=6)
+    (a,) = start_all(engine, prompts[:1], [12])
+    engine.tick()
+    (b,) = start_all(engine, prompts[1:], [3])
+    seen = len(llm.calls)
+    for _ in range(4):
+        engine.tick()
+    feeds = [feed for _, feed in llm.calls[seen:]]
+    assert [len(feed[0]) for feed in feeds] == [1, 1, 1, 1]  # a goes on, one token a step
+    assert [feed[1] for feed in feeds] == [prompts[1][0:6], prompts[1][6:12], prompts[1][12:18], prompts[1][18:20]]
+    await asyncio.sleep(0)
+    assert a._queue.qsize() == 5 and b._queue.qsize() == 1  # b's first token came with the last of its prompt
+    await drive(engine, a, b)
+    assert [tokens_of((await reply(g))[0]) for g in (a, b)] == alone
+
+
+async def test_a_request_cancelled_part_way_through_a_chunked_prefill_frees_its_slot_at_the_next_step():
+    prompts = prompts_of(3, 40, 5)
+    max_new = [30, 4, 4]
+    alone = generate_static(FakeLlama(1), prompts, max_new, 1).outputs
+    llm = Toy(2)
+    engine = manual_engine(llm, prefill_chunk=8)
+    a, b, c = start_all(engine, prompts, max_new)  # two slots: c waits
+    engine.tick()  # a's prompt and the first 5 tokens of b's
+    engine.tick()
+    llm.before_decode = lambda feed: b.cancel()  # b's client goes away while its third chunk is being decoded
+    engine.tick()
+    llm.before_decode = lambda feed: None
+    assert [len(feed[1]) for kind, feed in llm.calls if kind == "decode"] == [5, 8, 8]
+    await asyncio.sleep(0)
+    assert not b.finished.done() and not c.admitted.done()
+    seen = len(llm.calls)
+    engine.tick()  # the very next step drops b's cells, and c takes the slot and the chunk
+    assert llm.calls[seen] == ("clear", 1)
+    assert model_calls(llm, seen + 1) == [("decode", [0, 1])] and llm.calls[seen + 1][1][1] == prompts[2]
+    await asyncio.sleep(0)
+    assert b.finished.done() and c.admitted.done()
+    await drive(engine, a, c)
+    assert await reply(b) == ("", None)  # 21 of its 40 prompt tokens were decoded, and nothing sampled
+    assert all(feed.get(1) != prompts[1][21:29] for kind, feed in llm.calls if kind == "decode")
+    assert tokens_of((await reply(a))[0]) == alone[0]
+    assert tokens_of((await reply(c))[0]) == alone[2]
+
+
+async def test_a_refused_step_with_a_prompt_chunk_fails_every_request_in_it_and_the_engine_carries_on():
+    prompts = prompts_of(3, 12, 5)
+    alone = generate_static(FakeLlama(1), prompts, [9, 9, 6], 1).outputs
+    llm = Toy(2)
+    engine = manual_engine(llm, prefill_chunk=4)
+    a, b = start_all(engine, prompts[:2], [9, 9])
+    engine.tick()
+
+    def refuse(feed):
+        raise RuntimeError("llama_decode returned 1")
+
+    llm.before_decode = refuse  # the step with a's token and b's next chunk: one llama_decode() for both
+    engine.tick()
+    llm.before_decode = lambda feed: None
+    for generation in (a, b):
+        with pytest.raises(RuntimeError, match="llama_decode returned 1"):
+            await reply(generation)
+    (c,) = start_all(engine, prompts[2:], [6])
+    await drive(engine, a, b, c)
+    assert tokens_of((await reply(c))[0]) == alone[2]
+    assert llm.held == [[], []]
+
+
+async def test_a_bug_in_a_step_also_fails_the_request_that_is_part_way_through_its_prompt():
+    prompts = prompts_of(3, 12, 4)
+    alone = generate_static(FakeLlama(1), prompts, [5, 5, 3], 1).outputs
+    llm = Toy(2)
+    engine = manual_engine(llm, prefill_chunk=4)
+    a, b = start_all(engine, prompts[:2], [5, 5])
+    engine.tick()
+    llm.sample = lambda seq: 1 // 0
+    engine.tick()  # b gets a chunk and no token here, so only the plan's `prefilled` names it
+    del llm.sample
+    for generation in (a, b):
+        with pytest.raises(ZeroDivisionError):
+            await asyncio.wait_for(reply(generation), 5)
+    await asyncio.sleep(0)
+    assert all(g.admitted.done() and g.finished.done() for g in (a, b))
+    assert llm.held == [[], []]
+    (c,) = start_all(engine, prompts[2:], [3])
+    await drive(engine, c)
+    assert tokens_of((await reply(c))[0]) == alone[2]
+
+
 async def test_closing_the_engine_fails_what_is_still_running_or_waiting():
     llm = MockBatched(1, token_delay_s=0.01, reply_tokens=10_000)
     engine = BatchedEngine(llm, "mock", llm.n_ctx_seq)
@@ -409,10 +576,12 @@ class Recording(MockBatched):
 
 
 @asynccontextmanager
-async def serving(static: bool = False, max_seqs: int = 2, manual: bool = False, **mock_kwargs):
+async def serving(static: bool = False, max_seqs: int = 2, manual: bool = False, prefill_chunk: int = 0, **mock_kwargs):
     llm = Recording(max_seqs, **mock_kwargs)
     name = "mock-static" if static else "mock-continuous"
-    engine = BatchedEngine(llm, "mock", llm.n_ctx_seq, static=static, name=name, manual=manual)
+    engine = BatchedEngine(
+        llm, "mock", llm.n_ctx_seq, static=static, name=name, manual=manual, prefill_chunk=prefill_chunk
+    )
     engine.load()  # ASGITransport does not run the app's lifespan
     app = create_app(Config(engine="mock"), engine)
     try:
@@ -459,6 +628,23 @@ async def test_batched_engine_answers_like_the_sequential_one(static, max_seqs):
         await until(lambda: len(llm.clears) == len(BODIES))  # every sequence's KV was dropped
         assert await metric(client, "tokens_generated_total") == 8 + 5 + 1 + 6 + 3 + 4 + 8 + 8 + 4 + 3 + 8
         assert await metric(client, "engine") == ("mock-static" if static else "mock-continuous")
+
+
+@pytest.mark.parametrize("prefill_chunk", [2, 4, 256])
+@pytest.mark.parametrize("max_seqs", [1, 2, 16])
+async def test_with_a_prefill_chunk_the_batched_engine_answers_like_the_sequential_one(max_seqs, prefill_chunk):
+    async with client_for(create_app(Config(engine="mock"), MockEngine(reply_tokens=8))) as sequential:
+        want = [comparable(await chat(sequential, **body)) for body in BODIES]
+    async with serving(max_seqs=max_seqs, prefill_chunk=prefill_chunk, reply_tokens=8) as (app, client, engine, llm):
+        got = [comparable(resp) for resp in await asyncio.gather(*[chat(client, **body) for body in BODIES])]
+        assert got == want
+        await until(lambda: len(llm.clears) == len(BODIES))
+        assert await metric(client, "tokens_generated_total") == 8 + 5 + 1 + 6 + 3 + 4 + 8 + 8 + 4 + 3 + 8
+        prompt_tokens = sum(n for kind, feed in llm.calls if kind == "decode" for n in feed.values() if n > 1)
+        if prefill_chunk < PROMPT_TOKENS:  # a 1-token feed can be the end of a prompt; with 256 every prompt is one feed
+            assert max(n for kind, feed in llm.calls if kind == "decode" for n in feed.values()) == prefill_chunk
+        else:
+            assert prompt_tokens == len(BODIES) * PROMPT_TOKENS
 
 
 async def queue_in_order(client, *bodies) -> list[asyncio.Task]:
@@ -522,6 +708,52 @@ async def test_continuous_admits_into_a_freed_slot_and_static_waits_for_the_batc
 
     for resp in (first.result(), second.result(), third.result()):
         assert resp.json()["choices"][0]["message"]["content"] == ("w0" if "stop" in ends_early else "w0 w1")
+
+
+async def test_with_a_prefill_chunk_the_running_request_is_decoded_in_every_step_of_a_joiners_prefill():
+    async with serving(manual=True, prefill_chunk=4) as (app, client, engine, llm):
+        long, short = await queue_in_order(client, {"max_tokens": 12}, {"max_tokens": 2})
+        await ticks(engine, 1)
+        assert await metric(client, "queue_depth") == 1  # the second waits for a step with room in its chunk
+        await ticks(engine, 2)
+        assert await metric(client, "queue_depth") == 0
+        await ticks(engine, 3)
+        assert llm.calls == [
+            ("decode", {0: 4}),  # the first prompt, 9 tokens, 4 a step
+            ("decode", {0: 4}),
+            ("decode", {0: 1, 1: 3}),  # its last token gives its first reply token; what is left of the chunk starts the second
+            ("decode", {0: 1, 1: 4}),
+            ("decode", {0: 1, 1: 2}),
+            ("decode", {0: 1, 1: 1}),
+        ]
+        assert short.done() and not long.done()
+        assert short.result().json()["choices"][0]["message"]["content"] == "w0 w1"
+        await ticks(engine, 9)
+        assert long.result().json()["usage"] == {"prompt_tokens": 9, "completion_tokens": 12, "total_tokens": 21}
+        assert llm.clears == [1, 0]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_disconnect_during_a_chunked_prefill_frees_the_slot_and_the_neighbour_keeps_going(stream):
+    long_prompt = [{"role": "user", "content": " ".join(["word"] * 400)}]  # 401 tokens: 101 steps of 4, a second
+    kwargs = {"reply_tokens": 300, "token_delay_s": 0.01, "prefill_chunk": 4}
+    async with serving(**kwargs) as (app, client, engine, llm):
+        neighbour = asyncio.create_task(chat(client, max_tokens=80))
+        await until(lambda: ("decode", {0: 1}) in llm.calls)  # the neighbour is generating
+        got = await stream_until_disconnect(app, {"messages": long_prompt, "stream": stream}, disconnect_after_s=0.15)
+        assert got.count(b"data: ") == (1 if stream else 0)  # the role chunk at most: no token before the prompt is in
+        await until(lambda: llm.clears == [1])  # its KV cells, while the neighbour is still running
+        chunks = [feed for kind, feed in llm.calls if kind == "decode" and feed.get(1) == 4]
+        assert 0 < len(chunks) < 100  # the prefill had begun and did not run to its end
+        assert all(feed[0] == 1 for feed in chunks)  # and the neighbour got a token in each of its steps
+        assert not neighbour.done()
+
+        resp = await chat(client, max_tokens=2)  # takes the freed slot
+        assert resp.json()["choices"][0]["message"]["content"] == "w0 w1"
+        assert (await neighbour).json()["usage"]["completion_tokens"] == 80
+        assert await metric(client, "requests_cancelled") == 1
+        assert await metric(client, "requests_active") == 0
+        assert await metric(client, "tokens_generated_total") == 80 + 2
 
 
 async def test_the_app_loads_the_engine_at_startup_and_closes_it_at_shutdown():
@@ -613,6 +845,51 @@ def test_scheduler_and_max_seqs_come_from_the_environment_and_pick_the_engine(mo
         build_engine(replace(config, engine="vllm"))
 
 
+def test_prefill_chunk_comes_from_the_environment_and_only_continuous_batching_uses_it(monkeypatch):
+    assert Config().prefill_chunk == 256
+    assert build_engine(Config(engine="mock", scheduler="continuous"))._prefill_chunk == 256
+
+    monkeypatch.setenv("SLM_SCHEDULER", "continuous")
+    monkeypatch.setenv("SLM_ENGINE", "mock")
+    monkeypatch.setenv("SLM_PREFILL_CHUNK", "0")
+    assert build_engine(Config.from_env())._prefill_chunk == 0  # every prompt whole, as before there were chunks
+    monkeypatch.setenv("SLM_PREFILL_CHUNK", "128")
+    config = Config.from_env()
+    assert build_engine(config)._prefill_chunk == 128
+    assert build_engine(replace(config, scheduler="static"))._prefill_chunk == 0
+    assert type(build_engine(replace(config, scheduler="sequential"))) is MockEngine
+
+    # A step is one llama_decode(): the chunk and a token of every other sequence have to fit n_batch.
+    llama = replace(config, engine="llama", max_seqs=16)
+    assert build_engine(replace(llama, prefill_chunk=512))._llm.n_batch == 512 + 16
+    assert build_engine(replace(llama, prefill_chunk=256))._llm.n_batch == N_BATCH
+    assert build_engine(replace(llama, prefill_chunk=0))._llm.n_batch == N_BATCH
+    assert build_engine(replace(llama, scheduler="static", prefill_chunk=512))._llm.n_batch == N_BATCH
+    with pytest.raises(ValueError, match="prefill_chunk must be >= 0"):
+        build_engine(replace(config, prefill_chunk=-1))
+    with pytest.raises(ValueError, match="n_batch must be >= 512"):
+        BatchedLlama(Config(), 2, n_batch=256)
+
+
+async def test_chunk_zero_prefills_every_prompt_whole_while_the_others_wait():
+    engine = build_engine(Config(engine="mock", scheduler="continuous", prefill_chunk=0, max_seqs=2))
+    calls = []
+    decode = engine._llm.decode
+    engine._llm.decode = lambda feed: (calls.append({seq: len(tokens) for seq, tokens in feed.items()}), decode(feed))[1]
+    engine.load()
+    try:
+        first = engine.start(MESSAGES, GenParams(max_tokens=40))
+        await first.admitted
+        second = engine.start(MESSAGES, GenParams(max_tokens=2))
+        assert (await reply(second))[1] == GenResult(PROMPT_TOKENS, 2, "length")
+    finally:
+        await asyncio.to_thread(engine.close)
+    joined = calls.index({1: PROMPT_TOKENS})  # the second prompt in a llama_decode() of its own
+    # then the step for the request that was already running, and from the next step both together
+    assert calls[0] == {0: PROMPT_TOKENS} and calls[joined + 1 : joined + 3] == [{0: 1}, {0: 1, 1: 1}]
+    assert all(set(feed.values()) == {1} for i, feed in enumerate(calls) if i not in (0, joined))
+
+
 # --- the tiny real model: the batched engine against the sequential one ---
 
 
@@ -631,9 +908,12 @@ def sequential_replies(engine, params):
     return replies
 
 
-async def batched_replies(params, max_seqs: int, static: bool = False, moved: list | None = None):
+async def batched_replies(
+    params, max_seqs: int, static: bool = False, moved: list | None = None, prefill_chunk: int = 0
+):
     """The replies to CONVERSATIONS, all sent at once. `moved` collects the (from, to) of every seq id move."""
-    engine = build_engine(replace(TINY_CONFIG, scheduler="static" if static else "continuous", max_seqs=max_seqs))
+    scheduler = "static" if static else "continuous"
+    engine = build_engine(replace(TINY_CONFIG, scheduler=scheduler, max_seqs=max_seqs, prefill_chunk=prefill_chunk))
     await asyncio.to_thread(engine.load)
     if moved is not None:
         move = engine._llm.move
@@ -664,10 +944,47 @@ async def test_greedy_replies_match_the_sequential_engine(sequential, static, ma
 async def test_seeded_sampling_matches_the_sequential_engine(sequential, max_seqs):
     # Same sampler chain and same random stream. At 4 sequences a reply can
     # differ: another matmul kernel moves the logits a little, and a draw that
-    # lands next to a boundary picks the neighbouring token.
+    # lands next to a boundary picks the neighbouring token. So can it with a
+    # prefill chunk, which changes the passes a prompt is computed in; this
+    # test prefills every prompt whole.
     want = sequential_replies(sequential, SEEDED)
     assert await batched_replies(SEEDED, max_seqs) == want
     assert want != sequential_replies(sequential, GREEDY)  # the samplers did something
+
+
+@needs_tiny_model
+@pytest.mark.parametrize("prefill_chunk", [4, 256])
+@pytest.mark.parametrize("max_seqs", [1, 2, 4])
+async def test_greedy_replies_with_a_prefill_chunk_match_the_sequential_engine(sequential, max_seqs, prefill_chunk):
+    # With 4 the prompts (11 to 37 tokens) take 3 to 10 steps each, the later ones beside requests that are generating.
+    got = await batched_replies(GREEDY, max_seqs, prefill_chunk=prefill_chunk)
+    assert got == sequential_replies(sequential, GREEDY)
+
+
+@needs_tiny_model
+def test_a_chunk_and_a_running_token_over_512_tokens_together_are_one_llama_decode():
+    llm = BatchedLlama(replace(TINY_CONFIG, n_ctx=2 * 1024), n_seq_max=2, n_batch=N_BATCH + 2)
+    llm.load()
+    with closing(llm):
+        short = llm.tokenize(CONVERSATIONS[1])
+        long = llm.tokenize([{"role": "user", "content": " ".join(WORDS * 4)}])[:N_BATCH]
+        assert len(long) == N_BATCH
+        for seq in (0, 1):
+            llm.set_sampler(seq, 0.0, 1.0, None)
+
+        first = int(llm.decode({0: short})[0].argmax())
+        alone = {0: llm.decode({0: [first]})[0].copy()}
+        alone[1] = llm.decode({1: long})[1].copy()
+        llm.clear(0)
+        llm.clear(1)
+
+        for seq in (0, 1):
+            llm.set_sampler(seq, 0.0, 1.0, None)
+        assert int(llm.decode({0: short})[0].argmax()) == first
+        rows = llm.decode({0: [first], 1: long})  # 513 tokens: a running sequence's token and a full chunk
+        for seq in (0, 1):  # both sampled from this llama_decode(), which two calls would not allow
+            assert llm.sample(seq) == int(rows[seq].argmax()) == int(alone[seq].argmax())
+            assert float(np.abs(rows[seq] - alone[seq]).max()) < 0.5
 
 
 def chain_keeps(chain, logits: list[float]) -> list[int]:

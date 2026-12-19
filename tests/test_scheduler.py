@@ -450,6 +450,10 @@ def test_invalid_arguments_are_rejected():
         KVBudget(capacity=10, policy="optimistic")
     with pytest.raises(ValueError):
         run_static_batching(seqs(1), batch_size=0)
+    with pytest.raises(ValueError, match="prefill_chunk must be >= 0"):
+        Scheduler(max_seqs=1, prefill_chunk=-1)
+    with pytest.raises(ValueError, match="static batching has no chunked prefill"):
+        Scheduler(max_seqs=1, static=True, prefill_chunk=8)
 
     sched = Scheduler(max_seqs=1)
     a = sched.submit(Seq("a", 0, 1))
@@ -475,12 +479,14 @@ def test_scheduler_module_imports_only_the_standard_library():
 # --- determinism and invariants on a scripted workload ---
 
 
-def drive(policy: str, seed: int = 7, check=None) -> tuple[Scheduler, list[Seq], list[StepResult]]:
+def drive(
+    policy: str, seed: int = 7, check=None, prefill_chunk: int = 0
+) -> tuple[Scheduler, list[Seq], list[StepResult]]:
     """A busy scripted workload: 60 sequences with string ids arriving over
     80 steps onto 4 slots under a tight KV budget, with seeded random
     cancellations and early finishes. Only the script uses randomness."""
     rng = random.Random(seed)
-    sched = Scheduler(max_seqs=4, budget=KVBudget(capacity=150, policy=policy))
+    sched = Scheduler(max_seqs=4, budget=KVBudget(capacity=150, policy=policy), prefill_chunk=prefill_chunk)
     sequences = [Seq(f"req-{i}", rng.randint(1, 60), rng.randint(1, 40)) for i in range(60)]
     arrivals = deque(zip(sorted(rng.randint(0, 80) for _ in sequences), sequences))
     trace = []
@@ -490,11 +496,12 @@ def drive(policy: str, seed: int = 7, check=None) -> tuple[Scheduler, list[Seq],
         live = sched.waiting + sched.running
         if live and rng.random() < 0.2:
             sched.cancel(rng.choice(live).id)
-        if sched.running and rng.random() < 0.2:
-            sched.finish(rng.choice(sched.running).id)
+        started = [s for s in sched.running if s.generated]  # only a sequence that has a token can end its turn
+        if started and rng.random() < 0.2:
+            sched.finish(rng.choice(started).id)
         pending = not sched.idle
         trace.append(sched.step())
-        moved = trace[-1].retired or trace[-1].admitted or trace[-1].advanced
+        moved = trace[-1].retired or trace[-1].admitted or trace[-1].advanced or trace[-1].prefilled
         assert moved or not pending, f"stuck at step {sched.step_count}"
         if check:
             check(sched, sequences, trace[-1])
@@ -576,6 +583,136 @@ def test_invariants_hold_at_every_step(policy, seed):
             assert s.retired_step is not None and s.finished_step is None
     if policy == "worst_case":
         assert sched.budget.peak_used <= sched.budget.capacity
+
+
+# --- chunked prefill ---
+
+
+def test_a_prompt_goes_in_chunk_by_chunk_and_the_first_token_comes_with_the_last_chunk():
+    sched = Scheduler(max_seqs=2, prefill_chunk=4)
+    a = sched.submit(Seq("a", 10, 3))
+    trace = sched.run()
+    assert [r.prefilled for r in trace] == [(("a", 0, 4),), (("a", 0, 4),), (("a", 0, 2),), (), (), ()]
+    assert [r.advanced for r in trace] == [(), (), (("a", 0),), (("a", 0),), (("a", 0),), ()]
+    assert trace[0].admitted == (("a", 0),) and trace[2].finished == () and trace[4].finished == ("a",)
+    assert (a.admitted_step, a.finished_step, a.retired_step, a.prefilled, a.generated) == (1, 5, 6, 10, 3)
+
+
+def test_running_sequences_get_a_token_in_every_step_of_a_joiners_prefill():
+    sched = Scheduler(max_seqs=2, prefill_chunk=4)
+    a = sched.submit(Seq("a", 3, 20))
+    sched.step()
+    b = sched.submit(Seq("b", 10, 2))
+    trace = [sched.step() for _ in range(3)]
+    assert [r.advanced for r in trace] == [(("a", 0),), (("a", 0),), (("a", 0), ("b", 1))]
+    assert [r.prefilled for r in trace] == [(("b", 1, 4),), (("b", 1, 4),), (("b", 1, 2),)]
+    assert (a.generated, b.generated) == (4, 1)
+
+    whole = Scheduler(max_seqs=2)  # without a chunk the joiner is in `advanced` from its first step
+    whole.submit(Seq("a", 3, 20))
+    whole.step()
+    whole.submit(Seq("b", 10, 2))
+    assert whole.step() == StepResult(2, (), (("b", 1),), (("a", 0), ("b", 1)), ())
+
+
+def test_what_one_joiner_leaves_of_a_steps_chunk_goes_to_the_next_in_the_queue():
+    sched = Scheduler(max_seqs=3, prefill_chunk=5)
+    a, b, c = (sched.submit(Seq(name, prompt, 9)) for name, prompt in (("a", 3), ("b", 4), ("c", 6)))
+    first = sched.step()
+    assert first.prefilled == (("a", 0, 3), ("b", 1, 2))
+    assert first.admitted == (("a", 0), ("b", 1)) and first.advanced == (("a", 0),)
+    # c stays in the queue although a slot is free: this step's chunk is used up
+    assert (sched.waiting, sched.free_slots, c.state) == ((c,), 1, WAITING)
+    second = sched.step()
+    assert second.prefilled == (("b", 1, 2), ("c", 2, 3))
+    assert second.admitted == (("c", 2),) and second.advanced == (("a", 0), ("b", 1))
+    third = sched.step()
+    assert third.prefilled == (("c", 2, 3),) and third.advanced == (("a", 0), ("b", 1), ("c", 2))
+    assert (a.generated, b.generated, c.generated) == (3, 2, 1)
+
+
+def test_cancelling_a_sequence_part_way_through_its_prompt_frees_the_slot_and_the_chunk_at_the_next_step():
+    sched = Scheduler(max_seqs=1, prefill_chunk=4)
+    a = sched.submit(Seq("a", 100, 5))
+    b = sched.submit(Seq("b", 6, 5))
+    sched.step()
+    sched.step()
+    assert (a.prefilled, a.generated, b.state) == (8, 0, WAITING)
+    assert sched.cancel("a")
+    result = sched.step()
+    assert result.retired == (("a", 0),) and result.admitted == (("b", 0),)
+    assert result.prefilled == (("b", 0, 4),) and result.advanced == ()
+    assert (a.state, a.retired_step, a.prefilled) == (CANCELLED, 3, 8)
+    assert sched.step().advanced == (("b", 0),)
+
+
+def test_a_sequence_without_a_prompt_needs_no_chunk_but_still_a_step_with_room():
+    sched = Scheduler(max_seqs=3, prefill_chunk=4)
+    a, b, c = sched.submit(Seq("a", 4, 2)), sched.submit(Seq("b", 0, 2)), sched.submit(Seq("c", 0, 2))
+    first = sched.step()
+    assert first.admitted == (("a", 0),) and first.prefilled == (("a", 0, 4),) and first.advanced == (("a", 0),)
+    second = sched.step()
+    assert second.admitted == (("b", 1), ("c", 2)) and second.prefilled == ()
+    assert second.advanced == (("a", 0), ("b", 1), ("c", 2))
+
+
+def test_the_kv_budget_still_blocks_the_head_when_prefill_is_chunked():
+    sched = Scheduler(max_seqs=2, budget=KVBudget(capacity=20), prefill_chunk=4)
+    a, b = sched.submit(Seq("a", 6, 6)), sched.submit(Seq("b", 6, 6))  # 12 tokens each, worst case
+    trace = sched.run()
+    assert a.retired_step == b.admitted_step == 8  # 2 steps of prompt, 6 tokens, then retired
+    assert all(len(r.prefilled) <= 1 for r in trace)
+    assert sched.budget.peak_used == 12
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 16, 1000])
+@pytest.mark.parametrize("policy", KVBudget.POLICIES)
+@pytest.mark.parametrize("seed", range(3))
+def test_invariants_hold_at_every_step_with_chunked_prefill(policy, seed, chunk):
+    def check(sched, sequences, result):
+        holding = [s for s in sequences if s.admitted_step is not None and s.retired_step is None]
+        assert len(holding) <= sched.max_seqs
+        assert sched.free_slots == sched.max_seqs - len(holding)
+        # A step carries at most the chunk, and gives it out oldest first.
+        assert sum(tokens for _, _, tokens in result.prefilled) <= chunk
+        assert all(tokens > 0 for _, _, tokens in result.prefilled)
+        order = {s.id: s.admitted_step for s in sequences}
+        assert [order[i] for i, _, _ in result.prefilled] == sorted(order[i] for i, _, _ in result.prefilled)
+        # At most one sequence is part-way through its prompt, and nothing was admitted behind it.
+        joining = [s for s in holding if s.prefilled < s.prompt_tokens]
+        assert len(joining) <= 1
+        if joining:
+            assert sum(tokens for _, _, tokens in result.prefilled) == chunk
+            assert joining[0].generated == 0 and joining[0].admitted_step == max(order[s.id] for s in holding)
+        # Whatever holds a slot after a step was in its llama_decode(): with a token out, a chunk in, or both.
+        fed = {i for i, _, _ in result.prefilled}
+        assert {s.id for s in holding} == {i for i, _ in result.advanced} | fed
+        assert [(s.id, s.slot) for s in sorted(holding, key=lambda s: s.slot) if s not in joining] == list(result.advanced)
+        for s in holding:
+            assert s.prefilled <= s.prompt_tokens and s.generated <= s.max_new_tokens
+            if s.generated == 1 and s.id in {i for i, _ in result.advanced} and s.prompt_tokens:
+                assert s.id in fed  # the first token comes from the step that carries the last of the prompt
+        if policy == "worst_case":
+            assert sched.budget.used == sum(s.prompt_tokens + s.max_new_tokens for s in holding) <= sched.budget.capacity
+
+    sched, sequences, trace = drive(policy, seed, check, prefill_chunk=chunk)
+
+    assert sched.idle and sched.budget.used == 0 and sched.free_slots == sched.max_seqs
+    assert {FINISHED, CANCELLED} == {s.state for s in sequences}
+    admitted_order = [seq_id for result in trace for seq_id, _ in result.admitted]
+    assert admitted_order == [s.id for s in sequences if s.admitted_step is not None]
+    carried = {s.id: 0 for s in sequences}
+    for result in trace:
+        for seq_id, _, tokens in result.prefilled:
+            carried[seq_id] += tokens
+    for s in sequences:
+        assert carried[s.id] == s.prefilled
+        if s.state is FINISHED:
+            assert s.prefilled == s.prompt_tokens and s.retired_step == s.finished_step + 1
+            # ceil(prompt / chunk) steps at the least before the first token
+            assert s.finished_step - s.admitted_step + 1 >= s.generated + max(-(-s.prompt_tokens // chunk) - 1, 0)
+    assert any(len(result.prefilled) > 1 for result in trace) or chunk == 1
+    assert drive(policy, seed, prefill_chunk=chunk)[2] == trace  # and it is deterministic
 
 
 if __name__ == "__main__":

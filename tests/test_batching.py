@@ -65,6 +65,27 @@ def decodes(llm):
     return [feed for kind, feed in llm.calls if kind == "decode"]
 
 
+def test_after_an_exception_the_slots_are_empty_and_the_next_run_starts_clean():
+    prompts = prompts_of(3, 4, 5)
+    max_new = [2, 6, 6]
+    clean = generate_static(FakeLlama(3), prompts, max_new, 3)
+    llm = FakeLlama(3)
+    decode = llm.decode
+
+    def refuse_the_fourth(feed):
+        if len(decodes(llm)) == 3:
+            assert sorted(feed) == [1, 2]  # the first sequence has finished and idles in slot 0
+            raise RuntimeError("llama_decode returned 1")
+        return decode(feed)
+
+    llm.decode = refuse_the_fourth
+    with pytest.raises(RuntimeError, match="llama_decode returned 1"):
+        generate_static(llm, prompts, max_new, 3)
+    assert llm.held == [[], [], []]
+    llm.decode = decode
+    assert generate_static(llm, prompts, max_new, 3).outputs == clean.outputs
+
+
 def test_layout_orders_by_seq_id_continues_positions_and_wants_logits_after_last_tokens():
     assert _layout({2: [7], 0: [5, 6]}, [3, 0, 9]) == [(0, 3, 5, False), (0, 4, 6, True), (2, 9, 7, True)]
 

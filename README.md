@@ -22,6 +22,8 @@ Configuration is by `SLM_*` environment variables (see `server/config.py`), e.g.
 
 `SLM_MAX_SEQS` (default 8) is the number of sequences decoded together under `static` and `continuous`. `SLM_N_CTX` stays the limit of one request, prompt and completion together, and every sequence gets that many cells of KV cache: 4 GiB for 8 sequences of 4096 tokens on Phi-4-mini, 8 GiB for 16.
 
+`SLM_PREFILL_CHUNK` (default 256, `continuous` only) is the number of prompt tokens of joining requests that one decode step carries beside the running requests' tokens. A request gets its first token from the step that carries the last of its prompt, and a client that disconnects during a long prefill frees its slot within one step. `0` is the Phase 5 behaviour: each prompt decoded whole while the running requests wait.
+
 ```python
 from openai import OpenAI
 

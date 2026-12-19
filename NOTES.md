@@ -646,3 +646,32 @@ Calls made without asking, which the prediction depends on:
 - `static` ignores `SLM_PREFILL_CHUNK`: the brief says static stays unchanged.
 - A step must be one `llama_decode()`, and chunk 512 plus 16 running tokens exceeds the context's `n_batch` of 512. With a chunk the context is created with `n_batch` = chunk + `SLM_MAX_SEQS` (`n_ubatch` stays 512); with chunk 0 nothing about the context changes.
 - The paper model stays in my scratch directory, as Phase 5's did; this entry describes it.
+
+## 2026-12-19 — Phase 5.5, step 2: chunked prefill in the continuous engine
+
+Work is on the branch `chunked-prefill`, cut from `main` at 86ac2b2. `main` itself is untouched (see the calls below).
+
+`SLM_PREFILL_CHUNK` (default 256) is a budget of prompt tokens per decode step. The scheduler plans it (`server/scheduler.py`, `Scheduler(prefill_chunk=N)`), and the engine does what the plan says:
+
+- A step's budget goes first to the request whose prompt is part-way in, then to the head of the queue, which is admitted only if at least one token of budget is left for it. So at most one request is part-way through its prompt at any time, the others wait in the queue (still counted in `/metrics` `queue_depth`), and admission stays first come, first served.
+- `StepResult.prefilled` lists (request, slot, prompt tokens) for the step. The engine builds one feed from it and from `advanced`: the next slice of each listed prompt, and one token for every other running request. That is one `llama_decode()` per step, with every seq id in it, so the single tokens still form one pass.
+- A request is in `advanced` only from the step that carries the last of its prompt, and its first token is sampled from that step's logits.
+- Cancellation needs nothing new: the engine reads its inbox before every step, so a request cancelled during its prefill is retired by the next step, which also gives its slot and what is left of the chunk to the next request in the queue.
+- `SLM_PREFILL_CHUNK=0` takes the Phase 5 path, unchanged: `prefilled` stays empty and each admitted prompt is decoded whole by `_prefill()`. `static` always takes that path, and `sequential` is another engine altogether.
+
+Calls made without asking, beyond those listed with the prediction:
+
+1. Branch, not `main`. The brief says to commit at each step and not to merge. The default it asks for (256) changes what `SLM_SCHEDULER=continuous` does, and my prediction is that it does not help, so I did not want it on `main` before Michael has seen the numbers. My first commit of the night (the prediction) was made on `main` by mistake; I moved it to the branch and put `main` back to 86ac2b2. Nothing was pushed.
+2. A step that llama.cpp refuses now fails every request holding a slot, not only the joiner, because they share the `llama_decode()`. With chunk 0 a refused prompt still fails only its own request.
+3. Logits are still requested for the last token of every chunk, though only the last chunk's are used. It costs one output row per step and keeps `BatchedLlama.decode()` as it was.
+4. The engine's shutdown log gained a line per kind of mixed step ("steps with a prompt chunk and N tokens out"), with their count, mean time and prompt tokens, so that the benchmark can separate them from plain decode steps.
+5. With chunk 512 and 16 slots the context gets `n_batch` 528. At 128 and 256 it stays 512, so those contexts are Phase 5's.
+6. README: one paragraph for the new variable. No changelog paragraph yet; the gate is open.
+
+Review finding 8 (`docs/code-review-2026-12-16.md`): `generate_static()` now clears the current batch's slots in a `finally`. Only an exception leaves a batch behind, and its sequences that had already finished were not in the `decode()` that failed, so nothing else cleared them. `tests/test_batching.py` runs a batch into a refused `llama_decode()` and then runs the same prompts again on the same model.
+
+Tests: 290 pass (210 before). New: the scheduler's chunk plan step by step, with leftover budget, cancellation part-way and the KV budget, and its invariants on the scripted workload at chunks of 1, 7, 16 and 1000; the engine against that plan tick by tick on the toy model (which changes every later token if a prompt slice is out of order or in the wrong slot), alone against in company at chunks of 1, 4 and 100; cancellation part-way through a prefill, by hand and through the API with a client that disconnects; a refused step and a bug in a step with a request part-way in; the mock API against the sequential engine at chunks of 2, 4 and 256; the chunk 0 path through `build_engine`; the environment variable; and on the tiny model, greedy replies at chunks of 4 and 256 against the sequential engine, and a 513-token `llama_decode()`.
+
+Mutation check: 27 breakages of the new code, 26 caught. The survivor was a condition that could not be false (a request listed in `prefilled` is never one that has ended, since the inbox is read before the step is planned), so I removed the condition.
+
+One existing test needed a decision. `test_seeded_sampling_matches_the_sequential_engine` failed at 2 slots once 256 became the default: the reply to "Count from one to twenty in words" came out as "from 1 to" instead of "from one to twenty", the same reply and the same token that Phase 5 saw leave at 4 slots. I checked that it is drift and not bookkeeping before touching the test. On the tiny model, alone on the engine: with the prompt in one chunk the logits are bit-identical to chunk 0; with chunks of 4 or 7 they move by at most 0.026 over the top 8 logits of every step, and all greedy replies are identical at 1, 2 and 4 slots. So the prompt's KV entries are the same up to the kernel that computed them, and a sampled draw next to a boundary can still tip. The test now prefills whole (chunk 0), which is what it was written to compare, and a new greedy test covers the chunked path. Consequence for users: with a chunk, a fixed seed reproduces a reply in fewer situations than before, since even a request alone on the server has its prompt computed in other passes than the sequential engine uses once the prompt is longer than the chunk.

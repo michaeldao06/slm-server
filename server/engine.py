@@ -10,8 +10,10 @@ runs each in a worker thread through Generation.
 
 Batched (BatchedEngine): one engine thread decodes several requests per
 llama_decode() through BatchedLlama, admitting and retiring them as the
-Scheduler says, with static or continuous batching. start() hands the API
-a BatchedGeneration that carries the same events.
+Scheduler says, with static or continuous batching. Under continuous
+batching a joining request's prompt can go in chunk by chunk beside the
+running requests' tokens (Config.prefill_chunk). start() hands the API a
+BatchedGeneration that carries the same events.
 
 generate_static() is the offline static-batching loop of Phase 4, which the
 batch-size sweep and the batched-vs-alone check run on.
@@ -266,15 +268,29 @@ def build_engine(config: Config) -> "EngineBase | BatchedEngine":
         if config.engine == "llama":
             return LlamaEngine(config)
         return MockEngine(n_ctx=config.n_ctx, token_delay_s=config.mock_token_delay_s)
+    static = config.scheduler == "static"
+    prefill_chunk = 0 if static else config.prefill_chunk
+    if prefill_chunk < 0:
+        raise ValueError(f"prefill_chunk must be >= 0, got {prefill_chunk}")
     if config.engine == "llama":
-        # Every sequence gets a KV stream of its own, n_ctx cells long.
-        llm = BatchedLlama(replace(config, n_ctx=config.n_ctx * config.max_seqs), config.max_seqs)
+        # Every sequence gets a KV stream of its own, n_ctx cells long. A step with chunked prefill
+        # is one llama_decode() of a chunk and a token of every other sequence, which has to fit n_batch.
+        llm = BatchedLlama(
+            replace(config, n_ctx=config.n_ctx * config.max_seqs),
+            config.max_seqs,
+            n_batch=max(N_BATCH, prefill_chunk + config.max_seqs),
+        )
         model_id = config.model_id
     else:
         llm = MockBatched(config.max_seqs, n_ctx_seq=config.n_ctx, token_delay_s=config.mock_token_delay_s)
         model_id = "mock"
     return BatchedEngine(
-        llm, model_id, config.n_ctx, static=config.scheduler == "static", name=f"{config.engine}-{config.scheduler}"
+        llm,
+        model_id,
+        config.n_ctx,
+        static=static,
+        name=f"{config.engine}-{config.scheduler}",
+        prefill_chunk=prefill_chunk,
     )
 
 
@@ -319,7 +335,9 @@ class Generation:
             yield event
 
 
-N_BATCH = 512  # most tokens per llama_decode(): llama-cpp-python's default, so also the sequential engine's
+# Most tokens per pass over the model (n_ubatch) and, unless a BatchedLlama is given a larger n_batch, per
+# llama_decode(): llama-cpp-python's default, so also the sequential engine's.
+N_BATCH = 512
 
 
 def _layout(feed: Mapping[int, Sequence[int]], n_past: Sequence[int]) -> list[tuple[int, int, int, bool]]:
@@ -364,12 +382,15 @@ class BatchedLlama:
     object gives the sequential engine. Not thread-safe: one thread owns it.
     """
 
-    def __init__(self, config: Config, n_seq_max: int, kv_unified: bool = False) -> None:
+    def __init__(self, config: Config, n_seq_max: int, kv_unified: bool = False, n_batch: int = N_BATCH) -> None:
         if n_seq_max < 1:
             raise ValueError(f"n_seq_max must be >= 1, got {n_seq_max}")
+        if n_batch < N_BATCH:
+            raise ValueError(f"n_batch must be >= {N_BATCH}, got {n_batch}")
         self._config = config
         self.n_seq_max = n_seq_max
         self.kv_unified = kv_unified
+        self.n_batch = n_batch  # most tokens per llama_decode(); a pass over the model still takes at most N_BATCH
         self.n_ctx = config.n_ctx
         self.n_ctx_seq = config.n_ctx
         self._lib = None
@@ -400,7 +421,8 @@ class BatchedLlama:
 
         cparams = llama_cpp.llama_context_default_params()
         cparams.n_ctx = cfg.n_ctx
-        cparams.n_batch = cparams.n_ubatch = N_BATCH
+        cparams.n_batch = self.n_batch
+        cparams.n_ubatch = N_BATCH
         cparams.n_seq_max = self.n_seq_max
         cparams.n_threads = max(os.cpu_count() // 2, 1)
         cparams.n_threads_batch = os.cpu_count()
@@ -414,7 +436,7 @@ class BatchedLlama:
             raise RuntimeError(f"could not create a context with n_ctx={cfg.n_ctx}, n_seq_max={self.n_seq_max}")
 
         self._memory = llama_cpp.llama_get_memory(self._ctx)
-        self._batch = llama_cpp.llama_batch_init(N_BATCH, 0, 1)
+        self._batch = llama_cpp.llama_batch_init(self.n_batch, 0, 1)
         self._vocab = llama_cpp.llama_model_get_vocab(self._model)
         self._n_vocab = llama_cpp.llama_vocab_n_tokens(self._vocab)
         # llama.cpp rounds both up to multiples of 256.
@@ -537,8 +559,9 @@ class BatchedLlama:
         is running. Returns, per seq id, the logits that follow its last
         token, as float32 arrays that are only valid until the next decode().
 
-        One llama_decode() unless the feed holds more than N_BATCH tokens,
-        which only prompts can cause; then it is split into several. If
+        One llama_decode() unless the feed holds more than n_batch tokens,
+        which only whole prompts can cause; then it is split into several,
+        and sample() is only possible for the sequences in the last. If
         llama.cpp refuses the batch, the sequences in the feed are cleared
         and RuntimeError is raised.
         """
@@ -556,8 +579,8 @@ class BatchedLlama:
 
         entries = _layout(feed, self._n_past)
         logits = {}
-        for offset in range(0, len(entries), N_BATCH):
-            chunk = entries[offset : offset + N_BATCH]
+        for offset in range(0, len(entries), self.n_batch):
+            chunk = entries[offset : offset + self.n_batch]
             self._rows = {}  # each llama_decode() replaces the logits of the one before
             batch.n_tokens = len(chunk)
             for i, (seq, pos, token, want_logits) in enumerate(chunk):
@@ -572,7 +595,7 @@ class BatchedLlama:
                     self.clear(seq)
                 raise RuntimeError(f"llama_decode returned {status} for a batch of {len(chunk)} tokens")
             # llama_decode() returns before the GPU is done; fetching logits waits for it.
-            last_chunk = offset + N_BATCH >= len(entries)
+            last_chunk = offset + self.n_batch >= len(entries)
             for i, (seq, _, _, want_logits) in enumerate(chunk):
                 if want_logits:
                     row = self._as_array(lib.llama_get_logits_ith(self._ctx, i), shape=(self._n_vocab,))
@@ -692,55 +715,61 @@ def generate_static(
     queue = deque(range(len(prompts)))
     batch: list[int] = []  # the prompt index in each slot
     steps: list[BatchStep] = []
-    while queue or batch:
-        retired = []
-        if batch and all(reasons[i] for i in batch):
-            for slot, i in enumerate(batch):
-                llm.clear(slot)
-                retired.append((i, slot))
-            batch = []
+    try:
+        while queue or batch:
+            retired = []
+            if batch and all(reasons[i] for i in batch):
+                for slot, i in enumerate(batch):
+                    llm.clear(slot)
+                    retired.append((i, slot))
+                batch = []
 
-        admitted = []
-        if not batch:
-            while queue and len(batch) < batch_size:
-                admitted.append((queue[0], len(batch)))
-                batch.append(queue.popleft())
+            admitted = []
+            if not batch:
+                while queue and len(batch) < batch_size:
+                    admitted.append((queue[0], len(batch)))
+                    batch.append(queue.popleft())
 
-        feed = {
-            slot: prompts[i] if admitted else outputs[i][-1:]
-            for slot, i in enumerate(batch)
-            if not reasons[i]
-        }
-        finished = []
-        decode_s = sample_s = 0.0
-        if feed:
-            start = time.perf_counter()
-            logits = llm.decode(feed)
-            decoded = time.perf_counter()
-            for slot in feed:
-                i = batch[slot]
-                if on_logits is not None:
-                    on_logits(i, logits[slot])
-                token = int(logits[slot].argmax())
-                if llm.is_eog(token):
-                    reasons[i] = "stop"
-                else:
-                    outputs[i].append(token)
-                    if len(outputs[i]) == max_new_tokens[i]:
-                        reasons[i] = "length"
-                if reasons[i]:
-                    finished.append(i)
-            decode_s = decoded - start
-            sample_s = time.perf_counter() - decoded
+            feed = {
+                slot: prompts[i] if admitted else outputs[i][-1:]
+                for slot, i in enumerate(batch)
+                if not reasons[i]
+            }
+            finished = []
+            decode_s = sample_s = 0.0
+            if feed:
+                start = time.perf_counter()
+                logits = llm.decode(feed)
+                decoded = time.perf_counter()
+                for slot in feed:
+                    i = batch[slot]
+                    if on_logits is not None:
+                        on_logits(i, logits[slot])
+                    token = int(logits[slot].argmax())
+                    if llm.is_eog(token):
+                        reasons[i] = "stop"
+                    else:
+                        outputs[i].append(token)
+                        if len(outputs[i]) == max_new_tokens[i]:
+                            reasons[i] = "length"
+                    if reasons[i]:
+                        finished.append(i)
+                decode_s = decoded - start
+                sample_s = time.perf_counter() - decoded
 
-        result = StepResult(
-            len(steps) + 1,
-            tuple(retired),
-            tuple(admitted),
-            tuple((batch[slot], slot) for slot in feed),
-            tuple(finished),
-        )
-        steps.append(BatchStep(result, sum(len(tokens) for tokens in feed.values()), decode_s, sample_s))
+            result = StepResult(
+                len(steps) + 1,
+                tuple(retired),
+                tuple(admitted),
+                tuple((batch[slot], slot) for slot in feed),
+                tuple(finished),
+            )
+            steps.append(BatchStep(result, sum(len(tokens) for tokens in feed.values()), decode_s, sample_s))
+    finally:
+        # Only an exception leaves a batch behind. Its sequences that had already finished were not in
+        # the decode() that failed, so nothing else would clear them before the context is used again.
+        for slot in range(len(batch)):
+            llm.clear(slot)
     return BatchRun(outputs, reasons, steps)
 
 
@@ -763,6 +792,7 @@ class BatchedGeneration:
         self.finished = self._loop.create_future()
         # The rest belongs to the engine thread.
         self.prompt: list[int] = []
+        self.prefilled = 0  # prompt tokens decoded so far, when prefill is chunked
         self.seq: Seq | None = None  # set once the scheduler has it
         self.seq_id: int | None = None  # its llama.cpp seq id, while it holds a slot
         self.completion_tokens = 0
@@ -800,6 +830,15 @@ class BatchedEngine:
         advanced  one llama_decode() of one token per running sequence, then
                   each sequence's own sampler chooses its next token
 
+    With prefill_chunk=N a prompt is not decoded on admission. The step's one
+    llama_decode() also carries the prompt tokens the scheduler lists in
+    `prefilled`, at most N per step, and a request gets its first token from
+    the step that carries the last of its prompt. llama.cpp computes such a
+    step in two passes over the model, one with a token of every sequence
+    and one with the rest of the chunk, so the running requests keep
+    getting tokens during a long prefill but each of those steps takes a
+    chunk's prefill longer.
+
     A request ends on an end-of-turn token or a stop sequence, which the
     scheduler is told with finish(); on max_tokens, which the scheduler
     counts itself; or when it is cancelled. Either way its slot is free from
@@ -818,7 +857,7 @@ class BatchedEngine:
     except that count_tokens() runs on the caller's thread, which is safe
     because tokenizing only reads the vocabulary. A request cancelled during
     its own prefill stops at the next llama_decode() boundary, so within
-    N_BATCH prompt tokens.
+    N_BATCH prompt tokens, or within one step when prefill is chunked.
 
     With manual=True there is no engine thread and nothing happens until the
     caller calls tick(): tests use that to place arrivals and cancellations
@@ -826,7 +865,14 @@ class BatchedEngine:
     """
 
     def __init__(
-        self, llm, model_id: str, n_ctx: int, static: bool = False, name: str = "batched", manual: bool = False
+        self,
+        llm,
+        model_id: str,
+        n_ctx: int,
+        static: bool = False,
+        name: str = "batched",
+        manual: bool = False,
+        prefill_chunk: int = 0,
     ) -> None:
         self._llm = llm
         self.model_id = model_id
@@ -834,6 +880,7 @@ class BatchedEngine:
         self.name = name
         self._static = static
         self._manual = manual
+        self._prefill_chunk = prefill_chunk
         self._inbox: queue.SimpleQueue = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
         self._stop = False
@@ -842,12 +889,16 @@ class BatchedEngine:
         self.on_logits: Callable | None = None
         # What the work cost, logged by close(): per number of sequences decoded together, [steps, seconds].
         self._decode_cost: dict[int, list] = {}
-        self._prefill_cost = [0, 0.0]  # prompt tokens, seconds
+        self._prefill_cost = [0, 0.0]  # prompt tokens, seconds: prompts decoded whole
+        # Steps that carried a chunk of a prompt, per number of sequences that got a token: [steps, seconds, prompt tokens].
+        self._chunk_cost: dict[int, list] = {}
 
     def load(self) -> None:
         self._llm.load()
         self.n_ctx = min(self.n_ctx, self._llm.n_ctx_seq)
-        self._scheduler = Scheduler(self._llm.n_seq_max, KVBudget(self._llm.n_ctx), static=self._static)
+        self._scheduler = Scheduler(
+            self._llm.n_seq_max, KVBudget(self._llm.n_ctx), static=self._static, prefill_chunk=self._prefill_chunk
+        )
         if not self._manual:
             self._thread = threading.Thread(target=self._run, name="engine", daemon=True)
             self._thread.start()
@@ -860,6 +911,14 @@ class BatchedEngine:
         for n, (steps, seconds) in sorted(self._decode_cost.items()):
             log.info("decode steps of %d sequences: %d, mean %.1f ms", n, steps, 1000 * seconds / steps)
         log.info("prefill: %d prompt tokens in %.1f s", *self._prefill_cost)
+        for n, (steps, seconds, tokens) in sorted(self._chunk_cost.items()):
+            log.info(
+                "steps with a prompt chunk and %d tokens out: %d, mean %.1f ms, %d prompt tokens",
+                n,
+                steps,
+                1000 * seconds / steps,
+                tokens,
+            )
         self._llm.close()
 
     def count_tokens(self, messages: list[Message]) -> int:
@@ -885,7 +944,7 @@ class BatchedEngine:
             # A bug, not a refused batch. The step may have stopped half-way, so nothing the engine
             # holds can be trusted: every request with a slot fails and the context starts empty.
             log.exception("engine step failed")
-            for generation, _ in (*result.retired, *result.advanced):
+            for generation, *_ in (*result.retired, *result.advanced, *result.prefilled):
                 generation.seq_id = None
                 self._drop(generation, exc)  # does nothing to a request that had already ended
                 generation._resolve(generation.admitted)
@@ -958,21 +1017,38 @@ class BatchedEngine:
                 len(result.advanced),
                 len(self._scheduler.waiting),
             )
+        chunks = {generation: tokens for generation, _, tokens in result.prefilled}
+        whole = set()  # admitted with their prompt decoded on the spot: they have their token for this step
         for generation, _ in result.admitted:
-            self._prefill(generation)
-        admitted = {generation for generation, _ in result.admitted}
+            params = generation.params
+            self._llm.set_sampler(generation.seq_id, params.temperature, params.top_p, params.seed)
+            if not self._prefill_chunk:
+                self._prefill(generation)
+                whole.add(generation)
         feed = {
             generation.seq_id: [generation.last_token]
             for generation, _ in result.advanced
-            if generation not in admitted and not generation.ended
+            if generation not in whole and not generation.ended
         }
+        for generation, tokens in chunks.items():  # also for a request in `advanced`: its prompt ends in this step
+            feed[generation.seq_id] = generation.prompt[generation.prefilled : generation.prefilled + tokens]
         started = time.perf_counter()
         if feed and (logits := self._decode(feed)) is not None:
-            for seq_id in feed:
-                self._next_token(self._seqs[seq_id], logits[seq_id])
-            cost = self._decode_cost.setdefault(len(feed), [0, 0.0])
+            for generation, tokens in chunks.items():
+                generation.prefilled += tokens
+            out = 0
+            for generation, _ in result.advanced:
+                if generation not in whole and not generation.ended:
+                    self._next_token(generation, logits[generation.seq_id])
+                    out += 1
+            seconds = time.perf_counter() - started
+            if chunks:
+                cost = self._chunk_cost.setdefault(out, [0, 0.0, 0])
+                cost[2] += sum(chunks.values())
+            else:
+                cost = self._decode_cost.setdefault(out, [0, 0.0])
             cost[0] += 1
-            cost[1] += time.perf_counter() - started
+            cost[1] += seconds
 
     def _retire(self, generation: BatchedGeneration) -> None:
         """Drop the request's KV cells and close the gap its seq id leaves."""
@@ -988,8 +1064,8 @@ class BatchedEngine:
         generation._resolve(generation.finished)
 
     def _prefill(self, generation: BatchedGeneration) -> None:
-        params, seq_id = generation.params, generation.seq_id  # ids only change when a step retires
-        self._llm.set_sampler(seq_id, params.temperature, params.top_p, params.seed)
+        """Pause-the-world prefill: the whole prompt now, and the request's first token from it."""
+        seq_id = generation.seq_id  # ids only change when a step retires
         started = time.perf_counter()
         logits = None
         for start in range(0, len(generation.prompt), N_BATCH):
