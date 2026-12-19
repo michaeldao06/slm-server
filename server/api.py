@@ -25,7 +25,7 @@ from jinja2 import TemplateError
 
 from .config import Config
 from .engine import BatchedEngine, EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
-from .metrics import Metrics
+from .metrics import Metrics, server_info
 from .schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -76,6 +76,7 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
     engine = engine or build_engine(config)
     batched = isinstance(engine, BatchedEngine)
     metrics = Metrics(engine.name, engine.model_id)
+    info = server_info(config)
     engine_lock = asyncio.Lock()
     started = int(time.time())
 
@@ -337,6 +338,6 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
 
     @app.get("/metrics")
     async def get_metrics():
-        return metrics.snapshot()
+        return {**metrics.snapshot(), "server": info}
 
     return app

@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import json
 import time
 
@@ -184,6 +185,7 @@ async def test_metrics_after_requests(client):
         "tokens_generated_total",
         "tok_s_10s",
         "ttft_ms_last",
+        "server",
     }
     assert metrics["engine"] == "mock"
     assert metrics["model"] == "mock"
@@ -551,3 +553,25 @@ async def test_engine_failing_every_time_does_not_wedge_the_queue():
         )
         assert [r.status_code for r in responses] == [500, 200, 500]
         await assert_engine_serves_again(client)
+
+
+async def test_metrics_say_which_code_and_config_are_serving():
+    config = Config(engine="mock", n_ctx=1234, max_seqs=3, scheduler="continuous")
+    async with client_for(create_app(config, MockEngine())) as client:
+        server = (await client.get("/metrics")).json()["server"]
+    assert set(server) == {"commit", "dirty", "config"}
+    assert isinstance(server["commit"], str) and server["commit"]
+    assert isinstance(server["dirty"], bool)
+    assert server["config"] == dataclasses.asdict(config)
+    assert (server["config"]["n_ctx"], server["config"]["max_seqs"]) == (1234, 3)
+    assert (server["config"]["scheduler"], server["config"]["flash_attn"]) == ("continuous", True)
+
+
+async def test_metrics_config_follows_new_config_fields():
+    @dataclasses.dataclass(frozen=True)
+    class LaterConfig(Config):
+        prefix_cache_mb: int = 512
+
+    async with client_for(create_app(LaterConfig(engine="mock"), MockEngine())) as client:
+        server = (await client.get("/metrics")).json()["server"]
+    assert server["config"]["prefix_cache_mb"] == 512

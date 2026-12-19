@@ -3,8 +3,46 @@
 Only touched from the event-loop thread, so no locking.
 """
 
+import functools
+import subprocess
 import time
 from collections import deque
+from dataclasses import asdict
+from pathlib import Path
+
+from .config import Config
+
+SERVER_DIR = Path(__file__).resolve().parent
+
+
+def read_git_state(directory: Path) -> tuple[str, bool]:
+    """The short hash of HEAD, and whether anything under `directory` has
+    uncommitted changes (untracked files count). ("unknown", True) when git
+    cannot say: a result then cannot be tied to a commit."""
+
+    def git(*args: str) -> str:
+        done = subprocess.run(
+            ["git", "-C", str(directory), *args], capture_output=True, text=True, check=True, timeout=10
+        )
+        return done.stdout.strip()
+
+    try:
+        return git("rev-parse", "--short", "HEAD"), bool(git("status", "--porcelain", "--", "."))
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", True
+
+
+@functools.cache
+def code_version() -> tuple[str, bool]:
+    """Read once per process: the code that is running is the code as it was at start."""
+    return read_git_state(SERVER_DIR)
+
+
+def server_info(config: Config) -> dict:
+    """What GET /metrics reports under "server". The config comes from the
+    dataclass's fields, so a field added to Config shows up here by itself."""
+    commit, dirty = code_version()
+    return {"commit": commit, "dirty": dirty, "config": asdict(config)}
 
 
 class Metrics:
