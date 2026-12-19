@@ -102,32 +102,46 @@ def measure(llm, prompts: list[list[int]], max_new: int, batch_size: int) -> dic
 
 
 def summarize(records: list[dict]) -> list[dict]:
-    """One row per batch size: medians over its runs. Speedup is relative to
-    the smallest batch size, and `of_linear` is that speedup as a share of
-    what scaling in proportion to batch size would give."""
+    """One row per batch size: medians over its valid runs. A run in which a
+    sequence ended early has a different shape and is left out of the medians
+    and of the lowest and highest run; a size with no valid run has no row.
+    Speedup is relative to the smallest batch size that has a row, and
+    `of_linear` is that speedup as a share of what scaling in proportion to
+    batch size would give."""
     rows = []
     for size in sorted({r["batch_size"] for r in records}):
         runs = [r for r in records if r["batch_size"] == size]
-        tok_s = [r["tok_s"] for r in runs]
+        valid = [r for r in runs if r["valid"]]
+        if not valid:
+            continue
+        tok_s = [r["tok_s"] for r in valid]
         rows.append(
             {
                 "batch_size": size,
                 "runs": len(runs),
-                "valid_runs": sum(r["valid"] for r in runs),
+                "valid_runs": len(valid),
                 "tok_s": statistics.median(tok_s),
                 "tok_s_min": min(tok_s),
                 "tok_s_max": max(tok_s),
-                "step_ms": statistics.median(r["step_ms"] for r in runs),
-                "sample_ms": statistics.median(r["sample_ms"] for r in runs),
-                "prefill_tok_s": statistics.median(r["prefill_tokens"] / r["prefill_s"] for r in runs),
+                "step_ms": statistics.median(r["step_ms"] for r in valid),
+                "sample_ms": statistics.median(r["sample_ms"] for r in valid),
+                "prefill_tok_s": statistics.median(r["prefill_tokens"] / r["prefill_s"] for r in valid),
             }
         )
-    base = rows[0]
-    for row in rows:
-        row["seq_tok_s"] = row["tok_s"] / row["batch_size"]
-        row["speedup"] = row["tok_s"] / base["tok_s"]
-        row["of_linear"] = row["speedup"] * base["batch_size"] / row["batch_size"]
+    if rows:
+        base = rows[0]
+        for row in rows:
+            row["seq_tok_s"] = row["tok_s"] / row["batch_size"]
+            row["speedup"] = row["tok_s"] / base["tok_s"]
+            row["of_linear"] = row["speedup"] * base["batch_size"] / row["batch_size"]
     return rows
+
+
+def median_of(rows: list[dict], runs: int) -> str:
+    """What the medians in `rows` are medians of."""
+    if all(row["valid_runs"] == row["runs"] for row in rows):
+        return f"median of {runs} runs"
+    return f"median of the valid runs, of {runs} per batch size"
 
 
 SUMMARY_COLUMNS = [
@@ -162,7 +176,7 @@ def chart_svg(meta: dict, rows: list[dict]) -> str:
     base = rows[0]
     return stats.line_chart_svg(
         "Decode throughput by batch size",
-        f"{meta['model']}: aggregate tok/s, median of {meta['runs']} runs; {meta['prompt_tokens']}-token prompts, "
+        f"{meta['model']}: aggregate tok/s, {median_of(rows, meta['runs'])}; {meta['prompt_tokens']}-token prompts, "
         f"{meta['max_new']} new tokens each",
         [(row["batch_size"], row["tok_s"]) for row in rows],
         "batch size (sequences decoded together), log scale",
@@ -174,6 +188,7 @@ def chart_svg(meta: dict, rows: list[dict]) -> str:
 def report_markdown(title: str, meta: dict, rows: list[dict], records: list[dict], chart_name: str) -> str:
     m = meta
     invalid = sum(not r["valid"] for r in records)
+    left_out = sorted({r["batch_size"] for r in records} - {row["batch_size"] for row in rows})
     battery = ""
     if None not in (m["battery_start"], m["battery_end"]):
         battery = f", battery {m['battery_start']}% at the start and {m['battery_end']}% at the end"
@@ -191,7 +206,7 @@ def report_markdown(title: str, meta: dict, rows: list[dict], records: list[dict
         f"its own prompt of exactly {m['prompt_tokens']} tokens and generates {m['max_new']} tokens, greedy sampling",
         f"- {m['runs']} runs per batch size, round-robin, after one untimed {m['warmup_tokens']}-token run of each",
         "",
-        f"## Results (median of {m['runs']} runs)",
+        f"## Results ({median_of(rows, m['runs'])})",
         "",
         stats.markdown_table(*table(SUMMARY_COLUMNS, rows)),
         "",
@@ -201,13 +216,26 @@ def report_markdown(title: str, meta: dict, rows: list[dict], records: list[dict
         "",
         stats.markdown_table(*table(RUN_COLUMNS, records)),
         "",
-        *([f"{invalid} of {len(records)} runs did not keep the fixed shape: a sequence ended before {m['max_new']} tokens.", ""] if invalid else []),
+        *(
+            [
+                f"{invalid} of {len(records)} runs did not keep the fixed shape: a sequence ended before {m['max_new']} tokens. "
+                "They are left out of the medians and of the lowest and highest run.",
+                "",
+            ]
+            if invalid
+            else []
+        ),
+        *(
+            [f"Batch size {', '.join(map(str, left_out))} had no run that kept the fixed shape and has no row above or point in the chart.", ""]
+            if left_out
+            else []
+        ),
         "## Method",
         "",
         "- The first step of a batch evaluates all its prompts and yields each sequence's first token. It is reported as prefill and is not part of the decode numbers.",
         "- Every later step is one `llama_decode()` of one token per sequence, then an argmax over each sequence's logits. Step time is both together; the clock stops after the GPU has finished, because fetching the logits waits for it.",
         "- Aggregate decode tok/s is the number of tokens those steps produced divided by their total time. Tok/s per sequence is that divided by the batch size: what one client would see.",
-        "- Speedup is relative to the smallest batch size. `of linear` is the speedup as a share of what scaling in proportion to batch size would give.",
+        "- Speedup is relative to the smallest batch size in the table. `of linear` is the speedup as a share of what scaling in proportion to batch size would give.",
         "- The dashed line in the chart is that proportional scaling.",
         "- Nothing is detokenized or streamed and there is no HTTP in the path, so these are engine numbers, not server numbers.",
         "",
@@ -288,6 +316,11 @@ def main() -> int:
         meta["battery_end"] = battery_percent()
 
     rows = summarize(records)
+    if not rows:
+        raw["status"] = "failed: no batch size had a run that kept the fixed shape"
+        write_json(targets[1], raw)
+        print(f"{raw['status']}; the raw records are in {targets[1]}", file=sys.stderr)
+        return 1
     raw.update(status="complete", summary=rows)
     write_json(targets[1], raw)
     targets[0].write_text(report_markdown(f"Batch-size sweep: {out}", meta, rows, records, chart_name))

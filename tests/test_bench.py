@@ -1206,3 +1206,61 @@ def test_a_complete_sweep_says_so(monkeypatch, tmp_path):
     result = json.loads((tmp_path / "toy.json").read_text())
     assert (result["status"], len(result["runs"]), len(result["summary"])) == ("complete", 4, 2)
     assert result["meta"]["battery_end"] == 80
+
+
+def test_sweep_medians_leave_out_runs_that_lost_their_fixed_shape():
+    # batch size 4: a sequence ended early in the second run, which is also its fastest: it decoded fewer tokens
+    rounds = [(30, 100, True), (37, 300, False), (32, 113, True)]
+    records = [
+        {**sweep_record(b, v, r), "valid": valid or b == 1} for r, (one, four, valid) in enumerate(rounds, 1) for b, v in ((1, one), (4, four))
+    ]
+    one, four = batch_sweep.summarize(records)
+    assert (one["runs"], one["valid_runs"], one["tok_s"]) == (3, 3, 32)
+    assert (four["runs"], four["valid_runs"]) == (3, 2)
+    assert (four["tok_s"], four["tok_s_min"], four["tok_s_max"]) == (106.5, 100, 113)  # not 113, 100 and 300
+    assert four["step_ms"] == pytest.approx((40 + 1000 * 4 / 113) / 2)
+    assert four["prefill_tok_s"] == pytest.approx(512)
+    assert four["speedup"] == pytest.approx(106.5 / 32)
+
+    meta = dict(
+        note="", date="d", model="m", n_ctx=4096, n_ctx_seq=256, n_seq_max=16, kv_unified=False, flash_attn=True,
+        n_batch=512, platform="p", python="3", power="AC", battery_start=None, battery_end=None, commit="c",
+        batch_sizes=[1, 4], prompt_tokens=64, max_new=128, runs=3, warmup_tokens=8,
+    )  # fmt: skip
+    report = batch_sweep.report_markdown("T", meta, [one, four], records, "t.svg")
+    assert "## Results (median of the valid runs, of 3 per batch size)" in report
+    assert "1 of 6 runs did not keep the fixed shape" in report and "left out of the medians" in report
+    assert "median of the valid runs, of 3 per batch size" in batch_sweep.chart_svg(meta, [one, four])
+    assert "| 4 | 106.5 | 100.0 | 113.0 |" in report
+
+
+def test_sweep_leaves_out_a_batch_size_with_no_valid_run_and_says_so():
+    records = [{**sweep_record(b, v, r), "valid": b != 2} for r in (1, 2) for b, v in ((1, 30), (2, 55), (4, 100))]
+    rows = batch_sweep.summarize(records)
+    assert [row["batch_size"] for row in rows] == [1, 4]
+    assert batch_sweep.summarize([{**sweep_record(1, 30), "valid": False}]) == []
+    # with the smallest size gone, speedup is relative to the next
+    rows = batch_sweep.summarize([{**r, "valid": r["batch_size"] != 1} for r in records])
+    assert [(row["batch_size"], row["speedup"]) for row in rows] == [(2, 1.0), (4, pytest.approx(100 / 55))]
+
+    meta = dict(
+        note="", date="d", model="m", n_ctx=4096, n_ctx_seq=256, n_seq_max=16, kv_unified=False, flash_attn=True,
+        n_batch=512, platform="p", python="3", power="AC", battery_start=None, battery_end=None, commit="c",
+        batch_sizes=[1, 2, 4], prompt_tokens=64, max_new=128, runs=2, warmup_tokens=8,
+    )  # fmt: skip
+    report = batch_sweep.report_markdown("T", meta, batch_sweep.summarize(records), records, "t.svg")
+    assert "Batch size 2 had no run that kept the fixed shape and has no row above or point in the chart." in report
+    assert "median of 2 runs" in report  # every size that has a row kept all its runs
+    assert "| 2 | 55.0 |" not in report.split("## Runs")[0]
+
+
+def test_a_sweep_in_which_no_batch_size_keeps_its_shape_fails_with_the_records_on_disk(monkeypatch, tmp_path, capsys):
+    def shapeless(llm, prompts, max_new, size):
+        return {k: v for k, v in sweep_record(size, 30.0).items() if k != "round"} | {"valid": False}
+
+    monkeypatch.setattr(batch_sweep, "measure", shapeless)
+    assert sweep_main(monkeypatch, tmp_path, "--batch-sizes", "1", "2", "--runs", "2") == 1
+    assert "no batch size had a run that kept the fixed shape" in capsys.readouterr().err
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert result["status"].startswith("failed: no batch size") and len(result["runs"]) == 4
+    assert not (tmp_path / "toy.md").exists()
