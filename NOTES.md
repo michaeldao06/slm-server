@@ -601,3 +601,48 @@ In Phi-4-mini's vocabulary (vocab-only load) 266 of 200,064 pieces are longer th
 ## 2026-12-16 — Decision: Phase 5 gate closed
 
 Gate closed (Michael, 2026-12-16): continuous's 1.0% lower throughput than static (36.7 vs 37.1 tok/s) is accepted as equal, given short-request p99 of 17.09 vs 36.65 s.
+
+## 2026-12-19 — Phase 5.5 (chunked prefill): predictions, written before any engine code or measurement
+
+Unattended overnight run on Michael's brief (00:15): chunked prefill in the continuous engine, `SLM_PREFILL_CHUNK` prompt tokens of joiners per step next to one token of every running request, benchmarked at chunk 0, 128, 256 and 512 on baseline_mix with 8 and 16 clients. Michael gave no prediction of his own. The gate he suggests is "long requests faster than Phase 5 continuous, with TTFT p50 and short p99 within 10% of Phase 5's".
+
+**Claude's prediction**, on my own account. In one sentence: chunking will not make the long requests faster on this engine, because the work is the same and llama.cpp does not batch it together; it moves waiting from running requests to joining ones.
+
+Why, before the numbers. I read llama.cpp's batch splitting at the pinned version (`llama-batch.cpp`, `split_equal`, which `llama_kv_cache::init_batch` uses whenever sequences have KV streams of their own). A `llama_decode()` holding one token for each of n running sequences and C prompt tokens of a joiner is computed as two passes over the model: one with a single token from each of the n + 1 sequences, then one with the joiner's other C - 1 tokens. So a mixed step costs a decode step plus a prefill pass, the same GPU work Phase 5 does one after the other. A 256-token request needs 255 decode steps either way, and every prompt that arrives during its life is still prefilled on the same GPU during its life. In a closed loop the sum of all latencies is clients x wall time, so with the work unchanged the mean latency is unchanged, and what a running request gains by not standing still it pays back in slower steps.
+
+The numbers come from a replay of the engine loop on paper (not from the model): the 48 requests with their real token counts and Phase 5's opening-burst order, a closed loop, a request admitted at the first step after it arrives, the decode step times by tokens in the pass from `bench/results/phase5.md` (9, 11, 13 and 15 interpolated), and a prompt pass of T tokens behind ctx tokens costing 11 + 1.71 T + 0.000107 T (ctx + T/2) ms (the first two terms from the Phase 4 sweep's prefill column, the third set so that baseline_mix's prompts come out at Phase 5's 551 tok/s). Mixed steps are split into passes the way `split_equal` splits them. Check on what is already measured: at chunk 0 the replay gives 36.8 tok/s, TTFT p50 1.66 s, short p99 17.12 s and a 256-token median of 52.97 s with 8 clients (measured 36.7, 1.68, 17.09, 53.07), and 58.7, 3.03, 29.56 and 56.22 with 16 (measured 58.4, 3.13, 29.65, 56.57). It only matched TTFT after I made requests sent at the same moment arrive shortest prompt first, which is what every Phase 5 run shows (the API tokenizes before it queues).
+
+| clients | chunk | tok/s | TTFT p50 (s) | short requests: latency p99 (s) | 256-token requests: latency p50 (s) |
+|---|---|---:|---:|---:|---:|
+| 8 | 0, re-measured | 36.7 | 1.7 | 17.1 | 53.0 |
+| 8 | 128 | 35.4 | 2.0 | 15.5 | 53.7 |
+| 8 | 256 | 36.1 | 1.5 | 19.8 | 53.1 |
+| 8 | 512 | 36.4 | 1.4 | 19.6 | 53.2 |
+| 16 | 0, re-measured | 58.5 | 3.1 | 29.6 | 56.4 |
+| 16 | 128 | 55.9 | 4.6 | 43.9 | 58.2 |
+| 16 | 256 | 57.9 | 3.0 | 38.6 | 55.2 |
+| 16 | 512 | 59.1 | 3.1 | 35.8 | 54.2 |
+
+What I am claiming, so that the scorecard can say right or wrong:
+
+1. Chunk 0 reproduces Phase 5 within 2% on throughput at both client counts (it is the same code path).
+2. The 256-token requests' median stays within 4% of chunk 0 at every chunk size and both client counts. The suggested gate's first clause therefore fails, or passes by a margin too small to mean anything: no chunk size makes them 10% faster.
+3. Throughput is never more than 1% above chunk 0 and falls as the chunk shrinks: about 1% lower at 512, 2% at 256, 4 to 5% at 128. Smaller chunks mean more passes, each with its fixed cost, and more steps in which a slot holds a request that is not decoding yet.
+4. Short-request p99 gets worse with 16 clients at every chunk size, by 20 to 50%, worst at 128. It is set by the opening burst: the burst's prompts are now prefilled with a decode pass riding on every chunk, so the last two short requests of the burst (1,600-token prompts) get their first token at 29 to 37 s instead of 23.6 and 26.5 s. With 8 clients it lands within about 15% either side of 17.1 s, and which side depends on one request (see the caveat).
+5. TTFT p50 is within 15% of chunk 0 at 256 and 512 and clearly worse at 128 (about +20% with 8 clients, +50% with 16). Mean TTFT, a steadier number, rises at every chunk size: with 8 clients from 2.5 s to 2.6 (512), 2.8 (256) and 3.8 s (128); with 16 from 5.3 s to 5.4, 6.0 and 8.0 s.
+6. Latency p99 over all requests rises (65 s to 67 to 71 s with 8 clients, 79 s to 81 to 85 s with 16): the last long request of the burst gets its first token later.
+
+How sure. Throughput and the 256-token median: fairly, because they follow from work being conserved; if the step with two passes costs 15 ms more than its parts, or a prompt pass has a fixed cost of 36 ms rather than 11, throughput at 128 drops to 34.5 (8 clients) and 54 (16) and nothing else changes sign. TTFT p50 and short p99 with 8 clients: not very. With 48 requests the p99 of 15 short requests is the slowest one, and TTFT p50 sits in a gap of the distribution (Phase 5: 24 requests at or under 1.35 s, 24 at or over 2.02 s), so one request changing places moves either by 0.5 s or more. The direction at 16 clients I do trust.
+
+What would prove the model wrong: the 256-token median more than 4% below chunk 0 at any chunk size (the two passes would have to cost less together than apart), or throughput above chunk 0 by more than 1%.
+
+What would make chunking pay, untested and not part of tonight's brief: one pass for decode and prompt tokens together. With the shared KV buffer (`kv_unified`) llama.cpp uses `split_simple`, which takes the tokens of a `llama_decode()` in order into one pass. The 7 decode tokens of a mixed step with 8 clients would then ride on a 256-token pass instead of costing a 141 ms pass of their own. Phase 5 chose per-sequence streams on a measurement that had no mixed steps in it, and `kv_unified` is still unverified on Phi-4-mini.
+
+Calls made without asking, which the prediction depends on:
+
+- The chunk is a budget per step for all joiners together, given out first come, first served: the oldest joiner takes what it needs, the next gets what is left.
+- A request is admitted only in a step that still has budget for at least one of its prompt tokens. Otherwise it would hold a slot, a KV reservation and a seq id while getting nothing, and an unfed seq id between fed ones splits the decode pass (2.8 times the step time at 16, `bench/results/kv_layout.md`). So every request that holds a slot is in every step's `llama_decode()`, and "admitted" still means "its prefill has started".
+- Chunks apply even when nothing is running yet (the opening burst), so that cancellation always takes effect within one step.
+- `static` ignores `SLM_PREFILL_CHUNK`: the brief says static stays unchanged.
+- A step must be one `llama_decode()`, and chunk 512 plus 16 running tokens exceeds the context's `n_batch` of 512. With a chunk the context is created with `n_batch` = chunk + `SLM_MAX_SEQS` (`n_ubatch` stays 512); with chunk 0 nothing about the context changes.
+- The paper model stays in my scratch directory, as Phase 5's did; this entry describes it.
