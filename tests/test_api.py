@@ -486,3 +486,68 @@ async def test_other_engine_errors_in_count_tokens_stay_500():
         resp = await chat(client)
     assert resp.status_code == 500
     assert resp.json()["error"]["type"] == "server_error"
+
+
+class FailingEngine(MockEngine):
+    """Raises after `fail_after` tokens in each of its first `failures` generations."""
+
+    def __init__(self, fail_after: int = 3, failures: int = 1, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.fail_after = fail_after
+        self.failures = failures
+        self.started = 0
+
+    def _pieces(self):
+        failing = self.started < self.failures
+        self.started += 1
+        for i, piece in enumerate(super()._pieces()):
+            if failing and i == self.fail_after:
+                raise RuntimeError("Metal command buffer failed")
+            yield piece
+
+
+async def assert_engine_serves_again(client, expected_text="w0 w1 w2 w3 w4 w5 w6 w7"):
+    """The engine lock was released: a request that needs the engine completes."""
+    resp = await asyncio.wait_for(chat(client), timeout=2)
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == expected_text
+    metrics = (await client.get("/metrics")).json()
+    assert (metrics["requests_active"], metrics["queue_depth"], metrics["requests_cancelled"]) == (0, 0, 0)
+
+
+async def test_engine_failing_mid_generation_is_500_and_releases_the_lock():
+    app = create_app(Config(engine="mock"), FailingEngine(reply_tokens=8))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        resp = await chat(client)
+        assert resp.status_code == 500
+        assert resp.json() == {
+            "error": {"message": "Internal server error.", "type": "server_error", "param": None, "code": None}
+        }
+        await assert_engine_serves_again(client)
+
+
+async def test_engine_failing_mid_stream_ends_with_an_error_chunk_and_releases_the_lock():
+    app = create_app(Config(engine="mock"), FailingEngine(reply_tokens=8))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        resp = await chat(client, stream=True)
+        assert resp.status_code == 200  # the status line was sent before the engine failed
+        events = resp.text.split("\n\n")
+        assert events[-1] == "" and all(e.startswith("data: ") for e in events[:-1])
+        chunks = [json.loads(e[len("data: "):]) for e in events[:-1]]
+
+        assert chunks[-1] == {
+            "error": {"message": "Internal server error.", "type": "server_error", "param": None, "code": None}
+        }
+        assert streamed_text(chunks[:-1]) == "w0 w1 w2"
+        assert all(c["choices"][0]["finish_reason"] is None for c in chunks[:-1])
+        await assert_engine_serves_again(client)
+
+
+async def test_engine_failing_every_time_does_not_wedge_the_queue():
+    app = create_app(Config(engine="mock"), FailingEngine(reply_tokens=8, failures=3))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        responses = await asyncio.wait_for(
+            asyncio.gather(chat(client), chat(client, stream=True), chat(client)), timeout=5
+        )
+        assert [r.status_code for r in responses] == [500, 200, 500]
+        await assert_engine_serves_again(client)
