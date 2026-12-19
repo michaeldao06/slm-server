@@ -51,7 +51,7 @@ REPO = Path(__file__).resolve().parent.parent
 SCENARIOS = {8: "baseline_mix.json", 16: "baseline_mix_c16.json"}
 BASE_URL = "http://127.0.0.1:8000"
 BUSY = re.compile(r"pytest|uvicorn|python\S* -m server")
-GPU_IDLE_PERCENT = 5
+GPU_IDLE_PERCENT = 10  # the idle desktop read 0 to 5 while this was written
 
 
 def stop(message: str) -> None:
