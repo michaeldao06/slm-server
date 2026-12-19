@@ -724,7 +724,7 @@ The first run of the check died at chunk 16 with 16 slots: `llama_decode returne
 - This is a finding about the server, not about tonight's change: with 16 slots (10.4 GiB) on this 18 GiB machine, another Metal process can make a decode step fail, and a failed step fails every request in it. I did not look for the cause (memory or command-buffer contention) and did not see it with 8 slots.
 - For the benchmarks it means the brief's rule matters for more than timing: a `pytest` from a worktree during a 16-client run could produce errors, not only noise. The runner checks before the server starts and before each of the three runs, keeps watching during a run, and a result with errors or with such a process seen is measured again under a new name.
 
-## Phase 5.5, step 4: a control before the write-up (prediction, written 03:20 before measuring it)
+## Phase 5.5, step 4: a control before the write-up (prediction, written 03:10 before measuring it)
 
 The ten results are in (0 errors, each committed by the driver). Before writing them up, one thing does not reproduce Phase 5: at chunk 0 every latency matches Phase 5's file to 0.5% and throughput to 0.3%, but TTFT p50 is 1.26 s against 1.68 s at 8 clients and 3.65 s against 3.13 s at 16.
 
