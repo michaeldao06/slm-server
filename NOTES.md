@@ -723,3 +723,15 @@ The first run of the check died at chunk 16 with 16 slots: `llama_decode returne
 
 - This is a finding about the server, not about tonight's change: with 16 slots (10.4 GiB) on this 18 GiB machine, another Metal process can make a decode step fail, and a failed step fails every request in it. I did not look for the cause (memory or command-buffer contention) and did not see it with 8 slots.
 - For the benchmarks it means the brief's rule matters for more than timing: a `pytest` from a worktree during a 16-client run could produce errors, not only noise. The runner checks before the server starts and before each of the three runs, keeps watching during a run, and a result with errors or with such a process seen is measured again under a new name.
+
+## Phase 5.5, step 4: a control before the write-up (prediction, written 03:20 before measuring it)
+
+The ten results are in (0 errors, each committed by the driver). Before writing them up, one thing does not reproduce Phase 5: at chunk 0 every latency matches Phase 5's file to 0.5% and throughput to 0.3%, but TTFT p50 is 1.26 s against 1.68 s at 8 clients and 3.65 s against 3.13 s at 16.
+
+What I see in the per-request records: the first 8 (or 16) requests start within a millisecond of each other, the engine admits them in the order they reach it, and each waits for the prefills ahead of it. In Phase 5's file that order is shortest prompt first (63 tokens, then the four ~540s, then the three ~1,600s). In all six chunk-0 runs tonight requests 0 and 1 (542 and 1,608 tokens) go first, then the rest by size. With 48 requests a run, the order of that first wave moves the median.
+
+Two candidate causes, which the data so far cannot separate: my runner (`bench/chunked_prefill.py` calls loadgen's `run_once` from its own process: no connection limit, a pause before each run, a watcher thread), or something about tonight's session or code that shifts a millisecond-level race between connection setup and tokenizing.
+
+Control: the same server settings as `chunked_c8_chunk0`, measured with Phase 5's harness, `python -m bench.loadgen bench/scenarios/baseline_mix.json --runs 3`, into `chunked_c8_chunk0_loadgen`.
+
+My prediction (Claude's): throughput 36.7 to 36.9 tok/s and the 256-token median 52.9 to 53.1 s either way. On the order I am not confident: 60% that the CLI shows Phase 5's shortest-first order again (TTFT p50 near 1.68 s), which would make the runner the cause; 40% that it shows tonight's order (near 1.25 s).
