@@ -21,6 +21,7 @@ from contextlib import aclosing, asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from jinja2 import TemplateError
 
 from .config import Config
 from .engine import BatchedEngine, EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
@@ -280,7 +281,13 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
         request_id = f"chatcmpl-{uuid.uuid4().hex}"
         metrics.requests_total += 1
         messages = [m.model_dump() for m in req.messages]
-        prompt_tokens = await asyncio.to_thread(engine.count_tokens, messages)
+        try:
+            prompt_tokens = await asyncio.to_thread(engine.count_tokens, messages)
+        except (ValueError, TemplateError) as exc:
+            # The chat template refuses these messages (a role order it does
+            # not allow, a system message it cannot place): the client's doing.
+            log.warning("%s chat template rejected the messages: %s", request_id, exc)
+            raise APIError(400, f"The model's chat template rejected the messages: {exc}", param="messages") from exc
         params = gen_params(req, prompt_tokens)
         if req.stream:
             include_usage = req.stream_options is not None and req.stream_options.include_usage

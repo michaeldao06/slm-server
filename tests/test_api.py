@@ -3,6 +3,7 @@ import json
 import time
 
 import httpx
+import jinja2
 import pytest
 
 from server import api
@@ -425,3 +426,63 @@ async def test_engine_lock_is_released_when_generation_cannot_start(monkeypatch,
             assert second.json()["choices"][0]["message"]["content"] == "w0 w1 w2"
         metrics = (await client.get("/metrics")).json()
         assert (metrics["requests_active"], metrics["queue_depth"]) == (0, 0)
+
+
+class RejectingEngine(MockEngine):
+    """An engine whose chat template refuses the messages."""
+
+    def __init__(self, exc: Exception) -> None:
+        super().__init__()
+        self._exc = exc
+
+    def count_tokens(self, messages):
+        raise self._exc
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ValueError("Conversation roles must alternate user/assistant/user/assistant/..."),
+        jinja2.TemplateError("template failed"),
+        jinja2.UndefinedError("'tools' is undefined"),
+    ],
+    ids=["raise_exception", "TemplateError", "UndefinedError"],
+)
+async def test_chat_template_rejection_is_400(exc, stream):
+    app = create_app(Config(engine="mock"), RejectingEngine(exc))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        resp = await chat(client, stream=stream)
+    assert_error(resp, param="messages")
+    assert str(exc) in resp.json()["error"]["message"]
+
+
+async def test_real_chat_template_rejection_is_400():
+    """The exception llama-cpp-python's formatter raises for a template's raise_exception()."""
+    chat_format = pytest.importorskip("llama_cpp.llama_chat_format")
+    formatter = chat_format.Jinja2ChatFormatter(
+        template="{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}x",
+        eos_token="",
+        bos_token="",
+    )
+
+    class TemplateEngine(MockEngine):
+        def count_tokens(self, messages):
+            formatter(messages=messages)
+            return super().count_tokens(messages)
+
+    async with client_for(create_app(Config(engine="mock"), TemplateEngine())) as client:
+        resp = await chat(client)  # MESSAGES opens with a system message
+        assert_error(resp, param="messages")
+        assert "System role not supported" in resp.json()["error"]["message"]
+
+        ok = await client.post("/v1/chat/completions", json={"messages": MESSAGES[1:]})
+        assert ok.status_code == 200
+
+
+async def test_other_engine_errors_in_count_tokens_stay_500():
+    app = create_app(Config(engine="mock"), RejectingEngine(RuntimeError("model is gone")))
+    async with client_for(app, raise_app_exceptions=False) as client:
+        resp = await chat(client)
+    assert resp.status_code == 500
+    assert resp.json()["error"]["type"] == "server_error"
