@@ -278,6 +278,14 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
                 "The 'stream_options' parameter is only allowed when 'stream' is enabled.",
                 param="stream_options",
             )
+        if (unsupported := req.unsupported_parameter()) is not None:
+            raise APIError(
+                400,
+                f"Unsupported parameter: '{unsupported}' is not supported by this server. "
+                "Remove it or leave it at its default.",
+                param=unsupported,
+                code="unsupported_parameter",
+            )
         received = time.monotonic()
         request_id = f"chatcmpl-{uuid.uuid4().hex}"
         metrics.requests_total += 1

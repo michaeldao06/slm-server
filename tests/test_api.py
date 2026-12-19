@@ -575,3 +575,67 @@ async def test_metrics_config_follows_new_config_fields():
     async with client_for(create_app(LaterConfig(engine="mock"), MockEngine())) as client:
         server = (await client.get("/metrics")).json()["server"]
     assert server["config"]["prefix_cache_mb"] == 512
+
+
+TOOL = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}
+
+
+@pytest.mark.parametrize(
+    "extra, param",
+    [
+        ({"tools": [TOOL]}, "tools"),
+        ({"response_format": {"type": "json_object"}}, "response_format"),
+        ({"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {}}}}, "response_format"),
+        ({"logit_bias": {"50256": -100}}, "logit_bias"),
+        ({"frequency_penalty": 0.5}, "frequency_penalty"),
+        ({"frequency_penalty": -0.5}, "frequency_penalty"),
+        ({"presence_penalty": 1}, "presence_penalty"),
+        ({"presence_penalty": -2}, "presence_penalty"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_parameters_that_would_change_the_output_are_rejected(client, extra, param, stream):
+    resp = await chat(client, stream=stream, **extra)
+    assert_error(resp, param=param, code="unsupported_parameter")
+    assert param in resp.json()["error"]["message"]
+
+    metrics = (await client.get("/metrics")).json()
+    assert (metrics["requests_total"], metrics["tokens_generated_total"]) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"tools": None},
+        {"tools": []},
+        {"response_format": None},
+        {"response_format": {"type": "text"}},
+        {"logit_bias": None},
+        {"logit_bias": {}},
+        {"frequency_penalty": None},
+        {"frequency_penalty": 0},
+        {"frequency_penalty": 0.0},
+        {"presence_penalty": None},
+        {"presence_penalty": 0},
+        {"presence_penalty": 0.0},
+        {"tools": None, "response_format": {"type": "text"}, "logit_bias": {}, "frequency_penalty": 0, "presence_penalty": 0},
+    ],
+)
+async def test_those_parameters_at_their_defaults_are_accepted(client, extra):
+    resp = await chat(client, **extra)
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "w0 w1 w2 w3 w4 w5 w6 w7"
+
+
+@pytest.mark.parametrize(
+    "extra, param",
+    [
+        ({"frequency_penalty": "lots"}, "frequency_penalty"),
+        ({"tools": "lookup"}, "tools"),
+        ({"logit_bias": [1, 2]}, "logit_bias"),
+    ],
+)
+async def test_unsupported_parameters_of_the_wrong_type_are_still_400(client, extra, param):
+    resp = await chat(client, **extra)
+    assert resp.status_code == 400
+    assert resp.json()["error"]["param"] == param
