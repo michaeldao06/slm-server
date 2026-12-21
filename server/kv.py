@@ -221,7 +221,7 @@ class KVBudget:
 
     def _hit_limit(self, seq) -> int:
         """The most blocks a hit may cover: one prompt token is always left to decode, for its logits."""
-        return max(seq.prompt_tokens - 1, 0) // self.cache.block_tokens
+        return (seq.prompt_tokens - 1) // self.cache.block_tokens
 
     def _set(self, seq) -> None:
         charge = self.charge_for(seq)

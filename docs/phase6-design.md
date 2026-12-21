@@ -253,3 +253,31 @@ The reviewer's general point under 4 stands in part: the seeded workloads check 
 What it tried and could not break: token-exact cells for every running sequence and entry under cancels, early finishes, lost sequences (cells cleared, cut or untouched), lost contexts, reply keys always, never or cut off, id reuse, empty and block-boundary prompts, static mode, chunked prefill and a bounded queue; pins, holders, children and the entry rule recounted; `used` and `cached` recounted and never negative; no stuck step; the plain scheduler without a cache against the Phase 5 code (2,000 seeds, identical plans and books).
 
 After the fixes I ran its fuzzers again, with `move` added to its model of the context and the seq-id limit checked after every operation: 1,600 scheduler runs and 3,000 cache runs, no failure and no id too many; its three demonstrations no longer reproduce. Its scripts were scratch files and are not in the repository.
+
+## Mutation tests
+
+A mutant is one change to `server/prefix_cache.py`, `server/kv.py` or `server/scheduler.py`, made in a copy of the tree outside the repository. The three pure test files (`tests/test_prefix_cache.py`, `tests/test_kv.py`, `tests/test_scheduler.py`) are run against it and stop at the first failure. A mutant is caught if a test fails or if the run has not ended after 30 s, which is a loop that no longer terminates. Two sets, both run on the code as committed:
+
+- **80 written by hand**, bugs of the kind one would really write: a key that does not cover the blocks before it, a lookup that ignores the limit or goes on after a miss, the wrong source for a share, an entry kept or dropped against the rule, eviction from the wrong end or in the wrong order, streams counted like the shared buffer and the other way round, a hit that covers the whole prompt, a block published a token early or late, a reservation never given back, a lost sequence retained, each of the reviewer's findings put back, the queue bound off by one. All 80 are caught.
+- **627 made mechanically** from the syntax tree: every comparison, `and`/`or`, arithmetic operator, constant, `not`, condition and loop changed one at a time, and every statement deleted.
+
+| file | mutants | fail a test | hang | pass |
+|---|---|---|---|---|
+| `server/prefix_cache.py` | 272 | 269 | 1 | 2 |
+| `server/kv.py` | 126 | 126 | 0 | 0 |
+| `server/scheduler.py` | 229 | 203 | 14 | 12 |
+
+The scheduler's run was started a few minutes before the last change to `kv.py` and before two tests were added; `scheduler.py` itself has not changed since.
+
+The 14 that pass change nothing a caller can see:
+
+- 13 are flags of a dataclass: `init=False` on each of `Seq`'s ten progress fields (the mutant lets a caller pass them to the constructor), `eq=False` on `Seq` and on `Block` (the code compares them by identity anyway), `frozen=True` on `StepResult`.
+- 1 is the default of `Block.stamp`, which is never read: a block is stamped when a sequence lets go of it, and only blocks that entries hold are ever ranked.
+
+What the earlier rounds changed, before these numbers:
+
+- Tests for what survived: arguments at their smallest (blocks of one token, one seq id, one byte per token) and the default block size; a lookup that has to stop at the first key that is missing; the books' peak at an admission; eviction that stops when the total is exactly the capacity; the step in which a block is published when its key is known early; prompts of one token and of none; `cached_tokens` of a sequence that was never admitted; an entry ranked by its own blocks and not by the ones it shares. The per-step check of the seeded workloads now also requires every sequence to have published as far as it can.
+- Code that a survivor showed did nothing, removed: the flag that stopped a sequence publishing for good after a duplicate block (no test could tell it from trying again, and trying again is less code and keeps more; it is what the code does now, and a test pins it); the default of `retain` in `KVBudget.release`, which no caller used; a `del` before a block was forgotten anyway; a clamp in the hit limit that the lookup repeats.
+
+One flaw in the harness itself, found on the way. Python's bytecode cache goes by a file's size and its modification time in whole seconds, so a mutant of the same size as the one before it, written within the same second, was run from the earlier mutant's bytecode and got its verdict. A real survivor (a block published a token early) looked caught because of it. The numbers above are from runs with the cache off (`python -B`); the earlier ones were thrown away. The scripts were scratch files and are not in the repository.
+

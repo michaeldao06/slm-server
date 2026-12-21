@@ -463,6 +463,18 @@ def test_submit_rejects_what_the_cache_could_not_account_for():
     assert (a.cached_tokens, plain.budget.cached, [r.cache for r in trace]) == (0, 0, [(), (), ()])
 
 
+@both_layouts
+def test_a_prompt_of_one_token_or_none_starts_from_nothing(layout):
+    sched = Scheduler(1, KVBudget(40, cache=PrefixCache(1, layout)))  # blocks of one token
+    hits = []
+    for name, prompt in (("a", [7]), ("b", [7]), ("c", []), ("d", [7, 8]), ("e", [7, 8])):
+        seq = sched.submit(Seq(name, len(prompt), 2, block_hashes(prompt, 1)))
+        sched.run()
+        hits.append(seq.cached_tokens)
+    assert hits == [0, 0, 0, 1, 1]  # the last token of a prompt is always decoded
+    assert (sched.budget.cache.hits, sched.budget.cache.misses) == (2, 0)
+
+
 # --- seeded random workloads against a stand-in for llama.cpp's memory ---
 
 
