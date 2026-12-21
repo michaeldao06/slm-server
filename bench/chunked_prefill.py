@@ -239,20 +239,22 @@ def load(name: str) -> dict:
     return numbers
 
 
-def chart_svg(title: str, subtitle: str, groups: list[tuple[str, dict[str, dict]]]) -> str:
+def chart_svg(title: str, subtitle: str, groups: list[tuple[str, dict[str, dict]]], columns: list[tuple] | None = None) -> str:
     """Small multiples: a column of horizontal bars per metric, a block per group, a row per chunk size.
     One hue: the rows are named at the left and every bar carries its value, and from the second row
-    of a block on its difference from the block's first row. A metric keeps one scale down the blocks."""
+    of a block on its difference from the block's first row. A metric keeps one scale down the blocks.
+    `columns` are the metrics in the form of CHART's entries; CHART itself if none are given."""
+    columns = columns or CHART
     text, secondary, grid, series = "#191919", "#666666", "#e3e3e3", "#257de0"
     label_w, col_w, bar_max, band, thick, r = 160, 212, 104, 24, 14, 4
     rows_n = max(len(results) for _, results in groups)
-    width = 16 + label_w + col_w * len(CHART) + 8
+    width = 16 + label_w + col_w * len(columns) + 8
     head = 100
     block_h = 24 + band * rows_n + 16
     height = head + block_h * len(groups) + 4
-    tops = [max(numbers[key] for _, results in groups for numbers in results.values()) for _, _, key, _ in CHART]
+    tops = [max(numbers[key] for _, results in groups for numbers in results.values()) for _, _, key, _ in columns]
     body = []
-    for c, (header, note, _, _) in enumerate(CHART):
+    for c, (header, note, _, _) in enumerate(columns):
         x0 = 16 + label_w + col_w * c
         body += [
             f'<text x="{x0}" y="72" font-size="12" font-weight="600" fill="{text}">{escape(header)}</text>',
@@ -265,7 +267,7 @@ def chart_svg(title: str, subtitle: str, groups: list[tuple[str, dict[str, dict]
         body.append(f'<text x="16" y="{y_block + 12}" font-size="12" font-weight="600" fill="{text}">{escape(label)}</text>')
         for s, name in enumerate(results):
             body.append(f'<text x="28" y="{y_rows + band * s + band / 2 + 4}" font-size="12" fill="{text}">{escape(name)}</text>')
-        for c, (_, _, key, value_fmt) in enumerate(CHART):
+        for c, (_, _, key, value_fmt) in enumerate(columns):
             x0 = 16 + label_w + col_w * c
             body.append(f'<line x1="{x0}" y1="{y_rows - 2}" x2="{x0}" y2="{bottom}" stroke="{grid}" stroke-width="1"/>')
             first = next(iter(results.values()))[key]

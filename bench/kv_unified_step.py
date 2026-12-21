@@ -258,11 +258,12 @@ def report_markdown(title: str, meta: dict, results: list[dict], note: str) -> s
     header = ["N", "layout", "chunk", "tokens in the step", "plain step (ms)", "chunk alone (ms)"]
     header += ["apart: chunk + plain step (ms)", "together (ms)", "together - chunk alone (ms)", "in plain steps"]
     lines += [stats.markdown_table(header, rows), "", "## Passes per llama_decode(), counted", ""]
-    kinds = [k for k in results[0]["passes"] if k != "unit_asks"]
-    rows = [
-        [str(r["n_seqs"]), r["layout"], str(r["passes"]["unit_asks"]), *(f"{r['passes'][k]:.2f}" for k in kinds)] for r in results
-    ]
-    lines += [stats.markdown_table(["N", "layout", "graph nodes asked for one token", *kinds], rows), "", "## A gap in the seq ids, and closing it", ""]
+    for n_seqs in dict.fromkeys(r["n_seqs"] for r in results):  # a table per N: the chunk sizes depend on it
+        counted = [r for r in results if r["n_seqs"] == n_seqs]
+        kinds = [k for k in counted[0]["passes"] if k != "unit_asks"]
+        rows = [[str(n_seqs), r["layout"], str(r["passes"]["unit_asks"]), *(f"{r['passes'][k]:.2f}" for k in kinds)] for r in counted]
+        lines += [stats.markdown_table(["N", "layout", "graph nodes asked for one token", *kinds], rows), ""]
+    lines += ["## A gap in the seq ids, and closing it", ""]
     rows = []
     for r in results:
         if r["summary"] is None:
@@ -397,11 +398,12 @@ def main() -> int:
         battery_end=battery_percent(),
         runner_notes=notes,
     )
+    if out:  # the numbers first: a mistake in the report must not cost a measurement
+        out.with_suffix(".json").write_text(json.dumps({"meta": meta, "note": args.note, "results": results}, indent=1) + "\n")
     report = report_markdown(args.out or "not saved", meta, results, args.note)
     print(report)
     if out:
         out.with_suffix(".md").write_text(report)
-        out.with_suffix(".json").write_text(json.dumps({"meta": meta, "results": results}, indent=1) + "\n")
         print(f"wrote {out.with_suffix('.md')}, {out.with_suffix('.json')}")
     return 0
 

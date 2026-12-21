@@ -1,9 +1,11 @@
 """bench.kv_unified_step on a model that only records what it is asked."""
 
+from pathlib import Path
+
 import llama_cpp
 import numpy as np
 
-from bench import kv_unified_step
+from bench import chunked_prefill, kv_unified, kv_unified_step
 from bench.kv_unified_step import chunk_sizes, count_passes, counting_asks, report_markdown, summarize, time_moves, time_round
 
 
@@ -104,4 +106,59 @@ def test_the_summary_compares_chunk_by_chunk_and_the_report_shows_all_three_tabl
     assert "| 8 | shared buffer, n_ubatch 512 | 10 | 1.00 | 1.00 | 1.00 | 2.00 |" in report
     assert "| 8 | per-sequence streams | 6 | 120.0 | 100.0 | 0.20 | 111.0 |" in report
     assert report.count("shared buffer, n_ubatch 512") == 1 and "a note" in report
+
+    # With another N the "K-N+1" chunks are other sizes, so its passes are another table.
+    other = {"unit_asks": 10, "one token": 1.0, "plain step": 1.0, "chunk 49 alone": 1.0, "chunk 49 with the running tokens": 1.0}
+    both = report_markdown("toy", meta, [*results, {"n_seqs": 16, "layout": "shared buffer", "summary": None, "passes": other}], "")
+    assert "| N | layout | graph nodes asked for one token | one token | plain step | chunk 49 alone |" in both
+    assert "| 16 | shared buffer | 10 | 1.00 | 1.00 | 1.00 | 1.00 |" in both
     assert kv_unified_step.LAYOUTS == {"per-sequence streams": False, "shared buffer": True}
+
+
+# --- bench.kv_unified: the gate and the pause, read from results ---
+
+
+def test_the_gate_is_three_clauses_against_the_baseline():
+    baseline = {"latency_s_p50_256": 50.0, "throughput_tok_s": 40.0, "latency_s_p99_32": 20.0}
+    passing = kv_unified.gate(baseline, {"latency_s_p50_256": 47.4, "throughput_tok_s": 39.3, "latency_s_p99_32": 21.9})
+    assert [clause for clause, _, _ in passing] == [
+        "256-token median at least 5% faster",
+        "throughput no more than 2% lower",
+        "short p99 no more than 10% worse",
+    ]
+    assert [met for _, _, met in passing] == [True, True, True]
+    assert [round(change, 4) for _, change, _ in passing] == [-0.052, -0.0175, 0.095]
+    failing = kv_unified.gate(baseline, {"latency_s_p50_256": 47.6, "throughput_tok_s": 39.1, "latency_s_p99_32": 22.1})
+    assert [met for _, _, met in failing] == [False, False, False]
+    # faster, more throughput and a better p99 than the baseline is not a failure of any clause
+    better = kv_unified.gate(baseline, {"latency_s_p50_256": 40.0, "throughput_tok_s": 44.0, "latency_s_p99_32": 15.0})
+    assert [met for _, _, met in better] == [True, True, True]
+
+
+def test_the_longest_pause_of_a_run_is_the_idle_line_that_counts_the_runs_requests(monkeypatch, tmp_path):
+    monkeypatch.setattr(kv_unified, "RESULTS_DIR", tmp_path)
+    (tmp_path / "r.server.log").write_text(
+        "# the engine\n"
+        "2026-12-21 10:00:00,000 slm.engine step 1: admitted 1, 0 running, 1 waiting\n"
+        "2026-12-21 10:00:05,000 slm.engine idle after 2 requests: longest pause between two tokens of a request 2950 ms\n"
+        "2026-12-21 10:03:05,000 slm.engine idle after 48 requests: longest pause between two tokens of a request 11873 ms\n"
+        "2026-12-21 10:03:09,000 slm.engine idle after 2 requests: longest pause between two tokens of a request 2940 ms\n"
+        "2026-12-21 10:06:09,000 slm.engine idle after 50 requests: longest pause between two tokens of a request 1034 ms\n"
+    )
+    assert kv_unified.pauses("r", 48) == [11.873, 1.034]  # a warm-up that ran into its run still counts as the run
+
+
+def test_the_engine_line_the_report_reads_is_the_one_the_engine_writes():
+    line = "idle after %d requests: longest pause between two tokens of a request %.0f ms" % (48, 1034.4)
+    assert kv_unified.IDLE.findall(line) == [("48", "1034")]
+    source = (Path(kv_unified.__file__).parent.parent / "server" / "engine.py").read_text()
+    assert '"idle after %d requests: longest pause between two tokens of a request %.0f ms"' in source
+
+
+def test_the_comparison_chart_takes_the_pause_as_a_fifth_column():
+    numbers = {"throughput_tok_s": 36.8, "ttft_s_p50": 1.3, "latency_s_p99_32": 17.3, "latency_s_p50_256": 53.0, "pause_s": 11.8}
+    groups = [("8 clients", {"streams, chunk 0": numbers, "unified, chunk 512": {**numbers, "pause_s": 1.1}})]
+    four = chunked_prefill.chart_svg("t", "s", groups)
+    five = chunked_prefill.chart_svg("t", "s", groups, [*chunked_prefill.CHART, kv_unified.PAUSE_CHART])
+    assert "Longest pause between two tokens" in five and "Longest pause" not in four
+    assert "11.8 s" in five and "1.1 s" in five and "-91%" in five
