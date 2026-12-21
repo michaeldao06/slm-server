@@ -1,0 +1,59 @@
+# bench.kv_unified_step on Phi-4-mini, 2026-12-21 13:50 to 14:05, commit 65c61b9 with a clean tree, on AC power.
+# The run measured everything and then failed while writing its report (a table that assumed the same chunk
+# sizes for every N; fixed in e803c67), so no .md or .json was written. This is its whole output, unedited
+# but for llama.cpp's model-loading lines, which are left out. Each time is a median over 3 rounds of 3 chunks.
+# NOTES.md, 2026-12-21, Phase 6 step 2, reads it.
+13:50:42 waiting: GPU [11, 10, 11]% busy
+13:51:00 N 8, per-sequence streams: quiet, GPU [10, 9, 9]% busy
+13:53:11 N 8, per-sequence streams, chunk 25: alone 71.7 ms, together 207.7 ms, plain step 130.3 ms
+13:53:11 N 8, per-sequence streams, chunk 32: alone 70.7 ms, together 209.8 ms, plain step 130.3 ms
+13:53:11 N 8, per-sequence streams, chunk 121: alone 230.9 ms, together 369.9 ms, plain step 130.3 ms
+13:53:11 N 8, per-sequence streams, chunk 128: alone 230.6 ms, together 369.6 ms, plain step 130.3 ms
+13:53:11 N 8, per-sequence streams, chunk 505: alone 922.5 ms, together 1058.4 ms, plain step 130.3 ms
+13:53:11 N 8, per-sequence streams, chunk 512: alone 917.8 ms, together 1059.2 ms, plain step 130.3 ms
+13:53:30 N 8, per-sequence streams: passes {'unit_asks': 998, 'one token': 1.0, 'plain step': 1.0, 'chunk 25 alone': 1.0, 'chunk 25 with the running tokens': 2.0, 'chunk 32 alone': 1.0, 'chunk 32 with the running tokens': 2.0, 'chunk 121 alone': 1.0, 'chunk 121 with the running tokens': 2.0, 'chunk 128 alone': 1.0, 'chunk 128 with the running tokens': 2.0, 'chunk 505 alone': 1.0, 'chunk 505 with the running tokens': 2.0, 'chunk 512 alone': 1.0, 'chunk 512 with the running tokens': 2.0}
+13:53:33 waiting: GPU [99, 5, 6]% busy
+13:53:51 waiting: GPU [6, 13, 6]% busy
+13:54:10 N 8, shared buffer: quiet, GPU [5, 6, 5]% busy
+13:56:14 N 8, shared buffer, chunk 25: alone 87.0 ms, together 112.5 ms, plain step 129.7 ms
+13:56:14 N 8, shared buffer, chunk 32: alone 71.7 ms, together 182.6 ms, plain step 129.7 ms
+13:56:14 N 8, shared buffer, chunk 121: alone 255.5 ms, together 271.8 ms, plain step 129.7 ms
+13:56:14 N 8, shared buffer, chunk 128: alone 235.6 ms, together 340.4 ms, plain step 129.7 ms
+13:56:14 N 8, shared buffer, chunk 505: alone 960.7 ms, together 974.3 ms, plain step 129.7 ms
+13:56:14 N 8, shared buffer, chunk 512: alone 940.9 ms, together 1044.7 ms, plain step 129.7 ms
+13:56:32 N 8, shared buffer: passes {'unit_asks': 934, 'one token': 1.0, 'plain step': 1.0, 'chunk 25 alone': 1.0, 'chunk 25 with the running tokens': 1.0, 'chunk 32 alone': 1.0, 'chunk 32 with the running tokens': 1.0, 'chunk 121 alone': 1.0, 'chunk 121 with the running tokens': 1.0, 'chunk 128 alone': 1.0, 'chunk 128 with the running tokens': 1.0, 'chunk 505 alone': 1.0, 'chunk 505 with the running tokens': 1.0, 'chunk 512 alone': 1.0, 'chunk 512 with the running tokens': 1.0}
+13:56:52 N 8, shared buffer, n_ubatch 512: passes {'unit_asks': 934, 'one token': 1.0, 'plain step': 1.0, 'chunk 25 alone': 1.0, 'chunk 25 with the running tokens': 1.0, 'chunk 32 alone': 1.0, 'chunk 32 with the running tokens': 1.0, 'chunk 121 alone': 1.0, 'chunk 121 with the running tokens': 1.0, 'chunk 128 alone': 1.0, 'chunk 128 with the running tokens': 1.0, 'chunk 505 alone': 1.0, 'chunk 505 with the running tokens': 1.0, 'chunk 512 alone': 1.0, 'chunk 512 with the running tokens': 2.0}
+13:56:55 N 16, per-sequence streams: quiet, GPU [0, 6, 10]% busy
+14:00:06 N 16, per-sequence streams, chunk 17: alone 74.5 ms, together 171.7 ms, plain step 97.0 ms
+14:00:06 N 16, per-sequence streams, chunk 32: alone 71.2 ms, together 169.3 ms, plain step 97.0 ms
+14:00:06 N 16, per-sequence streams, chunk 113: alone 230.9 ms, together 328.0 ms, plain step 97.0 ms
+14:00:06 N 16, per-sequence streams, chunk 128: alone 230.7 ms, together 330.9 ms, plain step 97.0 ms
+14:00:06 N 16, per-sequence streams, chunk 497: alone 922.4 ms, together 1024.4 ms, plain step 97.0 ms
+14:00:06 N 16, per-sequence streams, chunk 512: alone 923.0 ms, together 1027.4 ms, plain step 97.0 ms
+14:00:38 N 16, per-sequence streams: passes {'unit_asks': 998, 'one token': 1.0, 'plain step': 1.0, 'chunk 17 alone': 1.0, 'chunk 17 with the running tokens': 2.0, 'chunk 32 alone': 1.0, 'chunk 32 with the running tokens': 2.0, 'chunk 113 alone': 1.0, 'chunk 113 with the running tokens': 2.0, 'chunk 128 alone': 1.0, 'chunk 128 with the running tokens': 2.0, 'chunk 497 alone': 1.0, 'chunk 497 with the running tokens': 2.0, 'chunk 512 alone': 1.0, 'chunk 512 with the running tokens': 2.0}
+14:00:41 waiting: GPU [100, 0, 0]% busy
+14:00:59 waiting: GPU [13, 0, 9]% busy
+14:01:17 N 16, shared buffer: quiet, GPU [0, 5, 10]% busy
+14:04:23 N 16, shared buffer, chunk 17: alone 85.2 ms, together 106.7 ms, plain step 98.6 ms
+14:04:23 N 16, shared buffer, chunk 32: alone 75.0 ms, together 186.8 ms, plain step 98.6 ms
+14:04:23 N 16, shared buffer, chunk 113: alone 282.6 ms, together 269.3 ms, plain step 98.6 ms
+14:04:23 N 16, shared buffer, chunk 128: alone 240.0 ms, together 362.6 ms, plain step 98.6 ms
+14:04:23 N 16, shared buffer, chunk 497: alone 982.2 ms, together 975.7 ms, plain step 98.6 ms
+14:04:23 N 16, shared buffer, chunk 512: alone 952.1 ms, together 1076.2 ms, plain step 98.6 ms
+14:04:55 N 16, shared buffer: passes {'unit_asks': 934, 'one token': 1.0, 'plain step': 1.0, 'chunk 17 alone': 1.0, 'chunk 17 with the running tokens': 1.0, 'chunk 32 alone': 1.0, 'chunk 32 with the running tokens': 1.0, 'chunk 113 alone': 1.0, 'chunk 113 with the running tokens': 1.0, 'chunk 128 alone': 1.0, 'chunk 128 with the running tokens': 1.0, 'chunk 497 alone': 1.0, 'chunk 497 with the running tokens': 1.0, 'chunk 512 alone': 1.0, 'chunk 512 with the running tokens': 1.0}
+14:05:27 N 16, shared buffer, n_ubatch 512: passes {'unit_asks': 934, 'one token': 1.0, 'plain step': 1.0, 'chunk 17 alone': 1.0, 'chunk 17 with the running tokens': 1.0, 'chunk 32 alone': 1.0, 'chunk 32 with the running tokens': 1.0, 'chunk 113 alone': 1.0, 'chunk 113 with the running tokens': 1.0, 'chunk 128 alone': 1.0, 'chunk 128 with the running tokens': 1.0, 'chunk 497 alone': 1.0, 'chunk 497 with the running tokens': 1.0, 'chunk 512 alone': 1.0, 'chunk 512 with the running tokens': 2.0}
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/michaeldao/Documents/MyProjects/slm-server/bench/kv_unified_step.py", line 410, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "/Users/michaeldao/Documents/MyProjects/slm-server/bench/kv_unified_step.py", line 400, in main
+    report = report_markdown(args.out or "not saved", meta, results, args.note)
+  File "/Users/michaeldao/Documents/MyProjects/slm-server/bench/kv_unified_step.py", line 263, in report_markdown
+    [str(r["n_seqs"]), r["layout"], str(r["passes"]["unit_asks"]), *(f"{r['passes'][k]:.2f}" for k in kinds)] for r in results
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/michaeldao/Documents/MyProjects/slm-server/bench/kv_unified_step.py", line 263, in <genexpr>
+    [str(r["n_seqs"]), r["layout"], str(r["passes"]["unit_asks"]), *(f"{r['passes'][k]:.2f}" for k in kinds)] for r in results
+                                                                        ~~~~~~~~~~~^^^
+KeyError: 'chunk 25 alone'

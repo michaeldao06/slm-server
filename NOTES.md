@@ -896,3 +896,72 @@ Calls made without asking, which the prediction depends on:
 - "Longest pause between tokens" is the longest time between two consecutive tokens of one request as the engine sends them, over a run's measured requests. The engine does not record that yet (Phase 5.5 read it off the admission lines); step 2 adds it to the engine's log. loadgen is another agent's file and is not touched.
 - The paper model stays in my scratch directory, as before; this entry describes it.
 - The llama.cpp source is not in the repository. I downloaded the 0.3.35 sdist from PyPI into the scratch directory and only read it.
+
+## 2026-12-21 — Phase 6, step 2: the switch, llama.cpp's source, and the timing test
+
+**Built** (8c372d3): `SLM_KV_UNIFIED`, default off. With `SLM_SCHEDULER=continuous` it gives the context llama.cpp's `kv_unified`: one KV buffer of `n_ctx` x `max_seqs` cells instead of a stream of `n_ctx` cells per sequence. The engine still refuses a request over `n_ctx` tokens (4096), which llama.cpp no longer does by itself: under unified its own per-sequence limit is the whole buffer (`n_ctx_seq = n_ctx`, llama-context.cpp:290). Tests: the switch is read from the environment and only the continuous engine uses it; greedy replies on the tiny model match the sequential engine at chunk 0, 4 and 256 with 1, 2 and 4 slots; a request is still limited to `n_ctx`; a chunk plus the running tokens over 512 tokens is one `llama_decode()`. Suite: 396 passed at 8c372d3, 406 at e803c67.
+
+**The source** (llama.cpp as vendored in llama-cpp-python 0.3.35, the installed version; read, not built):
+
+- llama-kv-cache.cpp:709, in `init_batch`: `n_stream == 1 ? balloc.split_simple(n_ubatch) : balloc.split_equal(n_ubatch, true, 0)`. One stream is the unified buffer.
+- `split_simple` (llama-batch.cpp:476) takes the tokens of the `llama_decode()` in the order given, up to `n_ubatch` a pass, whatever sequence each belongs to. So decode tokens and a prompt chunk share a pass, provided they fit in `n_ubatch` together.
+- `split_equal` (llama-batch.cpp:510), used with a stream per sequence, makes passes in which every sequence has the same number of tokens. A chunk of 512 for one sequence and one token for each of 7 others cannot be one such pass: Phase 5.5's two passes.
+- Consequence for the engine: with `n_ubatch` left at 512, a chunk of 512 plus the riders is 519 tokens and would be split into 512 + 7, two passes again. Under unified the engine therefore sets `n_ubatch` = `n_batch` = chunk + slots. Under streams `n_ubatch` stays 512, as before.
+
+**The timing test**, `bench/kv_unified_step.py` (65c61b9; tests in tests/test_kv_unified_bench.py). N sequences with baseline_mix's prompts: N-1 are running, the last joins with the 1,600-token prompt. For each chunk size the joiner's first three chunks are decoded twice, each alone followed by a decode step of the others ("apart"), then each in one `llama_decode()` with one token of every other ("together"). The chunk sizes come in pairs: K-N+1, which makes the whole step K tokens, and K, which makes it K+N-1. Passes are counted, not inferred from the timing: llama.cpp asks the `cb_eval` callback once per graph node per pass, so asks for a `llama_decode()` divided by asks for a one-token decode is its number of passes. The script sets the callback by wrapping `llama_context_default_params` for the contexts it creates; the server is not touched.
+
+Status of the result. The first run on Phi-4-mini (13:50 to 14:05, AC, clean tree at 65c61b9, GPU 0 to 10% busy before each context) measured everything and then crashed while writing its report: the passes table assumed the same chunk sizes for every N. Its output is kept as bench/results/kv_unified_step_run1.log; the per-round times and the move measurement were lost. The bug is fixed in e803c67 (and the script now saves the numbers before rendering anything). The second run stopped at 14:22 without measuring: the laptop was on battery (`pmset`: "Now drawing from 'Battery Power'", 100%). It waits for AC; see the end of this entry.
+
+Passes per `llama_decode()`, counted, from the first run (identical for N = 8 and 16, and for every chunk size except as noted):
+
+| layout | one token | decode step | chunk alone | chunk with the running tokens |
+|---|---:|---:|---:|---:|
+| a stream per sequence | 1 | 1 | 1 | **2** |
+| shared buffer, `n_ubatch` = chunk + slots (what the engine sets) | 1 | 1 | 1 | **1** |
+| shared buffer, `n_ubatch` 512 | 1 | 1 | 1 | 1, and 2 for chunk 512, where the step is over 512 tokens |
+
+Times from the first run, ms, each a median of 9 (3 rounds of 3 chunks). "extra" is together minus alone, from the two medians:
+
+| N | chunk | step tokens | streams: alone | together | extra | shared: alone | together | extra |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 25 | 32 | 71.7 | 207.7 | +136 | 87.0 | 112.5 | +26 |
+| 8 | 32 | 39 | 70.7 | 209.8 | +139 | 71.7 | 182.6 | +111 |
+| 8 | 121 | 128 | 230.9 | 369.9 | +139 | 255.5 | 271.8 | +16 |
+| 8 | 128 | 135 | 230.6 | 369.6 | +139 | 235.6 | 340.4 | +105 |
+| 8 | 505 | 512 | 922.5 | 1058.4 | +136 | 960.7 | 974.3 | +14 |
+| 8 | 512 | 519 | 917.8 | 1059.2 | +141 | 940.9 | 1044.7 | +104 |
+| 16 | 17 | 32 | 74.5 | 171.7 | +97 | 85.2 | 106.7 | +22 |
+| 16 | 32 | 47 | 71.2 | 169.3 | +98 | 75.0 | 186.8 | +112 |
+| 16 | 113 | 128 | 230.9 | 328.0 | +97 | 282.6 | 269.3 | -13 |
+| 16 | 128 | 143 | 230.7 | 330.9 | +100 | 240.0 | 362.6 | +123 |
+| 16 | 497 | 512 | 922.4 | 1024.4 | +102 | 982.2 | 975.7 | -7 |
+| 16 | 512 | 527 | 923.0 | 1027.4 | +104 | 952.1 | 1076.2 | +124 |
+
+A decode step of the running sequences alone: 130.3 ms (7 sequences) and 97.0 ms (15) under streams, 129.7 and 98.6 under the shared buffer.
+
+What the table says:
+
+1. Streams: together = alone + one decode step, at every size (extra 136 to 141 ms against a step of 130; 97 to 104 against 97). Two passes, as counted. Nothing is saved by sending them in one call.
+2. Shared buffer, step a whole number of 32-token blocks (the K-N+1 rows): the riders are nearly free. A step of 512 tokens (chunk 505 + 7, or 497 + 15) costs 974 and 976 ms, against 1058 and 1024 for the same work under streams: 84 ms saved per chunk step with 8 sequences, 49 ms with 16.
+3. Shared buffer, riders spilling into a further block (the K rows; chunk 512 is the gate's configuration): the riders cost 104 to 124 ms, about what their own pass costs under streams (130 and 97). Chunk 512 with the running tokens: 1045 ms against 1059 under streams with 8 sequences (-1.4%), 1076 against 1027 with 16 (+4.7%). One pass, counted, and no faster.
+4. Under the shared buffer a chunk alone is slower than under streams: 940.9 against 917.8 ms (+2.5%) at N 8, 952.1 against 923.0 (+3.2%) at N 16. That is cost 2 of the prediction.
+5. Not predicted: under the shared buffer a pass whose size is not a multiple of 32 costs more than the next multiple of 32, although it has fewer tokens: 25 alone 87.0 against 32 alone 71.7; 121 against 128, 255.5 against 235.6; 505 against 512, 960.7 against 940.9; with N 16, 85.2 against 75.0, 282.6 against 240.0, 982.2 against 952.1. Streams show nothing of the kind (within 5 ms).
+
+Claim 7 of the prediction, scored. One pass under unified and two under streams: right, counted. "A mixed step of 512 + n tokens costs 40 to 70 ms more than the chunk alone": wrong. It costs 104 ms (N 8) and 124 ms (N 16) more. "Under streams a decode step more, about 140 and 100 ms": right (141 and 104). I had one further block of the matmul kernel for the riders, 58 ms from Phase 4. The measurement is about twice that.
+
+Why twice, my reading and not verified: point 5. The Metal attention kernel for 20 queries or more skips masked KV blocks per group of 8 queries (`kernel_flash_attn_ext_blk`, `OP_FLASH_ATTN_EXT_NQPSG` 8), and llama.cpp's mask has exactly as many rows as the pass has tokens (llama-graph.cpp:40). When the token count is not a multiple of 8, the last group's scan reads rows past the end of the mask, and unless those happen to be all -inf the group skips nothing and attends over the whole buffer. With a stream per sequence the whole buffer is that sequence's own cells, which its last tokens attend over anyway; with the shared buffer it is every sequence's cells. So a ragged pass pays 15 to 40 ms under unified, and a step of 512 + 7 pays that on top of its seventeenth block. I did not instrument the kernel; what is measured is point 5, not its cause.
+
+What this means for the benchmarks, written after the timing test and before any benchmark. This is not a second prediction: the table of 2026-12-21 above stands and is what the scorecard scores. The model behind it gave the riders 58 ms in a chunk-512 step; the timing test says 104 and 124. So I now expect unified chunk 512 to do worse than the table says on throughput and on the 256-token median, at both client counts, and the gate to fail more clearly than predicted.
+
+**Call: two extra rows.** The prediction entry left open whether to measure the chunk that keeps the step at 16 blocks. The timing test says that is where the shared buffer saves anything, so I measure it as an extra row per client count: unified chunk 505 with 8 clients and 497 with 16 (512 minus the other slots, the sizes the timing test timed; the prediction entry said 504 and 496, written before I had counted that the joiner takes a slot itself). The model's numbers there, for 504/496: 38.0 tok/s and 50.8 s with 8 clients, 58.7 tok/s and 55.1 s with 16. These rows are not the gate's configuration and do not enter the gate.
+
+**Seq-id compaction.** Nothing removed. The brief asks to measure before removing; the measurement is in the script (a gap in the seq ids, then the move that closes it, the way the engine does it) but its Phi-4-mini numbers went with the first run's report. From the dry run on the tiny model (not a result, nothing saved): under streams a step with a gap in the ids 14.1 ms against 7.7 ms closed, and the step with the move 18.8 ms; under the shared buffer 8.4 ms with the gap and 8.4 ms closed, and the move call 0.08 ms. If Phi-4-mini says the same, compaction is unnecessary under unified and also free, and I would leave it in: one code path, and nothing to gain by a second. The source agrees: with one stream `seq_cp` relabels cells and copies nothing.
+
+**Calls made in this step, without asking:**
+
+- `SLM_KV_UNIFIED` is honoured by the continuous engine only. The static engine ignores it (its steps never mix), and the sequential engine has one sequence.
+- Under unified `n_ubatch` = `n_batch` = chunk + slots, see above. Memory for the larger pass was not measured separately; the server's memory after the runs is in each benchmark's log.
+- The engine logs, each time it goes idle, the longest time between two consecutive tokens of one request since it was last idle ("idle after 48 requests: longest pause between two tokens of a request 11873 ms"). A benchmark run is one such stretch, its warm-up another. This costs one `perf_counter()` per token on every layout and changes no behaviour.
+- The dry run of the timing script on the tiny model was seen before the Phi-4-mini run and after the prediction was committed. It showed the pass counts (2 and 1) and that a step of exactly 512 tokens costs less under unified than one of 519.
+- bench/chunked_prefill.py: `chart_svg` takes the metric columns as an argument so that Phase 6's chart can add the pause. The Phase 5.5 chart from the old and the new code is the same string for the same input (checked). New benchmark code is in new files: bench/kv_unified_step.py, bench/kv_unified.py, bench/kv_unified_check.py.
+- PLAN.md's TODO also asks for the gap between tokens in loadgen and for a run with staggered arrivals. Neither is in the brief, and loadgen is another agent's file. Not done.
