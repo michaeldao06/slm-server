@@ -1045,6 +1045,42 @@ async def test_with_the_shared_kv_buffer_a_request_is_still_limited_to_n_ctx_tok
 
 
 @needs_tiny_model
+@pytest.mark.parametrize(
+    ("original_ctx", "kv_unified", "kept"),
+    [
+        (512, True, 512),  # one request fits the original context, the buffer of two does not
+        (512, False, 0),  # a stream per sequence: llama.cpp compares the stream, which is right already
+        (256, True, 0),  # one request may pass the original context: the long factors are the right ones
+        (1024, True, 0),  # the whole buffer fits the original context
+        (None, True, 0),  # the file names no original context
+    ],
+)
+def test_the_shared_kv_buffer_does_not_switch_a_model_to_its_long_context_rope_factors(monkeypatch, original_ctx, kv_unified, kept):
+    """Phi-4-mini has two sets of RoPE factors and llama.cpp picks by the context of one sequence, which
+    with the shared buffer is the whole buffer. The tiny model has one set, so here only the loading is
+    checked: bench.kv_unified_check compares logits on Phi-4-mini."""
+    key = "qwen3.rope.scaling.original_context_length"
+    meta, load_model = BatchedLlama._meta, BatchedLlama._load_model
+    loads = []
+    monkeypatch.setattr(BatchedLlama, "_meta", lambda self, k: (original_ctx and str(original_ctx)) if k == key else meta(self, k))
+    monkeypatch.setattr(BatchedLlama, "_load_model", lambda self, overrides=None: (loads.append(overrides), load_model(self, overrides))[1])
+
+    plain = BatchedLlama(replace(TINY_CONFIG, n_ctx=2 * 512), n_seq_max=2)
+    plain.load()
+    with closing(plain):
+        prompt = plain.tokenize(CONVERSATIONS[0])
+        expected = plain.decode({0: prompt})[0].copy()
+
+    loads.clear()
+    llm = BatchedLlama(replace(TINY_CONFIG, n_ctx=2 * 512), n_seq_max=2, kv_unified=kv_unified)
+    llm.load()
+    with closing(llm):
+        assert loads == ([None, {key: 1024}] if kept else [None])
+        assert llm.rope_original_ctx == kept
+        assert np.abs(llm.decode({0: prompt})[0] - expected).max() < 1e-3  # the model still computes what it did
+
+
+@needs_tiny_model
 @pytest.mark.parametrize("kv_unified", [False, True])
 def test_a_chunk_and_a_running_token_over_512_tokens_together_are_one_llama_decode(kv_unified):
     llm = BatchedLlama(replace(TINY_CONFIG, n_ctx=2 * 1024), n_seq_max=2, kv_unified=kv_unified, n_batch=N_BATCH + 2)

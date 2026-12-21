@@ -342,6 +342,11 @@ class Generation:
 N_BATCH = 512
 
 
+def _ctx_cells(n_ctx: int) -> int:
+    """llama.cpp rounds a context size up to a multiple of 256 cells."""
+    return -(-n_ctx // 256) * 256
+
+
 def _layout(feed: Mapping[int, Sequence[int]], n_past: Sequence[int]) -> list[tuple[int, int, int, bool]]:
     """A feed as llama_batch entries (seq id, position, token, logits wanted),
     in ascending seq id order whatever the feed's own order: BatchedLlama's
@@ -399,6 +404,7 @@ class BatchedLlama:
         self.n_ubatch = n_batch if kv_unified else N_BATCH  # most tokens per pass over the model
         self.n_ctx = config.n_ctx
         self.n_ctx_seq = config.n_ctx
+        self.rope_original_ctx = 0  # set by load() when it had to keep llama.cpp from the long-context RoPE factors
         self._lib = None
         self._model = None
         self._ctx = None
@@ -418,14 +424,17 @@ class BatchedLlama:
         logging.getLogger("llama-cpp-python").setLevel(logging.DEBUG if cfg.verbose else logging.ERROR)
         llama_cpp.llama_backend_init()
 
-        mparams = llama_cpp.llama_model_default_params()
-        mparams.n_gpu_layers = 0x7FFFFFFF if cfg.n_gpu_layers == -1 else cfg.n_gpu_layers
-        mparams.load_mode = llama_cpp.LLAMA_LOAD_MODE_MMAP
-        self._model = llama_cpp.llama_model_load_from_file(cfg.model_path.encode(), mparams)
-        if not self._model:
-            raise RuntimeError(f"could not load {cfg.model_path}")
+        self._model = self._load_model()
+        key = f"{self._meta('general.architecture')}.rope.scaling.original_context_length"
+        original_ctx = int(self._meta(key) or 0)  # where the model's RoPE factors change, if its file says
+        if self.kv_unified and _ctx_cells(cfg.n_ctx // self.n_seq_max) <= original_ctx < _ctx_cells(cfg.n_ctx):
+            llama_cpp.llama_model_free(self._model)
+            self._model = self._load_model({key: _ctx_cells(cfg.n_ctx)})
+            self.rope_original_ctx = original_ctx
 
         cparams = llama_cpp.llama_context_default_params()
+        if self.rope_original_ctx:
+            cparams.yarn_orig_ctx = self.rope_original_ctx  # everything but the choice of factors keeps the file's value
         cparams.n_ctx = cfg.n_ctx
         cparams.n_batch = self.n_batch
         cparams.n_ubatch = self.n_ubatch
@@ -462,6 +471,39 @@ class BatchedLlama:
             eos_token=special_text(llama_cpp.llama_vocab_eos(self._vocab)),
             bos_token=special_text(llama_cpp.llama_vocab_bos(self._vocab)),
         )
+
+    def _load_model(self, overrides: Mapping[str, int] | None = None):
+        """The model, loaded as if its file's metadata had the integers in `overrides`.
+
+        What load() uses that for. Phi-3 and Phi-4 (and a few other architectures) carry two sets of
+        RoPE factors, and llama.cpp computes with the long-context set when one sequence may be longer
+        than the model's original context: 4096 tokens for Phi-4-mini. With the shared KV buffer
+        llama.cpp takes the whole buffer for the length of one sequence, so every request would be
+        computed with the long set, which is another function than a stream per sequence computes for
+        the same request. load() therefore raises the original context to the size of the buffer when
+        the buffer is past it and one request's limit is not, and the long set is not chosen."""
+        llama_cpp = self._lib
+        cfg = self._config
+        mparams = llama_cpp.llama_model_default_params()
+        mparams.n_gpu_layers = 0x7FFFFFFF if cfg.n_gpu_layers == -1 else cfg.n_gpu_layers
+        mparams.load_mode = llama_cpp.LLAMA_LOAD_MODE_MMAP
+        if overrides:
+            entries = (llama_cpp.llama_model_kv_override * (len(overrides) + 1))()  # an empty key ends the list
+            for entry, (key, value) in zip(entries, overrides.items()):
+                entry.key = key.encode()
+                entry.tag = llama_cpp.LLAMA_KV_OVERRIDE_TYPE_INT
+                entry.value.val_i64 = value
+            mparams.kv_overrides = entries
+        model = llama_cpp.llama_model_load_from_file(cfg.model_path.encode(), mparams)
+        if not model:
+            raise RuntimeError(f"could not load {cfg.model_path}")
+        return model
+
+    def _meta(self, key: str) -> str | None:
+        """A value of the loaded model's GGUF metadata, as the file has it."""
+        value = ctypes.create_string_buffer(256)
+        found = self._lib.llama_model_meta_val_str(self._model, key.encode(), value, len(value)) >= 0
+        return value.value.decode() if found else None
 
     def close(self) -> None:
         for sampler in self._samplers.values():

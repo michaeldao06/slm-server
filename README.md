@@ -34,6 +34,8 @@ Configuration is by `SLM_*` environment variables (see `server/config.py`), e.g.
 
 `SLM_PREFILL_CHUNK` (default 0, `continuous` only) is the number of prompt tokens of joining requests that one decode step carries beside the running requests' tokens. `0` is the Phase 5 behaviour: each prompt decoded whole while the running requests wait. With chunking on, a request gets its first token from the step that carries the last of its prompt, no running request waits more than one step between tokens, and a client that disconnects during a long prefill frees its slot within one step. It is off by default because on this backend it does not make long requests faster and makes short requests slower (Phase 5.5 below).
 
+`SLM_KV_UNIFIED` (default 0, `continuous` only) gives all sequences one shared KV buffer of `SLM_N_CTX` x `SLM_MAX_SEQS` cells (llama.cpp's `kv_unified`) instead of a stream of `SLM_N_CTX` cells each. The memory is the same and one request is still limited to `SLM_N_CTX` tokens. What changes is how llama.cpp cuts a step into passes over the model: with the shared buffer a prompt chunk and the running requests' tokens are one pass, with a stream per sequence two. It is off by default; what it does to the benchmark is in NOTES.md (Phase 6) and [bench/results/kv_unified.md](bench/results/kv_unified.md).
+
 ```python
 from openai import OpenAI
 
