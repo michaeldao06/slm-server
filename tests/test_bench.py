@@ -1961,3 +1961,32 @@ def test_compare_calls_a_p99_the_maximum_below_a_hundred_distinct_requests(monke
     write_result(tmp_path / "half.json", 99, 0.0)  # 99 short and 1 long: 100 a run
     table, _ = compared("half", "one=half")
     assert "| Latency p99 (s) |" in table and "| Short requests: latency max (s) (n < 100: no p99) |" in table
+
+
+def test_measure_of_a_batch_that_ended_at_its_first_tokens_has_no_decode_numbers(monkeypatch):
+    monkeypatch.setattr(batch_sweep, "generate_static", lambda *a: static_run(2, 0, reasons=["stop", "stop"]))
+    record = batch_sweep.measure(None, [[1] * 64] * 2, max_new=5, batch_size=2)
+    assert (record["decode_steps"], record["decode_tokens"], record["valid"]) == (0, 0, False)
+    assert [record[key] for key in ("tok_s", "step_ms", "step_ms_p95", "sample_ms")] == [None] * 4
+    assert record["prefill_s"] == pytest.approx(0.51)
+    # even at the limit, with nothing decoded there is no throughput to report
+    monkeypatch.setattr(batch_sweep, "generate_static", lambda *a: static_run(2, 0))
+    assert not batch_sweep.measure(None, [[1] * 64] * 2, max_new=1, batch_size=2)["valid"]
+
+
+@pytest.mark.parametrize("ending_sizes, status", [({2}, 0), ({1, 2, 4}, 1)])
+def test_sweep_survives_batches_whose_sequences_all_end_at_their_first_token(monkeypatch, tmp_path, capsys, ending_sizes, status):
+    # token 2 ends a turn, and it is what every sequence of the batches of `ending_sizes` picks first
+    monkeypatch.setattr(ToyLlama, "decode", lambda self, feed: {slot: np.eye(3)[2 if len(feed) in ending_sizes else 1] for slot in feed})
+    monkeypatch.setattr(ToyLlama, "is_eog", lambda self, token: token == 2)
+    assert sweep_main(monkeypatch, tmp_path, "--batch-sizes", "1", "2", "4", "--runs", "2") == status
+    out = capsys.readouterr()
+    assert "batch   2      n/a tok/s  step    n/a ms  INVALID: a sequence ended early" in out.out
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert [r["tok_s"] is None for r in result["runs"]] == [r["batch_size"] in ending_sizes for r in result["runs"]]
+    if status:
+        assert result["status"].startswith("failed: no batch size") and not (tmp_path / "toy.md").exists()
+    else:
+        report = (tmp_path / "toy.md").read_text()
+        assert [row["batch_size"] for row in result["summary"]] == [1, 4]
+        assert "| 1 | 2 | n/a | n/a | n/a | 0.00 | False |" in report
