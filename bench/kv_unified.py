@@ -11,10 +11,11 @@ one result as bench.loadgen produces it (bench/results/<out>.md, .json and
 charts) against a server started for this result and stopped afterwards,
 SLM_SCHEDULER=continuous with one slot per client. Before the server starts
 and before each run it requires AC power with Low Power Mode off and waits
-until no pytest, uvicorn or "python -m server" process is running anywhere
-but under this server and the GPU is idle; it refuses a tree with
-uncommitted changes. <out>.server.log keeps what the runner saw and the
-engine's log lines.
+until no pytest, uvicorn or "python -m server" process has been running
+anywhere but under this server for half a minute and the GPU is idle; it
+refuses a tree with uncommitted changes. Such a process that appears during
+a run is named in the log and makes the exit status 1. <out>.server.log
+keeps what the runner saw and the engine's log lines.
 
 `report` prints one markdown table per group, the gate, and writes
 bench/results/<out>.svg. The first result of a group is its baseline. The
@@ -37,13 +38,14 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
 import httpx
 
 from . import stats
-from .chunked_prefill import BASE_URL, CHART, REPO, ROWS, SCENARIOS, _out, chart_svg, load, others, stop, wait_until_quiet
+from .chunked_prefill import BASE_URL, CHART, GPU_IDLE_PERCENT, REPO, ROWS, SCENARIOS, _out, chart_svg, gpu_percent, load, others, stop, wait_until_quiet
 from .loadgen import RESULTS_DIR, Scenario, build_charts, environment, report_markdown, run_once, server_identity
 
 PREDICTION = "Phase 6, kv_unified: predictions"
@@ -56,6 +58,51 @@ GATE = [
     ("throughput no more than 2% lower", "throughput_tok_s", -0.02),
     ("short p99 no more than 10% worse", "latency_s_p99_32", 0.10),
 ]
+
+
+def wait_until_still_quiet(own: int | None, limit_s: float, say, hold_s: float = 30.0) -> list[int]:
+    """bench.chunked_prefill's check, then nothing else running for hold_s more, then three GPU readings.
+    Another agent's test loop leaves a second between one pytest process and the next, and a single look
+    can fall into that gap."""
+    deadline = time.monotonic() + limit_s
+    while True:
+        wait_until_quiet(own, max(deadline - time.monotonic(), 0.0), say)
+        held_until = time.monotonic() + hold_s
+        seen: list[str] = []
+        while not seen and time.monotonic() < held_until:
+            time.sleep(1)
+            seen = others(own)
+        gpu = []
+        for _ in range(0 if seen else 3):
+            gpu.append(gpu_percent())
+            time.sleep(1)
+        if not seen and max(gpu) <= GPU_IDLE_PERCENT and not others(own):
+            return gpu
+        say(f"quiet, but not for {hold_s:.0f} s: {seen[0] if seen else f'GPU {gpu}% busy'}")
+
+
+@contextmanager
+def noticing(say, own: int | None = None, every_s: float = 5.0):
+    """While the block runs, says which pytest, uvicorn or server processes other than `own` are running,
+    each folder and command once. Yields the set of them, which stays empty for an undisturbed block."""
+    seen: set[str] = set()
+    done = threading.Event()
+
+    def watch() -> None:
+        while not done.wait(every_s):
+            for process in others(own):
+                what = process.partition(" in ")[2]  # without the pid: a test loop is a new process every time
+                if what not in seen:
+                    seen.add(what)
+                    say(f"during the measurement: {what}")
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try:
+        yield seen
+    finally:
+        done.set()
+        thread.join()
 
 
 async def measure(args: argparse.Namespace) -> int:
@@ -74,7 +121,7 @@ async def measure(args: argparse.Namespace) -> int:
         notes.append(f"{time.strftime('%H:%M:%S')} {text}")
         print(notes[-1], flush=True)
 
-    gpu = wait_until_quiet(None, args.wait_minutes * 60, say)
+    gpu = wait_until_still_quiet(None, args.wait_minutes * 60, say)
     say(f"quiet before the server starts, GPU {gpu}% busy")
     settings = {
         "SLM_SCHEDULER": "continuous",
@@ -87,19 +134,7 @@ async def measure(args: argparse.Namespace) -> int:
         server = subprocess.Popen(
             [sys.executable, "-m", "server"], cwd=REPO, env={**os.environ, **settings}, stdout=log, stderr=subprocess.STDOUT
         )
-    seen: set[str] = set()
-    running = threading.Event()
-
-    def watch() -> None:
-        while server.poll() is None:
-            if running.is_set():
-                for process in others(server.pid):
-                    if process not in seen:
-                        seen.add(process)
-                        say(f"during a run: {process}")
-            time.sleep(5)
-
-    threading.Thread(target=watch, daemon=True).start()
+    disturbed: set[str] = set()
     try:
         async with httpx.AsyncClient(base_url=BASE_URL, timeout=httpx.Timeout(None, connect=10.0)) as client:
             for _ in range(240):
@@ -133,11 +168,11 @@ async def measure(args: argparse.Namespace) -> int:
             }
             runs = []
             for i in range(args.runs):
-                gpu = wait_until_quiet(server.pid, args.wait_minutes * 60, say)
+                gpu = wait_until_still_quiet(server.pid, args.wait_minutes * 60, say)
                 say(f"run {i + 1}/{args.runs}: quiet, GPU {gpu}% busy")
-                running.set()
-                runs.append(await run_once(client, model, scenario))
-                running.clear()
+                with noticing(say, server.pid) as seen:
+                    runs.append(await run_once(client, model, scenario))
+                disturbed |= seen
                 s = runs[-1]["summary"]
                 say(f"run {i + 1}/{args.runs}: {s['throughput_tok_s']:.2f} tok/s over {s['wall_s']:.1f} s, {s['errors']} errors")
             rss = _out("ps", "-o", "rss=", "-p", str(server.pid)).strip()
@@ -162,7 +197,7 @@ async def measure(args: argparse.Namespace) -> int:
         report_markdown(f"{args.out} ({scenario.name})", meta, scenario, runs, {n: alt for n, (alt, _) in charts.items()})
     )
     print(f"wrote {', '.join(str(p) for p in targets)}")
-    return 1 if seen or any(s["errors"] for s in summaries) else 0
+    return 1 if disturbed or any(s["errors"] for s in summaries) else 0
 
 
 # --- report ---

@@ -162,3 +162,43 @@ def test_the_comparison_chart_takes_the_pause_as_a_fifth_column():
     five = chunked_prefill.chart_svg("t", "s", groups, [*chunked_prefill.CHART, kv_unified.PAUSE_CHART])
     assert "Longest pause between two tokens" in five and "Longest pause" not in four
     assert "11.8 s" in five and "1.1 s" in five and "-91%" in five
+
+
+# --- the quiet-machine checks ---
+
+
+def test_one_quiet_look_is_not_enough_when_a_test_loop_leaves_gaps(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(kv_unified.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(kv_unified.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(kv_unified, "gpu_percent", lambda: 4)
+    looks = []
+
+    def single_look(own, limit_s, say):
+        looks.append(clock[0])
+        while kv_unified.others(own):
+            clock[0] += 1
+        return [0, 0, 0]
+
+    monkeypatch.setattr(kv_unified, "wait_until_quiet", single_look)
+    # A pytest process shows up 10 s after the first quiet look and runs for 2 s.
+    monkeypatch.setattr(kv_unified, "others", lambda own: ["7 in /elsewhere: python -m pytest"] if 10 <= clock[0] < 12 else [])
+    said = []
+    assert kv_unified.wait_until_still_quiet(None, 600, said.append, hold_s=30) == [4, 4, 4]
+    assert looks == [0.0, 10.0]  # the half minute started over
+    assert said == ["quiet, but not for 30 s: 7 in /elsewhere: python -m pytest"]
+    assert clock[0] >= 12 + 30
+
+
+def test_processes_that_appear_during_a_measurement_are_named_once_each(monkeypatch):
+    rounds = iter([[], ["7 in /a: python -m pytest tests"], ["8 in /a: python -m pytest tests", "9 in /b: uvicorn app"]])
+    monkeypatch.setattr(kv_unified, "others", lambda own: next(rounds, []))
+    said = []
+    with kv_unified.noticing(said.append, every_s=0.01) as seen:
+        while len(said) < 2:
+            pass
+    assert said == ["during the measurement: /a: python -m pytest tests", "during the measurement: /b: uvicorn app"]
+    assert seen == {"/a: python -m pytest tests", "/b: uvicorn app"}
+    with kv_unified.noticing(said.append, every_s=0.01) as seen:
+        pass
+    assert seen == set()

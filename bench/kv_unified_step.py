@@ -64,7 +64,7 @@ from server.engine import N_BATCH, BatchedLlama
 
 from . import stats
 from .batch_sweep import battery_percent
-from .chunked_prefill import wait_until_quiet
+from .kv_unified import noticing, wait_until_still_quiet
 from .loadgen import RESULTS_DIR, Scenario, environment, plan
 
 SCENARIO = Path(__file__).parent / "scenarios" / "baseline_mix.json"
@@ -345,6 +345,7 @@ def main() -> int:
 
     results = []
     meta: dict = {}
+    disturbed: set[str] = set()  # other test runs or servers seen while a context was being timed
     for n_seqs in args.seqs:
         chunks = chunk_sizes(args.chunks, n_seqs)
         contexts = [(name, unified, None) for name, unified in LAYOUTS.items()] + [("shared buffer, n_ubatch 512", True, N_BATCH)]
@@ -359,14 +360,15 @@ def main() -> int:
 
             summary = rounds = moves = None
             if n_ubatch is None:  # the layouts the server runs are timed; the third context is only counted
-                gpu = wait_until_quiet(None, args.wait_minutes * 60, say)
+                gpu = wait_until_still_quiet(None, args.wait_minutes * 60, say)
                 say(f"N {n_seqs}, {layout}: quiet, GPU {gpu}% busy")
                 llm = context()
-                with closing(llm):
+                with closing(llm), noticing(say) as seen:
                     tokenized = [llm.tokenize([{"role": "user", "content": r.prompt}]) for r in planned]
                     runners, joiner = tokenized[: n_seqs - 1], max(tokenized[n_seqs - 1 :], key=len)
                     rounds = [time_round(llm, runners, joiner, chunks, args.plain_steps) for _ in range(args.rounds)]
                     moves = time_moves(llm, runners, args.plain_steps)
+                disturbed |= seen
                 summary = summarize(rounds, moves, chunks)
                 for chunk, c in summary["chunks"].items():
                     say(
@@ -405,7 +407,7 @@ def main() -> int:
     if out:
         out.with_suffix(".md").write_text(report)
         print(f"wrote {out.with_suffix('.md')}, {out.with_suffix('.json')}")
-    return 0
+    return 1 if disturbed else 0
 
 
 if __name__ == "__main__":
