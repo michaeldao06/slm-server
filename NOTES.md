@@ -999,3 +999,103 @@ The second run was in progress when Michael paused the session at 14:45 and the 
 What the first timing run (step 2) means in the light of this: it ran before the fix, so its shared-buffer contexts computed with the long factors. The factors are a tensor of the same size either way, so the amount of work is the same; the timing test is run again below at the fixed commit, which settles it.
 
 **Calls:** fixing this at all. The brief asks for flips only at near-ties, and a benchmark of a server that answers differently would compare different work (replies end at different lengths). The alternative, reporting "unified is not usable with this model" and stopping, would have left the Phase 6 question unanswered for a cause with a ten-line remedy. The fix touches only the unified path, which is off by default.
+
+## 2026-12-21 — Phase 6, step 2 again: the timing test at the fixed commit, and seq-id compaction
+
+Second complete run of `bench/kv_unified_step.py`, 18:02 to 18:20, AC, clean tree, after the benchmarks: [bench/results/kv_unified_step.md](bench/results/kv_unified_step.md). The engine now pins the RoPE factors (step 3), which the first run did not have.
+
+- Passes, counted: as in the first run. Two for a chunk with the running tokens under streams, one under the shared buffer, and two under the shared buffer with `n_ubatch` 512 when the step is over 512 tokens. Every count is a whole number to two decimals.
+- Times: the first run's table stands. The gate's step, chunk 512 with the running tokens: 1050 ms (N 8) and 1100 ms (N 16) under the shared buffer against 1059 and 1031 under streams. The aligned step of 512 tokens: 974 and 1004 against 1051 and 1023. Riders that spill into a seventeenth block cost 105 and 119 ms more than the chunk alone (first run 104 and 124); my prediction said 40 to 70.
+- Where the two runs differ: the shared buffer with 16 sequences is about 5% slower in the second run for a chunk of 497 or 512 alone (1034 and 1000 ms against 982 and 952) and 2 to 3% slower together (1004 and 1100 against 976 and 1076). Streams and N 8 agree within 1%, apart from one median (streams, N 8, chunk 505 alone: 952 against 923). I do not know why N 16 unified moved; the benchmark's own engine logs (chunk steps with 13 and 14 riders at 1087 to 1090 ms) agree with the second run.
+- Point 5 of the first entry (a pass that is not a multiple of 32 tokens costs more under the shared buffer) holds in the second run for the small chunks (25 against 32: 87.4 against 71.7 ms; 121 against 128: 254.9 against 235.7; N 16: 83.9 against 73.1, 283.5 against 237.2) and for 497 against 512 with N 16 (1034 against 1000), but not for 505 against 512 with N 8 (946.8 against 948.2). So it is real but not uniform, and my explanation for it remains a reading of the source, not a measurement.
+
+**Seq-id compaction, measured** (the script's third table; a gap is one unused seq id between running ones, closed the way the engine does it):
+
+| N | layout | step with the gap (ms) | step after closing it (ms) | the move() call (ms) | first step after the move (ms) |
+|---:|---|---:|---:|---:|---:|
+| 8 | streams | 97.3 | 99.9 | 0.37 | 116.1 |
+| 8 | shared buffer | 100.6 | 99.2 | 0.20 | 101.4 |
+| 16 | streams | 259.8 | 95.4 | 0.37 | 120.0 |
+| 16 | shared buffer | 95.4 | 95.6 | 0.81 | 100.4 |
+
+With a stream per sequence a gap can cost a great deal (260 ms a step against 95 with 14 sequences left; with 6 left it cost nothing in this measurement, 97 against 100 ms) and closing it costs 16 to 25 ms once, in the step that copies the stream. With the shared buffer a gap costs nothing and a move under 1 ms plus 2 to 5 ms in the next step. So compaction is unnecessary under unified, as the brief guessed. **Call: nothing is removed.** It costs at most a few ms per retirement there, the streams path needs it, and a second code path for the layout that is off by default would be more to test for no measurable gain. If unified ever becomes the default, skipping the move is a three-line change with this table as its justification.
+
+## 2026-12-21 — Phase 6, step 4 and 5: benchmarks, scorecard, and the gate: failed
+
+Report: [bench/results/kv_unified.md](bench/results/kv_unified.md), with the chart. Ten results of 3 runs each, a fresh server per result, 15:31 to 18:01 on AC (battery 96 to 100%), no test run or other server during any of the 30 runs, GPU 0 to 10% busy before each. Server code 08bbf1c throughout. Every run: 48 requests, all "length", 6,752 output tokens, 0 errors.
+
+| clients | layout, chunk | tok/s | TTFT p50 (s) | short p99 (s) | 256-token p50 (s) | longest pause (s) |
+|---|---|---:|---:|---:|---:|---:|
+| 8 | streams 0 | 36.5 | 1.29 | 17.29 | 53.45 | 12.74 |
+| 8 | unified 0 | 36.0 | 1.71 | 17.28 | 54.00 | 12.74 |
+| 8 | unified 512 | 36.1 | 1.38 | 19.17 | 53.37 | 1.21 |
+| 8 | unified 505 (extra) | 36.9 | 1.38 | 18.02 | 52.52 | 1.14 |
+| 8 | streams 0, repeated | 36.6 | 1.69 | 17.18 | 53.19 | 12.72 |
+| 16 | streams 0 | 57.9 | 3.11 | 29.84 | 57.14 | 26.53 |
+| 16 | unified 0 | 55.2 | 3.44 | 30.60 | 60.96 | 26.88 |
+| 16 | unified 512 | 54.6 | 3.72 | 37.01 | 60.31 | 1.36 |
+| 16 | unified 497 (extra) | 55.6 | 3.52 | 36.18 | 59.69 | 1.30 |
+| 16 | streams 0, repeated | 58.1 | 3.26 | 29.80 | 57.11 | 26.51 |
+
+**The gate: failed.** As set before measuring, unified chunk 512 against same-day streams chunk 0:
+
+| clients | clause | measured | |
+|---|---|---:|---|
+| 8 | 256-token median at least 5% faster | 0.2% faster | not met |
+| 8 | throughput no more than 2% lower | 0.9% lower | met |
+| 8 | short p99 no more than 10% worse | 10.9% worse | not met |
+| 16 | 256-token median at least 5% faster | 5.6% slower | not met |
+| 16 | throughput no more than 2% lower | 5.8% lower | not met |
+| 16 | short p99 no more than 10% worse | 24.0% worse | not met |
+
+Against the repeated baseline instead of the first the same five clauses fail (8 clients: +0.3%, -1.4%, +11.6%; 16 clients: +5.6%, -6.0%, +24.2%). I did not change the gate, the defaults, or anything about how the gate's configuration is run. What happens next is Michael's decision.
+
+**Scorecard for Claude's prediction** (the entry of 2026-12-21 above, unchanged since it was written):
+
+| clients | layout, chunk | | tok/s | TTFT p50 (s) | short p99 (s) | 256-token p50 (s) | longest pause (s) |
+|---|---|---|---:|---:|---:|---:|---:|
+| 8 | streams 0 | predicted | 36.8 | 1.2 to 2.0 | 17.3 | 53.0 | 11.8 |
+| | | measured | 36.5 | 1.29 | 17.29 | 53.45 | 12.74 |
+| 8 | unified 0 | predicted | 36.3 | 1.2 to 2.0 | 17.7 | 53.7 | 12.1 |
+| | | measured | 36.0 | 1.71 | 17.28 | 54.00 | 12.74 |
+| 8 | unified 512 | predicted | 37.5 | 1.3 | 19.5 | 51.4 | 1.1 |
+| | | measured | 36.1 | 1.38 | 19.17 | 53.37 | 1.21 |
+| 16 | streams 0 | predicted | 58.5 | 3.6 | 29.6 | 56.3 | 25.5 |
+| | | measured | 57.9 | 3.11 | 29.84 | 57.14 | 26.53 |
+| 16 | unified 0 | predicted | 55.9 | 3.8 | 30.5 | 59.3 | 26.2 |
+| | | measured | 55.2 | 3.44 | 30.60 | 60.96 | 26.88 |
+| 16 | unified 512 | predicted | 57.5 | 3.5 | 36.2 | 56.5 | 1.1 |
+| | | measured | 54.6 | 3.72 | 37.01 | 60.31 | 1.36 |
+
+| # | claim | measured | |
+|---|---|---|---|
+| 1 | streams chunk 0 reproduces 2026-12-19 within 2% on throughput, short p99, 256-token median | 8 clients -0.8%, -0.1%, +0.8%; 16 clients -1.0%, +0.9%, +1.4% | right |
+| 2 | unified chunk 0 slower than streams chunk 0 on every latency and on throughput, 1 to 2% with 8 clients, 4 to 5% with 16 | 8: throughput -1.3%, 256-median +1.0%, short p99 unchanged. 16: throughput -4.7%, short p99 +2.6%, 256-median +6.7% | direction right; throughput right; the latencies are not one size |
+| 3 | unified 512, 8 clients: 256-median 3% faster (2 to 4), throughput +2% (1 to 3), short p99 +13% (9 to 16) | 0.2% faster, -0.9%, +10.9% | wrong, wrong, right |
+| 4 | unified 512, 16 clients: 256-median within 1.5% either way, throughput 1 to 3% lower, short p99 +22% (18 to 26) | 5.6% slower, 5.8% lower, +24.0% | wrong, wrong, right |
+| 5 | longest pause from about 12 and 26 s to about 1.1 s (1.0 to 1.3) | 12.7 to 1.21 s; 26.5 to 1.36 s | right with 8, just outside with 16 |
+| 6 | the gate fails: the 256-token clause at both, short p99 at 16 for certain and at 8 probably, throughput close to its limit at 16 | all of that, and throughput at 16 fails outright | right, and understated |
+| 7 | one pass under unified, two under streams; a mixed step of 512 + n costs 40 to 70 ms more than the chunk alone | counted: 1 and 2; 105 and 119 ms | first half right, second wrong |
+
+What I got wrong and why. Everything that depended on the price of the riders in a chunk-512 step. I took it from Phase 4 as one further block of the matmul kernel, 58 ms; it is 105 to 124 ms, about the price of the riders' own pass, so the one pass saves nothing. The paper model was sound otherwise (it reproduces streams, and unified chunk 0's throughput within 1.3%); its one new input was wrong. The step-2 entry said so before the benchmarks ran, and said in which direction the table would miss. The second miss is smaller: with 16 clients the shared buffer hurts the long requests more (+6.7%) than its average cost (4.7%), which the model spread evenly.
+
+The extra rows against the model (which said 38.0 tok/s and 50.8 s with 8 clients, 58.7 tok/s and 55.1 s with 16, for 504/496): 36.9 and 52.5 s, 55.6 and 59.7 s. The model is too kind there as well, by 3% with 8 clients and 6 to 8% with 16; the aligned step is as cheap as the timing test says (974 and 1004 ms), so the miss is in what the model assumed about how often a step is aligned and what the shared buffer costs around it. I did not rerun the model to find out which.
+
+**What the measurements say beyond the gate**, for whoever decides:
+
+- The idea in PLAN.md's TODO is half right. The shared buffer does put a chunk and the running tokens in one pass. On this backend that pass is priced in blocks of 32 tokens and the riders start a new one, so chunk 512 gains nothing. A chunk budget that counts the whole step (512 minus the running requests) is where the gain is: +2.5% throughput and -2.7% on the 256-token median against unified chunk 0 with 8 clients, +0.7% and -2.1% with 16. That budget lives in server/scheduler.py, which is another agent's file; I emulated it for a full house with a fixed chunk of 505 or 497 and did not touch the scheduler.
+- The shared buffer's own cost is the larger term with 16 clients: 4.7% of throughput before any chunking. No chunk size can pay that back; the best row with 16 clients is still 4% under streams.
+- With 8 clients the best configuration measured, unified with the aligned chunk, beats streams chunk 0 by 1.2% on throughput and 1.8% on the 256-token median, with short p99 4.2% worse and the longest pause 11 times shorter. That is a small real gain, a third of what the gate asks.
+- The pause is the one thing chunking delivers at every setting, under either layout: 12.7 to 1.2 s and 26.5 to 1.4 s here, as in Phase 5.5.
+- Not asked and not done: staggered arrivals; the pause as the client sees it; a scheduler budget in step tokens; the prefix cache's use for the shared buffer.
+
+**Calls made in steps 4 and 5, without asking:**
+
+- Two extra rows per client count beside the three the brief names: the aligned chunk, decided after the timing test (step 2), and a repeat of the streams baseline at the end of each block as a check on drift, as Phase 5.5 had. Neither enters the gate.
+- The gate is evaluated against the first streams result of each block, the one measured immediately before the unified rows; the repeat is reported beside it.
+- The runner (`bench/kv_unified.py`) is a new file that reuses bench.chunked_prefill's checks. I made its quiet check stricter than Phase 5.5's after watching another agent's mutation-test loop start a pytest every few seconds: nothing else running for 30 s, not just at one look; and a run during which such a process appears, or the laptop leaves AC, is named in its log and exits 1. None did.
+- The laptop left AC twice during the afternoon (14:22 to about 14:35, and 15:28 for under a minute) and slept from about 14:45 to 15:08 while Michael moved it. Each time the runner refused before measuring anything, so no timed run overlaps battery or sleep; the only work that spanned the sleep was the untimed correctness check. All timed work was started again once AC was back.
+- Two timed runs were lost to my own bugs before they produced results, and are not results: the first timing-test run's report (step 2; its output is kept as a log), and nothing of the benchmarks, because a smoke test on the tiny model caught that loadgen's report now needs the server's identity before any real run. Both scripts now write their numbers before rendering.
+- PLAN.md gets one line under the TODO pointing here. README gets the `SLM_KV_UNIFIED` paragraph and a Phase 6 paragraph. GUIDE.md untouched.
+
+State at the end: see the last commit on `kv-unified`; nothing pushed or merged; `main` untouched; server/scheduler.py, bench/loadgen.py, bench/stats.py, bench/compare.py and bench/batch_sweep.py not edited.

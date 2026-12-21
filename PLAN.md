@@ -111,6 +111,7 @@ Every phase ends with: a commit, updated benchmark numbers where relevant, and o
 - Prefix cache: prompt-prefix hashing, retained sequences, LRU eviction, hit/miss metrics.
 - Overload stress test proving the server queues and sheds load instead of OOMing.
 - TODO (Michael, 2026-12-19): make chunked prefill pay. Phase 5.5 built it and its gate failed because, with one KV stream per sequence, llama.cpp computes a mixed step as two passes. Try the shared KV buffer (`kv_unified`), where a step's tokens go into one pass so decode tokens ride on the prompt chunk; verify it on Phi-4-mini first. The prefix cache may want the shared buffer anyway, to share cells between sequences without copying. Before judging it, add the longest gap between tokens per request to loadgen, and also measure with staggered arrivals (open-loop mode), not only a closed loop's simultaneous first wave.
+  - Measured 2026-12-21 on branch `kv-unified` (`SLM_KV_UNIFIED`, off by default): one pass confirmed, the gate failed at 8 and at 16 clients. NOTES.md, Phase 6, and bench/results/kv_unified.md. Next step undecided (Michael).
 
 **Done when:** a committed chart shows warm-prefix TTFT at a fraction of cold TTFT, and the overload test passes with the tiny budget.
 
