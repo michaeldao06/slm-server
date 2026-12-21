@@ -14,7 +14,8 @@ and before each run it requires AC power with Low Power Mode off and waits
 until no pytest, uvicorn or "python -m server" process has been running
 anywhere but under this server for half a minute and the GPU is idle; it
 refuses a tree with uncommitted changes. Such a process that appears during
-a run is named in the log and makes the exit status 1. <out>.server.log
+a run, or the machine leaving AC power during one, is named in the log and
+makes the exit status 1. <out>.server.log
 keeps what the runner saw and the engine's log lines.
 
 `report` prints one markdown table per group, the gate, and writes
@@ -84,14 +85,18 @@ def wait_until_still_quiet(own: int | None, limit_s: float, say, hold_s: float =
 @contextmanager
 def noticing(say, own: int | None = None, every_s: float = 5.0):
     """While the block runs, says which pytest, uvicorn or server processes other than `own` are running,
-    each folder and command once. Yields the set of them, which stays empty for an undisturbed block."""
+    each folder and command once, and if the machine leaves AC power. Yields the set of what it said,
+    which stays empty for an undisturbed block."""
     seen: set[str] = set()
     done = threading.Event()
 
     def watch() -> None:
         while not done.wait(every_s):
-            for process in others(own):
-                what = process.partition(" in ")[2]  # without the pid: a test loop is a new process every time
+            # Without the pid: a test loop is a new process every time.
+            found = [process.partition(" in ")[2] for process in others(own)]
+            if "AC Power" not in _out("pmset", "-g", "batt"):
+                found.append("not on AC power")
+            for what in found:
                 if what not in seen:
                     seen.add(what)
                     say(f"during the measurement: {what}")

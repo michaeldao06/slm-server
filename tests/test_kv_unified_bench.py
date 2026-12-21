@@ -192,13 +192,23 @@ def test_one_quiet_look_is_not_enough_when_a_test_loop_leaves_gaps(monkeypatch):
 
 def test_processes_that_appear_during_a_measurement_are_named_once_each(monkeypatch):
     rounds = iter([[], ["7 in /a: python -m pytest tests"], ["8 in /a: python -m pytest tests", "9 in /b: uvicorn app"]])
+    power = ["Now drawing from 'AC Power'"]
     monkeypatch.setattr(kv_unified, "others", lambda own: next(rounds, []))
+    monkeypatch.setattr(kv_unified, "_out", lambda *args: power[0])
     said = []
     with kv_unified.noticing(said.append, every_s=0.01) as seen:
         while len(said) < 2:
             pass
-    assert said == ["during the measurement: /a: python -m pytest tests", "during the measurement: /b: uvicorn app"]
-    assert seen == {"/a: python -m pytest tests", "/b: uvicorn app"}
+        power[0] = "Now drawing from 'Battery Power'"
+        while len(said) < 3:
+            pass
+    assert said == [
+        "during the measurement: /a: python -m pytest tests",
+        "during the measurement: /b: uvicorn app",
+        "during the measurement: not on AC power",
+    ]
+    assert seen == {"/a: python -m pytest tests", "/b: uvicorn app", "not on AC power"}
+    power[0] = "Now drawing from 'AC Power'"
     with kv_unified.noticing(said.append, every_s=0.01) as seen:
         pass
     assert seen == set()
