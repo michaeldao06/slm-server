@@ -44,7 +44,7 @@ import httpx
 
 from . import stats
 from .chunked_prefill import BASE_URL, CHART, REPO, ROWS, SCENARIOS, _out, chart_svg, load, others, stop, wait_until_quiet
-from .loadgen import RESULTS_DIR, Scenario, build_charts, environment, report_markdown, run_once
+from .loadgen import RESULTS_DIR, Scenario, build_charts, environment, report_markdown, run_once, server_identity
 
 PREDICTION = "Phase 6, kv_unified: predictions"
 IDLE = re.compile(r"idle after (\d+) requests: longest pause between two tokens of a request (\d+) ms")
@@ -123,7 +123,14 @@ async def measure(args: argparse.Namespace) -> int:
                 f"result. AC power, Low Power Mode off, no pytest, uvicorn or other server process before each run; GPU busy "
                 f"before the server started: {'/'.join(map(str, gpu))}%."
             )
-            meta = {**environment(), "base_url": BASE_URL, "model": model, "engine": metrics["engine"], "note": note}
+            meta = {
+                **environment(),
+                "base_url": BASE_URL,
+                "model": model,
+                "engine": metrics["engine"],
+                "server": server_identity(metrics),
+                "note": note,
+            }
             runs = []
             for i in range(args.runs):
                 gpu = wait_until_quiet(server.pid, args.wait_minutes * 60, say)
@@ -142,17 +149,18 @@ async def measure(args: argparse.Namespace) -> int:
         except subprocess.TimeoutExpired:
             server.kill()
 
+    # The numbers first: a mistake in the report must not cost a measurement.
+    summaries = [run["summary"] for run in runs]
+    raw = {"meta": meta, "scenario": asdict(scenario), "runs": runs, "median": stats.median_summary(summaries)}
+    targets[1].write_text(json.dumps(raw, indent=1) + "\n")
+    engine_lines = [line for line in log_path.read_text().splitlines() if " slm.engine " in line]
+    targets[2].write_text("\n".join(["# the runner", *notes, "", "# the engine", *engine_lines]) + "\n")
     charts = build_charts(args.out, runs)
     for name, (_, svg) in charts.items():
         (RESULTS_DIR / name).write_text(svg)
     targets[0].write_text(
         report_markdown(f"{args.out} ({scenario.name})", meta, scenario, runs, {n: alt for n, (alt, _) in charts.items()})
     )
-    summaries = [run["summary"] for run in runs]
-    raw = {"meta": meta, "scenario": asdict(scenario), "runs": runs, "median": stats.median_summary(summaries)}
-    targets[1].write_text(json.dumps(raw, indent=1) + "\n")
-    engine_lines = [line for line in log_path.read_text().splitlines() if " slm.engine " in line]
-    targets[2].write_text("\n".join(["# the runner", *notes, "", "# the engine", *engine_lines]) + "\n")
     print(f"wrote {', '.join(str(p) for p in targets)}")
     return 1 if seen or any(s["errors"] for s in summaries) else 0
 
