@@ -11,6 +11,10 @@ A scenario sets one of two ways to offer load:
   seeded Poisson times whatever the server is doing, with no cap on how many
   are in flight, so two servers see the same arrivals and a slow one builds a
   queue. Every run replays the same arrival times.
+By default every run also sends the same requests in the same order, so what
+one request waits behind is the same each time. With `vary_order`
+(--vary-order) each run after the first shuffles the order with a seed of its
+own; the requests, and in an open loop the arrival times, stay as they were.
 `warmup_requests` run first, one at a time in an open loop, and are not
 measured.
 
@@ -112,6 +116,7 @@ class Scenario:
     description: str = ""
     duration_s: float | None = None  # fixed-duration mode: seconds of sending after the ramp-up
     ramp_up_s: float = 0.0  # requests sent this early in a run are not measured
+    vary_order: bool = False  # every run after the first sends the requests in an order of its own
 
     def __post_init__(self) -> None:
         if (self.concurrency is None) == (self.arrival_rate is None):
@@ -219,13 +224,15 @@ def _blocks(scenario: Scenario) -> Iterator[list[PlannedRequest]]:
         mix = _mix(rng, scenario, scenario.num_requests)
 
 
-def measured_requests(scenario: Scenario) -> Iterator[PlannedRequest]:
-    """What a run sends after its warm-up, in the order it sends it: num_requests
-    requests, or in fixed-duration mode as many as are asked for. In an open loop
-    each carries its arrival time."""
+def measured_requests(scenario: Scenario, run: int = 0) -> Iterator[PlannedRequest]:
+    """What run number `run` (from 0) sends after its warm-up, in the order it
+    sends it: num_requests requests, or in fixed-duration mode as many as are
+    asked for. In an open loop each carries its arrival time."""
     blocks = _blocks(scenario)
     first = next(blocks)[scenario.warmup_requests :]
     every = itertools.chain([first], blocks) if scenario.duration_s is not None else [first]
+    if scenario.vary_order and run:  # shuffled within a block, so that the mix stays balanced
+        every = (random.Random(f"order:{scenario.seed}:{run}:{n}").sample(b, len(b)) for n, b in enumerate(every))
     requests = (r for block in every for r in block)
     if scenario.arrival_rate is None:
         yield from requests
@@ -397,7 +404,7 @@ def exclusivity_problems(before: dict, after: dict, sent: int) -> list[str]:
     return problems
 
 
-async def run_once(client: httpx.AsyncClient, model: str, scenario: Scenario) -> dict:
+async def run_once(client: httpx.AsyncClient, model: str, scenario: Scenario, run: int = 0) -> dict:
     """One run: warm-up, then the measured requests. Raises ServerNotIdle
     before sending anything if the server is busy. The run's `problems` list
     is non-empty if the server's counters show it also served someone else.
@@ -411,7 +418,7 @@ async def run_once(client: httpx.AsyncClient, model: str, scenario: Scenario) ->
         failed = [r["error"] for r in warm_records if r["error"]]
         if failed:
             raise RuntimeError(f"warm-up request failed: {failed[0]}")
-    requests, cutoff = measured_requests(scenario), scenario.cutoff_s
+    requests, cutoff = measured_requests(scenario, run), scenario.cutoff_s
     window = (scenario.ramp_up_s, cutoff) if scenario.windowed else None
     if scenario.arrival_rate is None:
         records, wall_s = await closed_loop(client, model, scenario, requests, cutoff_s=cutoff, window=window)
@@ -419,12 +426,12 @@ async def run_once(client: httpx.AsyncClient, model: str, scenario: Scenario) ->
         requests = list(itertools.takewhile(lambda r: r.arrival_s < cutoff, requests))
         records, wall_s = await open_loop(client, model, scenario, requests, window)
     after = await read_counters(client)
-    run = {
+    result = {
         "server_counters": {"before": before, "after": after},
         "problems": exclusivity_problems(before, after, len(warmup) + len(records)),
     }
     if window is None:
-        return {"summary": stats.summarize(records, wall_s), "requests": records, **run}
+        return {"summary": stats.summarize(records, wall_s), "requests": records, **result}
     # An open loop goes by the schedule, so that every run leaves out the same requests.
     sent = "started_s" if scenario.arrival_rate is None else "scheduled_s"
     discarded = [r for r in records if r[sent] < scenario.ramp_up_s]
@@ -433,7 +440,7 @@ async def run_once(client: httpx.AsyncClient, model: str, scenario: Scenario) ->
         raise RuntimeError(f"no request was sent after the {scenario.ramp_up_s:g} s ramp-up window: nothing was measured")
     window_s = scenario.duration_s if scenario.duration_s is not None else wall_s - scenario.ramp_up_s
     summary = stats.summarize_window(measured, discarded, scenario.ramp_up_s, window_s)
-    return {"summary": summary, "requests": measured, "discarded": discarded, **run}
+    return {"summary": summary, "requests": measured, "discarded": discarded, **result}
 
 
 def _command(*args: str) -> str:
@@ -557,6 +564,15 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
     lines += [
         "## Method",
         "",
+        *(
+            [
+                f"- Run 1 sends the requests in the scenario's order; each later run sends the same requests in an order shuffled with a seed of its own (seed {sc.seed} and the run's number)"
+                + (f", within each block of {sc.num_requests}" if sc.duration_s is not None else "")
+                + ". The by-bucket tables pool the runs, so they average over these orders."
+            ]
+            if sc.vary_order
+            else []
+        ),
         "- TTFT is measured at the client from sending the request to the first content delta, so it includes time spent queued behind other requests.",
         *(
             [_window_method(sc)]
@@ -645,7 +661,7 @@ def write_json(path: Path, data: dict) -> None:
 
 async def main_async(args: argparse.Namespace) -> int:
     scenario = Scenario.load(args.scenario)
-    overrides = {"duration_s": args.duration, "ramp_up_s": args.ramp_up}
+    overrides = {"duration_s": args.duration, "ramp_up_s": args.ramp_up, "vary_order": args.vary_order or None}
     scenario = replace(scenario, **{key: value for key, value in overrides.items() if value is not None})
     out = args.out or f"{scenario.name}-{datetime.now():%Y%m%d-%H%M%S}"
     targets = [RESULTS_DIR / f"{out}.md", RESULTS_DIR / f"{out}.json"]
@@ -683,7 +699,7 @@ async def main_async(args: argparse.Namespace) -> int:
         try:
             for i in range(args.runs):
                 print(f"run {i + 1}/{args.runs}: {measured_extent(scenario)}, {offered_load(scenario)} ...", flush=True)
-                runs.append(await run_once(client, model, scenario))
+                runs.append(await run_once(client, model, scenario, i))
                 write_json(targets[1], raw)
                 if runs[-1]["problems"]:
                     raise RuntimeError(f"run {i + 1} was not the server's only traffic: {'; '.join(runs[-1]['problems'])}")
@@ -731,6 +747,7 @@ def main() -> None:
     ap.add_argument("--note", default="", help="free text recorded in the results, e.g. server settings")
     ap.add_argument("--duration", type=float, help="fixed-duration mode: seconds of sending after the ramp-up (duration_s)")
     ap.add_argument("--ramp-up", type=float, help="seconds at the start of each run that are not measured (ramp_up_s)")
+    ap.add_argument("--vary-order", action="store_true", help="shuffle the request order of every run after the first (vary_order)")
     sys.exit(asyncio.run(main_async(ap.parse_args())))
 
 

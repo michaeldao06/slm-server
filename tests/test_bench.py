@@ -1063,7 +1063,7 @@ def cli_args(tmp_path, **overrides) -> argparse.Namespace:
     scenario_file.write_text(
         json.dumps(dict(name="toy", concurrency=2, num_requests=4, warmup_requests=1, seed=3, prompt_words=[40], max_tokens=[4, 8]))
     )
-    defaults = {"scenario": scenario_file, "base_url": "http://test", "runs": 2, "out": "toy", "note": "", "duration": None, "ramp_up": None}
+    defaults = {"scenario": scenario_file, "base_url": "http://test", "runs": 2, "out": "toy", "note": "", "duration": None, "ramp_up": None, "vary_order": False}
     return argparse.Namespace(**{**defaults, **overrides})
 
 
@@ -1133,12 +1133,12 @@ async def test_runs_reach_the_disk_as_they_finish_so_a_late_failure_keeps_them(m
     on_disk = []
     real_run_once = loadgen.run_once
 
-    async def failing_third_run(client, model, sc):
+    async def failing_third_run(client, model, sc, run):
         if path.exists():
             on_disk.append(json.loads(path.read_text()))
         if len(on_disk) == 3:  # the file is there before the first run and after each one
             raise RuntimeError("warm-up request failed: boom")
-        return await real_run_once(client, model, sc)
+        return await real_run_once(client, model, sc, run)
 
     path = tmp_path / "toy.json"
     monkeypatch.setattr(loadgen, "run_once", failing_third_run)
@@ -1163,11 +1163,11 @@ async def test_an_interrupted_command_marks_the_result_and_lets_the_interrupt_th
     real_run_once = loadgen.run_once
     calls = []
 
-    async def cancelled_second_run(client, model, sc):
+    async def cancelled_second_run(client, model, sc, run):
         calls.append(1)
         if len(calls) == 2:
             raise asyncio.CancelledError
-        return await real_run_once(client, model, sc)
+        return await real_run_once(client, model, sc, run)
 
     monkeypatch.setattr(loadgen, "run_once", cancelled_second_run)
     with pytest.raises(asyncio.CancelledError):
@@ -1862,3 +1862,48 @@ async def test_the_command_line_turns_the_window_on_and_the_result_says_so(monke
     plain = (tmp_path / "plain.md").read_text()
     assert "Throughput is the sum of" in plain and "They are included" in plain and "ramp-up" not in plain
     assert "discarded" not in json.loads((tmp_path / "plain.json").read_text())["runs"][0]
+
+
+def test_every_run_sends_the_same_order_unless_asked_to_vary_it():
+    fixed = scenario()
+    assert not fixed.vary_order
+    for run in (0, 1, 2):
+        assert list(loadgen.measured_requests(fixed, run)) == plan(fixed)[1]
+
+    varied = replace(fixed, vary_order=True)
+    assert plan(varied) == plan(fixed)
+    orders = [list(loadgen.measured_requests(varied, run)) for run in (0, 1, 2)]
+    assert orders[0] == plan(fixed)[1]  # the first run is the one the default sends
+    assert len({tuple(r.index for r in order) for order in orders}) == 3
+    for order in orders:
+        assert sorted(order, key=lambda r: r.index) == plan(fixed)[1]  # the same requests, prompts and seeds included
+    assert orders == [list(loadgen.measured_requests(varied, run)) for run in (0, 1, 2)]  # and repeatable
+
+    # a fixed duration is shuffled block by block, so the mix stays balanced however far a run gets
+    stream = list(itertools.islice(loadgen.measured_requests(replace(varied, duration_s=60.0), 1), 24))
+    assert stream[:12] == orders[1] and sorted(r.index for r in stream[12:]) == list(range(12, 24))
+    assert [r.index for r in stream[12:]] != list(range(12, 24))
+
+    # an open loop keeps its arrival times and deals the requests out over them differently
+    arriving = open_scenario(vary_order=True)
+    first, second = (list(loadgen.measured_requests(arriving, run)) for run in (0, 1))
+    assert [r.arrival_s for r in first] == [r.arrival_s for r in second] == loadgen.arrival_times(arriving, 8)
+    assert [r.index for r in first] != [r.index for r in second]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("vary", [False, True])
+async def test_the_runs_of_a_command_vary_their_order_only_with_the_flag(monkeypatch, tmp_path, vary):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    args = cli_args(tmp_path, runs=3, vary_order=vary)
+    args.scenario.write_text(
+        json.dumps(dict(name="toy", concurrency=1, num_requests=8, warmup_requests=1, seed=3, prompt_words=[40], max_tokens=[4, 8]))
+    )
+    assert await loadgen.main_async(args) == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    orders = [[r["index"] for r in sorted(run["requests"], key=lambda r: r["started_s"])] for run in result["runs"]]
+    assert orders[0] == list(range(8)) and all(sorted(order) == list(range(8)) for order in orders)
+    assert len({tuple(order) for order in orders}) == (3 if vary else 1)
+    assert result["scenario"]["vary_order"] is vary
+    assert ("in an order shuffled with a seed of its own" in (tmp_path / "toy.md").read_text()) is vary
