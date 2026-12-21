@@ -12,7 +12,9 @@ first token, by mode. An existing chart is never overwritten.
 
 Headline numbers are the per-metric medians over a result's runs. "Short
 requests" are those with the scenario's smallest max_tokens, and their
-percentiles are taken over all runs pooled, as in the loadgen reports.
+percentiles are taken over all runs pooled, as in the loadgen reports. So are
+the rows per bucket, which give the p50 and max of the requests' longest token
+gaps. A number a result did not record reads "n/a".
 """
 
 import argparse
@@ -32,6 +34,8 @@ ROWS = [
     ("Short requests: latency p50 (s)", "short_latency_s_p50", "{:.2f}"),
     ("Short requests: latency p99 (s)", "short_latency_s_p99", "{:.2f}"),
     ("Per-request decode tok/s, p50", "decode_tok_s_p50", "{:.1f}"),
+    ("Longest token gap per request, p50 (s)", "max_gap_s_p50", "{:.3f}"),
+    ("Longest token gap per request, max (s)", "max_gap_s_max", "{:.3f}"),
     ("Wall time of a run (s)", "wall_s", "{:.1f}"),
     ('Ended with finish_reason "length"', "finish_length_frac", "{:.0%}"),
     ("Errors", "errors", "{:.0f}"),
@@ -57,12 +61,30 @@ def load(name: str) -> dict:
         short_latency_s_p99=short["latency_s_p99"],
         runs=len(summaries),
         result=name,
+        gap_buckets=stats.gap_buckets(pooled),
     )
     return numbers
 
 
+def _cell(value, fmt: str) -> str:
+    return "n/a" if value is None else fmt.format(value)
+
+
+def _bucket_gaps(numbers: dict, key: str, bucket: str) -> str:
+    gaps = numbers["gap_buckets"][key].get(bucket, {})
+    if gaps.get("p50") is None:
+        return "n/a"
+    return f"{gaps['p50']:.3f} / {gaps['max']:.3f}"
+
+
 def table(modes: dict[str, dict]) -> str:
-    rows = [[label] + [fmt.format(numbers[key]) for numbers in modes.values()] for label, key, fmt in ROWS]
+    rows = [[label] + [_cell(numbers.get(key), fmt) for numbers in modes.values()] for label, key, fmt in ROWS]
+    for key in ("max_tokens", "prompt_words"):
+        for bucket in sorted({b for numbers in modes.values() for b in numbers["gap_buckets"][key]}, key=int):
+            rows.append(
+                [f"Longest token gap p50 / max (s), {key} {bucket}"]
+                + [_bucket_gaps(numbers, key, bucket) for numbers in modes.values()]
+            )
     rows.append(["Runs (result)"] + [f"{numbers['runs']} (`{numbers['result']}`)" for numbers in modes.values()])
     return stats.markdown_table(["metric"] + list(modes), rows)
 

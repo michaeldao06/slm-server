@@ -28,7 +28,7 @@ def distinct_requests(records: list[dict]) -> int:
 
 
 def _values(records: list[dict], key: str) -> list[float]:
-    return [r[key] for r in records if r[key] is not None]
+    return [r[key] for r in records if r.get(key) is not None]  # results from before a field existed lack it
 
 
 def _fraction(records: list[dict], finish_reason: str) -> float | None:
@@ -57,6 +57,8 @@ def summarize(records: list[dict], wall_s: float) -> dict:
         for p in (50, 95, 99):
             summary[f"{key}_p{p}"] = percentile(_values(ok, key), p)
         summary[f"{key}_max"] = max(_values(ok, key), default=None)
+    summary["max_gap_s_p50"] = percentile(_values(ok, "max_gap_s"), 50)
+    summary["max_gap_s_max"] = max(_values(ok, "max_gap_s"), default=None)
     lags = [r["started_s"] - r["scheduled_s"] for r in records if r.get("scheduled_s") is not None]
     if lags:  # an open loop: how late the client was in sending, the largest of them
         summary["arrival_lag_s_max"] = max(lags)
@@ -90,9 +92,19 @@ def breakdown(records: list[dict], key: str) -> list[dict]:
                 "latency_s_p99": percentile(_values(group, "latency_s"), 99),
                 "latency_s_max": max(_values(group, "latency_s"), default=None),
                 "finish_length_frac": _fraction(group, "length"),
+                "max_gap_s_p50": percentile(_values(group, "max_gap_s"), 50),
+                "max_gap_s_max": max(_values(group, "max_gap_s"), default=None),
             }
         )
     return rows
+
+
+def gap_buckets(records: list[dict]) -> dict:
+    """{request field: {bucket: p50 and max of the requests' longest token gaps}}, for the result JSON."""
+    return {
+        key: {str(b[key]): {"p50": b["max_gap_s_p50"], "max": b["max_gap_s_max"]} for b in breakdown(records, key)}
+        for key in ("max_tokens", "prompt_words")
+    }
 
 
 def headline_spec(n: int) -> list[tuple[str, str, str]]:
@@ -112,6 +124,8 @@ def headline_spec(n: int) -> list[tuple[str, str, str]]:
         ("latency_s_p95", "Latency p95 (s)", "{:.2f}"),
         (f"latency_s_{top[0]}", f"Latency {top[1]} (s){note}", "{:.2f}"),
         ("decode_tok_s_p50", "Per-request decode tok/s, p50", "{:.1f}"),
+        ("max_gap_s_p50", "Longest token gap per request, p50 (s)", "{:.3f}"),
+        ("max_gap_s_max", "Longest token gap per request, max (s)", "{:.3f}"),
         ("output_tokens", "Output tokens", "{:.0f}"),
         ("wall_s", "Wall time (s)", "{:.1f}"),
         ("finish_length_frac", 'Ended with finish_reason "length"', "{:.0%}"),
@@ -129,6 +143,8 @@ def breakdown_spec(few: bool) -> list[tuple[str, str, str]]:
         ("latency_s_p50", "latency p50 (s)", "{:.2f}"),
         ("latency_s_max", "latency max (s)", "{:.2f}") if few else ("latency_s_p99", "latency p99 (s)", "{:.2f}"),
         ("finish_length_frac", '"length"', "{:.0%}"),
+        ("max_gap_s_p50", "longest gap p50 (s)", "{:.3f}"),
+        ("max_gap_s_max", "longest gap max (s)", "{:.3f}"),
     ]
 
 

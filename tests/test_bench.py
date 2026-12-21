@@ -1369,7 +1369,7 @@ def test_under_a_hundred_requests_the_top_percentile_is_reported_as_the_maximum(
 
     _, rows = stats.headline_rows([stats.summarize(timed(120), wall_s=10.0)])
     assert row(rows, "Latency p99") == ["Latency p99 (s)", "118.81"]
-    assert row(rows, "Requests measured")[1] == "120" and not [r for r in rows if "max" in r[0]]
+    assert row(rows, "Requests measured")[1] == "120" and not [r for r in rows if r[0].startswith(("TTFT max", "Latency max"))]
 
     # one run short of a hundred puts every column on the maximum
     _, rows = stats.headline_rows([stats.summarize(timed(120), 10.0), stats.summarize(timed(99), 10.0), stats.summarize(timed(120), 10.0)])
@@ -1386,15 +1386,16 @@ def test_breakdown_counts_distinct_requests_because_replayed_runs_add_none():
     buckets = stats.breakdown(pooled, "max_tokens")
     assert [(b["max_tokens"], b["requests"], b["distinct_requests"]) for b in buckets] == [(32, 60, 20), (256, 60, 20)]
     header, rows = stats.breakdown_rows(pooled, "max_tokens", "max_tokens")
-    assert header[-2] == "latency max (s)" and [r[-2] for r in rows] == ["40.00", "39.00"]
+    top = header.index("latency max (s)")
+    assert [r[top] for r in rows] == ["40.00", "39.00"]
     assert [r[1] for r in rows] == ["60", "60"]  # the pooled count stays visible
 
     many = [record(index=i, max_tokens=32, latency_s=float(i + 1)) for i in range(150)]
     header, rows = stats.breakdown_rows(many * 2, "max_tokens", "max_tokens")
-    assert header[-2] == "latency p99 (s)" and rows[0][-2] == "149.00"
+    assert rows[0][header.index("latency p99 (s)")] == "149.00" and "latency max (s)" not in header
     # a table with a short bucket and a long one uses one statistic down the column
     header, rows = stats.breakdown_rows(many + [record(index=i, max_tokens=256) for i in range(10)], "max_tokens", "max_tokens")
-    assert header[-2] == "latency max (s)" and rows[0][-2] == "150.00"
+    assert rows[0][header.index("latency max (s)")] == "150.00" and "latency p99 (s)" not in header
 
 
 def test_the_latency_chart_marks_the_maximum_unless_there_are_enough_requests_for_a_p99():
@@ -1635,3 +1636,100 @@ async def test_a_shared_prefix_report_does_not_claim_the_prompts_diverge_at_once
     assert await loadgen.main_async(args) == 0
     plain = (tmp_path / "plain.md").read_text()
     assert "limited to the chat template's leading token" in plain and "Shared prefix" not in plain and "| prompt words |" in plain
+
+
+def streaming_transport(clock: list[float], script: list[tuple[float, str | None]]) -> httpx.MockTransport:
+    """A server that answers with one SSE chunk per (seconds since the previous one, content) of
+    `script`, moving `clock` along as it goes; content None is a delta without any."""
+
+    async def body():
+        for seconds, content in script:
+            clock[0] += seconds
+            delta = {} if content is None else {"content": content}
+            yield f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': None}]})}\n\n".encode()
+        yield f"data: {json.dumps({'choices': [], 'usage': {'prompt_tokens': 5, 'completion_tokens': 4}})}\n\n".encode()
+        yield b"data: [DONE]\n\n"
+
+    return httpx.MockTransport(lambda request: httpx.Response(200, content=body()))
+
+
+@pytest.mark.anyio
+async def test_a_record_carries_its_longest_gap_between_content_deltas(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(loadgen, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    sc = scenario()
+    request = plan(sc)[1][0]
+
+    async def gap(script) -> float | None:
+        async with httpx.AsyncClient(transport=streaming_transport(clock, script), base_url="http://test") as client:
+            result = await loadgen.send(client, "m", sc, request, clock[0])
+        assert result["error"] is None
+        return result["max_gap_s"]
+
+    # 9 s to the first content and 7 s from the last to the end of the stream are not gaps between tokens
+    assert await gap([(0.0, ""), (9.0, "a"), (0.5, "b"), (3.0, "c"), (1.0, "d"), (7.0, None)]) == pytest.approx(3.0)
+    # a chunk without content in between does not split a gap
+    assert await gap([(1.0, "a"), (2.0, None), (2.0, "b")]) == pytest.approx(4.0)
+    assert await gap([(1.0, "a"), (5.0, None)]) is None  # one delta: no gap
+    assert await gap([(1.0, None)]) is None
+
+
+def test_gaps_are_reported_as_p50_and_max_per_bucket_and_overall():
+    gaps = [(32, 0.1), (32, 0.2), (32, 0.6), (256, 2.0), (256, 4.0), (256, None)]
+    records = [record(index=i, max_tokens=m, max_gap_s=g) for i, (m, g) in enumerate(gaps)]
+    records.append(record(index=9, error="boom", latency_s=None, ttft_s=None, completion_tokens=None, max_gap_s=99.0))
+    summary = stats.summarize(records, wall_s=1.0)
+    assert (summary["max_gap_s_p50"], summary["max_gap_s_max"]) == (0.6, 4.0)
+
+    _, rows = stats.headline_rows([summary])
+    assert row(rows, "Longest token gap per request, p50")[1] == "0.600"
+    assert row(rows, "Longest token gap per request, max")[1] == "4.000"
+    header, rows = stats.breakdown_rows(records, "max_tokens", "max_tokens")
+    assert header[-2:] == ["longest gap p50 (s)", "longest gap max (s)"]
+    assert [(r[0], r[-2], r[-1]) for r in rows] == [("32", "0.200", "0.600"), ("256", "3.000", "4.000")]
+    assert stats.gap_buckets(records) == {
+        "max_tokens": {"32": {"p50": 0.2, "max": 0.6}, "256": {"p50": 3.0, "max": 4.0}},
+        "prompt_words": {"50": {"p50": 0.6, "max": 4.0}},
+    }
+
+    # records from before the field existed, and runs that were not streamed, have no gap to report
+    old = stats.summarize([record()], wall_s=1.0)
+    assert (old["max_gap_s_p50"], old["max_gap_s_max"]) == (None, None)
+    assert row(stats.headline_rows([old])[1], "Longest token gap per request, max")[1] == "n/a"
+    assert stats.breakdown_rows([record()], "max_tokens", "max_tokens")[1][0][-1] == "n/a"
+
+
+@pytest.mark.anyio
+async def test_a_result_has_the_gaps_in_its_json_and_its_report(monkeypatch, tmp_path):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    assert await loadgen.main_async(cli_args(tmp_path)) == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert all(r["max_gap_s"] >= 0 for run in result["runs"] for r in run["requests"])
+    assert all(run["summary"]["max_gap_s_max"] >= run["summary"]["max_gap_s_p50"] >= 0 for run in result["runs"])
+    assert set(result["median"]) >= {"max_gap_s_p50", "max_gap_s_max"}
+    buckets = result["max_gap_by_bucket"]
+    assert (sorted(buckets["max_tokens"]), sorted(buckets["prompt_words"])) == (["4", "8"], ["40"])
+    report = (tmp_path / "toy.md").read_text()
+    assert "| Longest token gap per request, p50 (s) |" in report and "| Longest token gap per request, max (s) |" in report
+    assert report.count("| longest gap p50 (s) | longest gap max (s) |") == 2  # by max_tokens and by prompt length
+
+
+def test_compare_shows_the_gaps_and_says_na_for_a_result_without_them(monkeypatch, tmp_path):
+    monkeypatch.setattr(compare, "RESULTS_DIR", tmp_path)
+
+    def result(name: str, gaps: dict) -> None:
+        requests = [record(index=0, max_tokens=32, **gaps.get(0, {})), record(index=1, max_tokens=256, **gaps.get(1, {}))]
+        runs = [{"summary": stats.summarize(requests, 10.0), "requests": requests}]
+        if not gaps:  # as the committed results are: no such key at all
+            del runs[0]["summary"]["max_gap_s_p50"], runs[0]["summary"]["max_gap_s_max"]
+        (tmp_path / f"{name}.json").write_text(json.dumps({"runs": runs}))
+
+    result("new", {0: {"max_gap_s": 0.25}, 1: {"max_gap_s": 12.5}})
+    result("old", {})
+    table = compare.table({"new": compare.load("new"), "old": compare.load("old")})
+    assert "| Longest token gap per request, p50 (s) | 6.375 | n/a |" in table
+    assert "| Longest token gap per request, max (s) | 12.500 | n/a |" in table
+    assert "| Longest token gap p50 / max (s), max_tokens 32 | 0.250 / 0.250 | n/a |" in table
+    assert "| Longest token gap p50 / max (s), max_tokens 256 | 12.500 / 12.500 | n/a |" in table
+    assert "| Longest token gap p50 / max (s), prompt_words 50 | 6.375 / 12.500 | n/a |" in table

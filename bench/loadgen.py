@@ -208,6 +208,7 @@ async def send(client: httpx.AsyncClient, model: str, scenario: Scenario, req: P
         "scheduled_s": req.arrival_s,
         "ttft_s": None,
         "latency_s": None,
+        "max_gap_s": None,
         "prompt_tokens": None,
         "completion_tokens": None,
         "decode_tok_s": None,
@@ -215,7 +216,7 @@ async def send(client: httpx.AsyncClient, model: str, scenario: Scenario, req: P
         "error": None,
     }
     usage = None
-    t_first = t_last = None
+    t_first = t_last = max_gap = None
     t0 = time.perf_counter()
     record["started_s"] = t0 - t_run
     try:
@@ -233,8 +234,12 @@ async def send(client: httpx.AsyncClient, model: str, scenario: Scenario, req: P
                     usage = chunk.get("usage") or usage
                     for choice in chunk["choices"]:
                         if choice["delta"].get("content"):
-                            t_last = time.perf_counter()
-                            t_first = t_first or t_last
+                            now = time.perf_counter()
+                            if t_first is None:
+                                t_first = now
+                            else:
+                                max_gap = max(max_gap or 0.0, now - t_last)
+                            t_last = now
                         record["finish_reason"] = choice["finish_reason"] or record["finish_reason"]
         else:
             resp = await client.post("/v1/chat/completions", json=body)
@@ -250,6 +255,7 @@ async def send(client: httpx.AsyncClient, model: str, scenario: Scenario, req: P
         return record
 
     record["latency_s"] = time.perf_counter() - t0
+    record["max_gap_s"] = max_gap
     record["prompt_tokens"] = usage["prompt_tokens"]
     record["completion_tokens"] = usage["completion_tokens"]
     if t_first is not None:
@@ -435,6 +441,8 @@ def report_markdown(title: str, meta: dict, scenario: Scenario, runs: list[dict]
         "- TTFT is measured at the client from sending the request to the first content delta, so it includes time spent queued behind other requests.",
         "- Throughput is the sum of `usage.completion_tokens` over the measured requests divided by the wall time of the measured window. Warm-up requests are excluded.",
         "- Per-request decode tok/s is (completion_tokens - 1) / (last delta - first delta).",
+        "- A request's longest token gap is the longest time between two consecutive content deltas as the client received them. The wait for the first delta is not a gap (that is TTFT), and a request with fewer than two deltas, or one that was not streamed, has none. "
+        "The tables give its median and its largest value; in a median column of the results table the largest is the median of the runs' largest.",
         "- Percentiles use linear interpolation between closest ranks. A p99 needs at least 100 requests to be anything but the largest value, so a table or chart built from fewer reports the maximum under that name instead. "
         "Runs of a scenario replay the same requests, so pooling them adds none: it is the number of distinct requests that is compared with 100.",
         *(
@@ -561,6 +569,7 @@ async def main_async(args: argparse.Namespace) -> int:
     raw["status"] = "complete"
     if len(runs) > 1:
         raw["median"] = stats.median_summary(summaries)
+    raw["max_gap_by_bucket"] = stats.gap_buckets(pooled)
     write_json(targets[1], raw)
     charts = build_charts(out, runs)
     for name, (_, svg) in charts.items():
