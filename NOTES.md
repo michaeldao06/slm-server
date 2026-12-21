@@ -965,3 +965,37 @@ What this means for the benchmarks, written after the timing test and before any
 - The dry run of the timing script on the tiny model was seen before the Phi-4-mini run and after the prediction was committed. It showed the pass counts (2 and 1) and that a step of exactly 512 tokens costs less under unified than one of 519.
 - bench/chunked_prefill.py: `chart_svg` takes the metric columns as an argument so that Phase 6's chart can add the pause. The Phase 5.5 chart from the old and the new code is the same string for the same input (checked). New benchmark code is in new files: bench/kv_unified_step.py, bench/kv_unified.py, bench/kv_unified_check.py.
 - PLAN.md's TODO also asks for the gap between tokens in loadgen and for a run with staggered arrivals. Neither is in the brief, and loadgen is another agent's file. Not done.
+
+## 2026-12-21 — Phase 6, step 3: correctness, and a llama.cpp behaviour that had to be fixed first
+
+`bench/kv_unified_check.py` (e803c67): bench.chunked_check with the layout as one more thing varied. 16 questions behind preambles of 0, 450 and 1,400 words (prompts of 10 to 1,516 tokens), 200 new tokens, greedy, through the HTTP API. The reference is each request alone on the Phase 5 server (a stream per sequence, prompt decoded whole), which gives the sequential engine's replies (16 of 16, checked again at the end of each run). Servers with `SLM_KV_UNIFIED=1` at chunk 0 and 512, with 8 and 16 slots, get the requests alone and then together, one every 0.25 s. Every logits row is compared with the same step of the reference, with Phase 5's control: the same comparison against the wrong question's reference (median 28.8, never under 4.32). Untimed.
+
+**First run, as built in 8c372d3: failed.** In all four configurations, alone as well as together, 14 of 16 replies differed from solo, from the first token in four of them, with shifts of 2.1 at the median and up to 10.8 over the reference's top logits. Not near-ties (margins up to 1.0) and not a mix-up either: the replies read well, the "alone" numbers were the same to four decimals whatever the chunk and the slots, and the tiny model showed nothing (shift 0.0000).
+
+**Cause**, in llama.cpp, found by reading and then confirmed by a probe. Phi-4-mini's file carries two sets of RoPE factors (`rope_factors_long`, `rope_factors_short`) and `phi3.rope.scaling.original_context_length = 4096`. `llama_model::get_rope_factors` (llama-model.cpp:2072) returns the long set when `cparams.n_ctx_seq > hparams.n_ctx_orig_yarn`. With a stream per sequence `n_ctx_seq` is 4096: short set. With `kv_unified`, `n_ctx_seq = n_ctx` (llama-context.cpp:290), the whole buffer, 32,768 or 65,536 cells: long set. So the shared buffer silently switched the model to its long-context mode for requests of at most 4,096 tokens. That is another function, not a wrong one, which is why the replies read well. The tiny model (qwen3) has one set of factors.
+
+**Fix** (08bbf1c), in `BatchedLlama.load()`, under unified only: read the model's original context length from its metadata; if one request's limit is within it and the buffer is past it, load the model again with that metadata value overridden to the buffer size (llama.cpp's `kv_overrides`), so the comparison above comes out as it does with a stream per sequence; and give the context the file's own value as `yarn_orig_ctx`, which is the only other place the value is used (llama-context.cpp:135), so nothing else changes. If a request's own limit is past the original context (`SLM_N_CTX` over 4096 for this model), nothing is overridden: llama.cpp picks the long set under both layouts. Cost: the model is loaded twice at start. Probe on Phi-4-mini, 8 x 4096, a 19-token prompt, logits against a stream per sequence: with the fix max |diff| 0.0000 on seq 0 and 0.0125 on seq 3; with the fix disabled 2.59. Tests: the override is applied in exactly that case and in none of four others, and the tiny model computes what it did. Suite 411 passed.
+
+**Second run, at 08bbf1c: passes.**
+
+| chunk | slots | pass | identical to solo | forks | shift: median | p99 | max |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 0 | 8 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 0 | 8 | together | 14 of 16 | 2 | 0.0352 | 0.1435 | 0.9333 |
+| 0 | 16 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 0 | 16 | together | 14 of 16 | 2 | 0.0382 | 0.1458 | 0.8746 |
+| 512 | 8 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 512 | 8 | together | 14 of 16 | 2 | 0.0350 | 0.1395 | 0.4013 |
+| 512 | 16 | alone | 16 of 16 | 0 | 0.0000 | 0.0000 | 0.0000 |
+| 512 | 16 | together | 14 of 16 | 2 | 0.0382 | 0.1441 | 1.1150 |
+
+- Alone, the shared buffer gives the reference's logits exactly, with and without chunks of 512 (26 steps carried a chunk).
+- Together, the same two requests fork in all four configurations, both where the reference's top two logits are nearly tied: question 10 at token 57 (margin 0.0006, shift at the fork 0.03 to 0.05) and question 12 at token 24 (margin 0.011, shift 0.02 to 0.03). Both took the reference's runner-up; against the wrong question's reference the same rows are 10.5 and 5.6 away. Verdict float drift for all eight, none unexplained.
+- The largest shift is one step in every together pass, question 11 at token 40 (0.40 to 1.12); the largest anywhere else is 0.24 to 0.34. It did not fork. I did not chase it: it is one step, far under the control's 4.32, and Phase 5's check has a column for exactly this.
+- The together passes did what they are for: 15 of 16 admissions into a running batch, up to 8 (or 16) running and up to 10 waiting, 10 to 13 moves to another seq id, and with chunk 512 every chunk step (21 to 23) carried the running requests' tokens too.
+
+The second run was in progress when Michael paused the session at 14:45 and the laptop slept until about 15:08; it finished at 15:12. Nothing in it is timed and its numbers do not depend on the clock, except that the 0.25 s between arrivals of one together pass was stretched by the sleep. Not repeated.
+
+What the first timing run (step 2) means in the light of this: it ran before the fix, so its shared-buffer contexts computed with the long factors. The factors are a tensor of the same size either way, so the amount of work is the same; the timing test is run again below at the fixed commit, which settles it.
+
+**Calls:** fixing this at all. The brief asks for flips only at near-ties, and a benchmark of a server that answers differently would compare different work (replies end at different lengths). The alternative, reporting "unified is not usable with this model" and stopping, would have left the Phase 6 question unanswered for a cause with a ten-line remedy. The fix touches only the unified path, which is off by default.
