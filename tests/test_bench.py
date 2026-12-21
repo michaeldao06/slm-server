@@ -266,7 +266,8 @@ def test_compare_puts_results_side_by_side_and_never_overwrites_the_chart(monkey
     assert "### two clients" in out and "### four clients" in out and out.count("| metric | one | other |") == 2
     assert "| Aggregate throughput (tok/s) | 9.3 | 13.7 |" in out and "| Aggregate throughput (tok/s) | 13.7 | 9.3 |" in out
     assert "| Short requests: latency p50 (s) | 11.00 | 3.00 |" in out
-    assert "| Short requests: latency p99 (s) | 11.98 | 3.98 |" in out
+    # one distinct short request: its 99th percentile is the largest value, and is called that
+    assert "| Short requests: latency max (s) (n < 100: no p99) | 12.00 | 4.00 |" in out and "latency p99" not in out
     assert "| Runs (result) | 3 (`slow`) | 3 (`fast`) |" in out
     svg = (tmp_path / "toy.money.svg").read_text()
     assert "two clients" in svg and "four clients" in svg and ">one</text>" in svg and ">12.0 s</text>" in svg
@@ -1907,3 +1908,56 @@ async def test_the_runs_of_a_command_vary_their_order_only_with_the_flag(monkeyp
     assert len({tuple(order) for order in orders}) == (3 if vary else 1)
     assert result["scenario"]["vary_order"] is vary
     assert ("in an order shuffled with a seed of its own" in (tmp_path / "toy.md").read_text()) is vary
+
+
+def write_result(path: Path, requests: int, latency: float, runs: int = 3, **fields) -> None:
+    """A loadgen result of `runs` replays of `requests` short requests (latencies latency + 1 .. latency + requests) and one long one."""
+    records = [record(index=i, max_tokens=32, latency_s=latency + i + 1, ttft_s=float(i + 1)) for i in range(requests)]
+    records.append(record(index=requests, max_tokens=256, latency_s=1.0, ttft_s=0.5))
+    run = {"summary": stats.summarize(records, 10.0), "requests": records}
+    path.write_text(json.dumps({"runs": [run] * runs, **fields}))
+
+
+@pytest.mark.parametrize("status", ["running", "interrupted", "failed: RuntimeError: warm-up request failed: boom"])
+def test_compare_refuses_a_partial_result(monkeypatch, tmp_path, capsys, status):
+    monkeypatch.setattr(compare, "RESULTS_DIR", tmp_path)
+    write_result(tmp_path / "whole.json", 4, 0.0, status="complete")
+    write_result(tmp_path / "old.json", 4, 0.0)  # no status: from before there was one
+    write_result(tmp_path / "part.json", 4, 0.0, runs=1, status=status)
+    argv = ["compare", "--out", "toy", "--group", "a", "one=whole", "other=old", "--group", "b", "one=whole", "other=part"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert compare.main() == 2
+    out = capsys.readouterr()
+    assert f"part.json is a partial result (status: {status})" in out.err
+    assert out.out == "" and not (tmp_path / "toy.money.svg").exists()  # not even the group that is fine
+
+    monkeypatch.setattr(sys, "argv", argv[:7])
+    assert compare.main() == 0
+
+
+def test_compare_calls_a_p99_the_maximum_below_a_hundred_distinct_requests(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(compare, "RESULTS_DIR", tmp_path)
+    write_result(tmp_path / "many.json", 120, 0.0)
+    write_result(tmp_path / "few.json", 40, 500.0)  # three runs: 120 short records, 40 distinct requests
+
+    def compared(out: str, *pairs: str) -> tuple[str, str]:
+        monkeypatch.setattr(sys, "argv", ["compare", "--out", out, "--group", "g", *pairs])
+        assert compare.main() == 0
+        return capsys.readouterr().out, (tmp_path / f"{out}.money.svg").read_text()
+
+    table, svg = compared("big", "one=many", "other=many")
+    assert "| Latency p99 (s) | 118.80 | 118.80 |" in table and "| Short requests: latency p99 (s) | 119.00 | 119.00 |" in table
+    assert "no p99" not in table and "Short requests: p99 latency" in svg
+
+    # one mode short of a hundred puts the whole row on the maximum, the other mode's too
+    table, svg = compared("mixed", "one=many", "other=few")
+    assert "| TTFT max (s) (n < 100: no p99) | 120.00 | 40.00 |" in table
+    assert "| Latency max (s) (n < 100: no p99) | 120.00 | 540.00 |" in table
+    assert "| Short requests: latency max (s) (n < 100: no p99) | 120.00 | 540.00 |" in table
+    assert "| Short requests: latency p99" not in table and "| TTFT p99" not in table
+    assert "Short requests: max latency" in svg and "p99" not in svg and ">540.0 s</text>" in svg
+
+    # the headline figures go by the requests of a run, the short ones by the short requests
+    write_result(tmp_path / "half.json", 99, 0.0)  # 99 short and 1 long: 100 a run
+    table, _ = compared("half", "one=half")
+    assert "| Latency p99 (s) |" in table and "| Short requests: latency max (s) (n < 100: no p99) |" in table
