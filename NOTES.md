@@ -846,3 +846,53 @@ State at the end (03:45): full suite 290 passed at af9b26c, run after the last t
 ## 2026-12-19 — Decision: Phase 5.5 gate failed
 
 Gate failed (Michael, 2026-12-19). The gate as written before the work, long requests faster than Phase 5 continuous with TTFT p50 and short p99 within 10%, is not met at any chunk size, and it is not replaced after the fact by the proposal in step 5. The code stays; `SLM_PREFILL_CHUNK` defaults to 0, so the server behaves as in Phase 5 unless chunking is turned on. Making chunking pay is a TODO in Phase 6 of PLAN.md: one pass per mixed step with the shared KV buffer (`kv_unified`, verified on Phi-4-mini first), measured with the longest gap between tokens per request and with staggered arrivals as well as the closed loop.
+
+## 2026-12-21 — Phase 6, kv_unified: predictions, written before any code or measurement
+
+Unattended run on Michael's brief: the Phase 6 TODO of PLAN.md, "does chunked prefill pay with the shared KV buffer". Work is on branch `kv-unified`, cut from `main` at 49fd19f as the brief says. Michael gave no prediction of his own. The gate is his, set before measuring and not mine to change: unified chunk 512 against same-day streams chunk 0, with 8 and with 16 clients: 256-token median at least 5% faster, throughput no more than 2% lower, short p99 no more than 10% worse.
+
+**Claude's prediction**, on my own account. In one sentence: the gate fails; the shared buffer does make a mixed step one pass, but the pass is rounded up to a further block of 32 tokens for the riders, and with 16 clients the shared buffer's own cost eats what is left.
+
+What I read before predicting, in llama.cpp at the pinned version (llama-cpp-python 0.3.35, source fetched again from PyPI): `llama_kv_cache::init_batch` calls `split_simple(n_ubatch)` when there is one stream and `split_equal(n_ubatch, true, 0)` otherwise. `split_simple` takes the tokens of a `llama_decode()` in batch order, up to `n_ubatch` a pass, whatever sequences they belong to. So with the shared buffer a step of n decode tokens and C prompt tokens is one pass if n + C fits `n_ubatch`, and the context has to be created with `n_ubatch` = chunk + slots for that (528 at chunk 512 with 16 slots; today it is 512, which would cut the step into a pass of 512 and a pass of up to 16, the second one in the expensive 4-to-8 band half the time). That is a reading, not a measurement; step 2 times it.
+
+Three costs I expect, each from numbers already in this file:
+
+1. The riders are not free. The matrix-matrix kernel works in blocks of 32 token columns (Phase 4: 33 sequences cost 59 ms more than 32). A step of 512 prompt tokens and 7 or 15 decode tokens is 17 blocks where the chunk alone is 16, so the riders cost about 58 ms a step where their own pass cost 141 ms (8 running) or 98 ms (16 running). The saving per chunk step is about 80 ms with 8 clients and 40 ms with 16, not a whole decode step.
+2. The shared buffer costs something in every step: in the Phase 5 replay it was 1.2% slower than consecutive ids over the workload with 8 sequences and 3.9 to 4.2% with 16 (a 16-sequence step at 102.4 ms against 96.5, prefill at 541 tok/s against 557).
+3. In a pass of 20 tokens or more the Metal attention kernel skips masked cells per group of 8 queries, not per query, so each rider attends over the cells of 8 sequences. I put that at under 1 ms per rider.
+
+The numbers come from a replay of the engine loop on paper (no model loaded): the real `Scheduler` planning the 48 requests with their token counts, a closed loop, the first wave in each of the three orders the chunk-0 runs of 2026-12-19 showed, plain step times by number of sequences from that night's engine logs, Phase 5.5's cost for a prompt pass, and the three costs above. Check on what is already measured, streams, model against 12-19: chunk 0 with 8 clients 36.8 / 17.08 / 52.95 against 36.8 tok/s / 17.31 s short p99 / 53.00 s 256-token median; chunk 512 36.4 / 20.00 / 53.26 against 36.4 / 20.11 / 53.34; with 16 clients chunk 0 58.7 / 29.54 / 56.27 against 58.5 / 29.58 / 56.33 and chunk 512 58.8 / 36.00 / 54.96 against 58.4 / 36.42 / 55.65. TTFT p50 it does not reproduce (2.07 s against 1.26 s at chunk 0 with 8 clients): that number hangs on the order of the first wave, as Phase 5.5 found, and I give it without confidence.
+
+| clients | layout, chunk | tok/s | TTFT p50 (s) | short p99 (s) | 256-token p50 (s) | longest pause between two tokens of a request (s) |
+|---|---|---:|---:|---:|---:|---:|
+| 8 | streams 0, same-day baseline | 36.8 | 1.2 to 2.0 | 17.3 | 53.0 | 11.8 |
+| 8 | unified 0 | 36.3 | 1.2 to 2.0 | 17.7 | 53.7 | 12.1 |
+| 8 | unified 512 | 37.5 | 1.3 | 19.5 | 51.4 | 1.1 |
+| 16 | streams 0, same-day baseline | 58.5 | 3.6 | 29.6 | 56.3 | 25.5 |
+| 16 | unified 0 | 55.9 | 3.8 | 30.5 | 59.3 | 26.2 |
+| 16 | unified 512 | 57.5 | 3.5 | 36.2 | 56.5 | 1.1 |
+
+The unified rows are the model's ratio to its own streams row applied to the 12-19 measurement, so that the model's small misses on streams do not carry over. The pause is the model's longest step; I add 5% for what a step does not include (reading the inbox, tokenizing arrivals).
+
+What I am claiming, for the scorecard:
+
+1. Streams chunk 0 reproduces 2026-12-19 within 2% on throughput, short p99 and the 256-token median at both client counts.
+2. Unified chunk 0 is slower than streams chunk 0 on every latency and on throughput: 1 to 2% with 8 clients, 4 to 5% with 16.
+3. Unified chunk 512, 8 clients: 256-token median 3% faster than streams chunk 0 (2 to 4%), throughput 2% higher (1 to 3%), short p99 13% worse (9 to 16%).
+4. Unified chunk 512, 16 clients: 256-token median within 1.5% of streams chunk 0 either way, throughput 1 to 3% lower, short p99 22% worse (18 to 26%).
+5. The longest pause falls from about 12 s and 26 s to about 1.1 s (1.0 to 1.3 s) with chunk 512.
+6. The gate fails: the 256-token clause at both client counts, the short p99 clause at 16 clients for certain and at 8 clients probably, and the throughput clause is close to its limit with 16 clients.
+7. The timing test shows one pass under unified and two under streams, and shows the block: a mixed step of 512 + n tokens costs 40 to 70 ms more than the chunk alone, where under streams it costs a decode step more (about 140 ms with 8 sequences, 100 ms with 16).
+
+How sure. The direction of every claim: fairly. Claim 4's throughput against the 2% limit: a coin toss. If the block rounding does not apply to a pass this large (the model's "no rounding" variant), unified chunk 512 comes out at 38.4 tok/s and a 50.2 s median with 8 clients (5.3% faster: the gate's first clause would pass there) and 59.2 tok/s and 54.6 s with 16 (3% faster: still a fail). So the verdict I predict does not hang on the block, but the 8-client half of it does.
+
+What would prove the model wrong: unified chunk 512 with 16 clients more than 3% faster than streams chunk 0 on the 256-token median, or unified chunk 0 not slower than streams chunk 0 with 16 clients.
+
+A chunk of 512 minus the slots (504 and 496) would keep the pass at 16 blocks. The model gives it 38.0 tok/s and 50.8 s with 8 clients (4.2% faster) and 58.7 tok/s and 55.1 s with 16 (2% faster). It is not the gate's configuration; whether to measure it as an extra row is decided after the timing test.
+
+Calls made without asking, which the prediction depends on:
+
+- The gate's "chunk 512" keeps the meaning `SLM_PREFILL_CHUNK` has: 512 prompt tokens a step, with the decode tokens on top. Under unified the context gets `n_batch` = `n_ubatch` = chunk + slots so that this is one pass; under streams nothing about the context changes.
+- "Longest pause between tokens" is the longest time between two consecutive tokens of one request as the engine sends them, over a run's measured requests. The engine does not record that yet (Phase 5.5 read it off the admission lines); step 2 adds it to the engine's log. loadgen is another agent's file and is not touched.
+- The paper model stays in my scratch directory, as before; this entry describes it.
+- The llama.cpp source is not in the repository. I downloaded the 0.3.35 sdist from PyPI into the scratch directory and only read it.
