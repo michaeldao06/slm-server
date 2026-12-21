@@ -113,7 +113,9 @@ A cancelled sequence is retained like a finished one, with what it had got to. A
 
 **Advance.** After the step's tokens are counted, each running sequence publishes the blocks that the step completes: tokens in KV are `prefilled + max(generated - 1, 0)` (the newest sampled token is not decoded yet), and every whole block below that with a key is published. Publishing a block that is not in the index creates it under the sequence. Publishing one that is there already is the same-step duplicate of the table above.
 
-**Visibility.** A block published in step t can be hit from step t+1. Admissions come before the advance in a step, so two requests admitted in the same step never share with each other, even with identical prompts: both miss and both prefill. This is deliberate. The scheduler plans a step before the engine runs it, and a block is only safe to hand out once the decode that fills it has happened. The cost is the first wave of a closed loop (every client's first request arrives in the same step); after that each request is admitted alone.
+**Visibility.** A block published in step t can be hit from step t+1. Admissions come before the advance in a step, so two requests admitted in the same step never share what either of them has yet to decode, even with identical prompts: both miss and both prefill. This is deliberate. The scheduler plans a step before the engine runs it, and a block is only safe to hand out once the decode that fills it has happened. The cost is the first wave of a closed loop (every client's first request arrives in the same step); after that each request is admitted alone.
+
+What two requests of one step can share is cells that were there before the step. If the first starts from an entry, the second can start from the first: the source of a `share` may be a sequence admitted a moment earlier, which holds those cells by its own `share`.
 
 ## Entries and redundancy
 
@@ -159,7 +161,7 @@ No deadlock: `can_ever_admit` guarantees the head fits an empty budget, the cach
 The scheduler plans; the engine executes. If the engine does not get as far as the plan, the bookkeeping must not go on believing in cells that do not exist, or a later hit would share them.
 
 - `Scheduler.cancel(seq_id, lost=True)`: the sequence's cells are gone or are not what the plan says. Nothing of it is retained, and blocks that only it held leave the index at the next step, before any admission can hit them. It marks a sequence that has already finished too. The engine must pass it (1) when `llama_decode()` refuses a batch (BatchedLlama clears those sequences), and (2) when a client disconnect cuts a whole-prompt prefill short, since the plan counted the whole prompt.
-- `Scheduler.context_lost()`: the engine emptied the context. Every sequence holding a slot is cancelled as lost and every entry is forgotten.
+- `Scheduler.context_lost()`: the engine emptied the context. Every sequence holding a slot is cancelled as lost and every entry is forgotten. No operation reports the forgotten entries: the engine has cleared their seq ids already.
 - A plain cancel between steps needs no flag: the context holds exactly what the plan says.
 
 When in doubt the engine should say `lost`: the cost is a later miss, never a wrong reply.
@@ -175,7 +177,7 @@ When in doubt the engine should say `lost`: the cost is a later miss, never a wr
 | `("trim", entry, tokens)` | the entry keeps its first `tokens` cells | `seq_rm(id, tokens, -1)` | the same |
 | `("drop", entry)` | the entry is gone | `seq_rm(id, -1, -1)`, the id is free | the same |
 
-A retired sequence with no `retain` is cleared as today. A `share` always comes before a `drop` of its source in the list, so applying the list in order copies before it removes. Operations that the advance of step t causes (with streams, an entry made redundant by a sequence that publishes the same block) are in step t's list too; applying them before the decode is safe, because they only remove a copy.
+A retired sequence with no `retain` is cleared as today, before the list is applied. A `share` always comes before a `drop` of its source in the list, so applying the list in order copies before it removes. With streams, two shares in a row can form a chain (b from the entry a, then c from b): llama.cpp queues stream copies and has to run them in that order. Operations that the advance of step t causes (with streams, an entry made redundant by a sequence that publishes the same block) are in step t's list too; applying them before the decode is safe, because they only remove a copy.
 
 ## Tests
 
@@ -216,7 +218,7 @@ Nothing below was run; no model may be loaded from this branch while the benchma
 1. `seq_cp` over a position range inside the shared buffer adds the seq id and copies nothing, and the cells survive `seq_rm` of the source. This is my reading of llama.cpp, not a measurement.
 2. `kv_unified` gives the same replies on Phi-4-mini (`bench.batch_check --kv-unified`, open since Phase 5).
 3. The shared buffer can place a batch in free cells that are not adjacent. If it needs a run of adjacent cells, a budget equal to `n_ctx` is too optimistic and needs headroom.
-4. With streams: `seq_cp` of a whole stream, `seq_rm` of the tail on the copy, then decoding on both. The engine's `move()` covers copy-then-remove-source; the trimmed copy is new.
+4. With streams: `seq_cp` of a whole stream, `seq_rm` of the tail on the copy, then decoding on both. The engine's `move()` covers copy-then-remove-source; the trimmed copy is new, and so is a copy from a stream that is itself the target of a copy queued in the same step.
 5. Replies after a hit are the replies without one up to float drift. The cells were computed in other company, so near-ties can flip as in Phase 4 and 5; the check has to compare logits, not text.
 6. The largest `n_seq_max` the library accepts (its `LLAMA_MAX_SEQ`).
 
