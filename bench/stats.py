@@ -65,6 +65,25 @@ def summarize(records: list[dict], wall_s: float) -> dict:
     return summary
 
 
+def summarize_window(measured: list[dict], discarded: list[dict], start_s: float, window_s: float) -> dict:
+    """Aggregates for a run measured over the window_s seconds from start_s.
+    Request statistics are those of the `measured` requests. Throughput is what
+    came out inside the window from any request, `discarded` ones included, so
+    that work carried over from the ramp-up counts and work after the window
+    does not."""
+    ok = [r for r in measured + discarded if r["error"] is None]
+    output_tokens = sum(r["completion_tokens"] * r["window_share"] for r in ok)
+    finished = sum(start_s <= r["started_s"] + r["latency_s"] <= start_s + window_s for r in ok)
+    return {
+        **summarize(measured, window_s),
+        "output_tokens": output_tokens,
+        "throughput_tok_s": output_tokens / window_s,
+        "requests_per_s": finished / window_s,
+        "ramp_up_requests": len(discarded),
+        "ramp_up_errors": sum(r["error"] is not None for r in discarded),
+    }
+
+
 def median_summary(summaries: list[dict]) -> dict:
     """Per-metric median across runs."""
     return {
@@ -164,6 +183,10 @@ def headline_rows(summaries: list[dict]) -> tuple[list[str], list[list[str]]]:
         header = ["metric", f"median of {len(summaries)}"] + [f"run {i + 1}" for i in range(len(summaries))]
         columns = [median_summary(summaries)] + summaries
     spec = headline_spec(min(s["n_ok"] for s in summaries))
+    if "ramp_up_requests" in summaries[0]:  # measured over a window: its length is not the run's
+        spec = [(key, "Measured window (s)" if key == "wall_s" else label, fmt) for key, label, fmt in spec]
+        spec.insert(3, ("ramp_up_requests", "Requests sent in ramp-up, not measured", "{:.0f}"))
+        spec.insert(4, ("ramp_up_errors", "Errors among those", "{:.0f}"))
     if "arrival_lag_s_max" in summaries[0]:
         spec.insert(len(spec) - 1, ("arrival_lag_s_max", "Client arrival lag, max (s)", "{:.3f}"))
     rows = [[label] + [_fmt(c.get(key), fmt) for c in columns] for key, label, fmt in spec]

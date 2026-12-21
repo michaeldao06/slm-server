@@ -1063,7 +1063,8 @@ def cli_args(tmp_path, **overrides) -> argparse.Namespace:
     scenario_file.write_text(
         json.dumps(dict(name="toy", concurrency=2, num_requests=4, warmup_requests=1, seed=3, prompt_words=[40], max_tokens=[4, 8]))
     )
-    return argparse.Namespace(**{"scenario": scenario_file, "base_url": "http://test", "runs": 2, "out": "toy", "note": "", **overrides})
+    defaults = {"scenario": scenario_file, "base_url": "http://test", "runs": 2, "out": "toy", "note": "", "duration": None, "ramp_up": None}
+    return argparse.Namespace(**{**defaults, **overrides})
 
 
 def serve_through(monkeypatch, tmp_path, transport) -> None:
@@ -1733,3 +1734,131 @@ def test_compare_shows_the_gaps_and_says_na_for_a_result_without_them(monkeypatc
     assert "| Longest token gap p50 / max (s), max_tokens 32 | 0.250 / 0.250 | n/a |" in table
     assert "| Longest token gap p50 / max (s), max_tokens 256 | 12.500 / 12.500 | n/a |" in table
     assert "| Longest token gap p50 / max (s), prompt_words 50 | 6.375 / 12.500 | n/a |" in table
+
+
+def test_duration_and_ramp_up_are_off_by_default_and_must_make_sense():
+    assert (scenario().duration_s, scenario().ramp_up_s, scenario().windowed) == (None, 0.0, False)
+    assert scenario(duration_s=30.0).windowed and scenario(ramp_up_s=5.0).windowed
+    assert scenario(duration_s=30.0, ramp_up_s=5.0).cutoff_s == 35.0
+    for bad in ({"duration_s": 0}, {"duration_s": -1.0}, {"duration_s": 5.0, "num_requests": 0}):
+        with pytest.raises(ValueError, match="fixed duration needs"):
+            scenario(**bad)
+    with pytest.raises(ValueError, match="cannot be negative"):
+        scenario(ramp_up_s=-0.5)
+
+
+def test_a_fixed_duration_sends_the_fixed_count_requests_first_and_then_more_of_the_same_mix():
+    fixed = scenario()
+    timed_run = replace(fixed, duration_s=60.0)
+    assert plan(timed_run) == plan(fixed)
+    stream = list(itertools.islice(loadgen.measured_requests(timed_run), 36))
+    assert stream[:12] == plan(fixed)[1] and list(loadgen.measured_requests(fixed)) == plan(fixed)[1]
+    assert [r.index for r in stream] == list(range(36)) and len({r.prompt for r in stream}) == 36
+    assert [r.seed for r in stream] == list(range(fixed.seed + 2, fixed.seed + 38))
+    for block in (stream[12:24], stream[24:]):
+        assert sorted(r.max_tokens for r in block) == [4] * 4 + [8] * 4 + [64] * 4
+    openers = [r.prompt.split()[0] for r in stream]
+    assert all(a != b for a, b in zip(openers, openers[1:]))
+
+    arriving = open_scenario(duration_s=60.0)
+    stream = list(itertools.islice(loadgen.measured_requests(arriving), 30))
+    assert [r.arrival_s for r in stream] == loadgen.arrival_times(arriving, 30)
+
+
+def test_a_windowed_summary_counts_the_output_inside_the_window_over_its_length():
+    carried_over = record(started_s=0.0, latency_s=4.0, completion_tokens=100, window_share=0.5)  # sent in ramp-up
+    inside = record(started_s=3.0, latency_s=2.0, completion_tokens=40, window_share=1.0)
+    runs_past_the_end = record(started_s=8.0, latency_s=20.0, completion_tokens=60, window_share=0.25)
+    s = stats.summarize_window([inside, runs_past_the_end], [carried_over], start_s=2.0, window_s=10.0)
+    assert (s["output_tokens"], s["throughput_tok_s"]) == (105.0, 10.5)
+    assert s["requests_per_s"] == 0.2  # two finished inside the window
+    assert (s["requests"], s["ramp_up_requests"], s["ramp_up_errors"], s["wall_s"]) == (2, 1, 0, 10.0)
+    assert (s["latency_s_p50"], s["latency_s_max"]) == (11.0, 20.0)  # the measured requests, to completion
+
+    _, rows = stats.headline_rows([s])
+    assert row(rows, "Measured window")[1] == "10.0" and row(rows, "Requests sent in ramp-up")[1] == "1"
+    assert row(rows, "Requests measured")[1] == "2" and not [r for r in rows if r[0].startswith("Wall time")]
+    assert row(stats.headline_rows([stats.summarize([record()], 1.0)])[1], "Wall time")[1] == "1.0"
+
+
+@pytest.mark.anyio
+async def test_a_record_says_which_share_of_its_output_fell_in_the_window(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(loadgen, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    sc = scenario()
+
+    async def share(script, window) -> float:
+        async with httpx.AsyncClient(transport=streaming_transport(clock, script), base_url="http://test") as client:
+            result = await loadgen.send(client, "m", sc, plan(sc)[1][0], clock[0], window)
+        return result["window_share"]
+
+    four = [(1.0, "a"), (1.0, "b"), (1.0, "c"), (1.0, "d")]  # arriving 1, 2, 3 and 4 s into the run
+    assert await share(four, (0.0, 100.0)) == 1.0
+    assert await share(four, (1.5, 3.5)) == 0.5
+    assert await share(four, (9.0, 10.0)) == 0.0
+    assert await share([(3.0, None)], (2.0, 5.0)) == 1.0  # no deltas: by when it finished
+    assert await share([(3.0, None)], (4.0, 5.0)) == 0.0
+
+
+@pytest.mark.anyio
+async def test_a_fixed_duration_run_sends_for_that_long_and_leaves_out_the_ramp_up():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3, token_delay_s=0.01))
+    sc = scenario(concurrency=2, num_requests=2, warmup_requests=1, duration_s=0.4, ramp_up_s=0.15)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        run = await run_once(client, "mock", sc)
+    measured, discarded = run["requests"], run["discarded"]
+    assert run["problems"] == []  # the server counted the discarded requests too
+    assert len(measured) + len(discarded) > sc.num_requests and discarded and measured
+    assert all(r["started_s"] < 0.15 for r in discarded)
+    assert all(0.15 <= r["started_s"] < 0.56 for r in measured)
+    assert [r["index"] for r in discarded + measured] == list(range(len(discarded) + len(measured)))
+    assert all(r["error"] is None and r["latency_s"] is not None for r in measured)  # none cut off at the end
+    assert run["summary"]["wall_s"] == 0.4 and run["summary"]["ramp_up_requests"] == len(discarded)
+
+
+@pytest.mark.anyio
+async def test_a_ramp_up_without_a_duration_drops_the_early_requests_of_a_fixed_count():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3, token_delay_s=0.01))
+    sc = scenario(concurrency=2, num_requests=10, ramp_up_s=0.1)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        run = await run_once(client, "mock", sc)
+        assert len(run["discarded"]) + len(run["requests"]) == 10 and run["discarded"] and run["requests"]
+        assert 0 < run["summary"]["wall_s"] < max(r["started_s"] + r["latency_s"] for r in run["requests"])
+        with pytest.raises(RuntimeError, match="nothing was measured"):
+            await run_once(client, "mock", replace(sc, ramp_up_s=60.0))
+
+
+@pytest.mark.anyio
+async def test_an_open_loop_window_goes_by_the_schedule_so_every_run_has_the_same_requests():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=2))
+    sc = open_scenario(arrival_rate=100.0, duration_s=0.2, ramp_up_s=0.1, num_requests=4)
+    arrivals = list(itertools.takewhile(lambda t: t < sc.cutoff_s, loadgen.arrival_times(sc, 200)))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        first, second = await run_once(client, "mock", sc), await run_once(client, "mock", sc)
+    for run in (first, second):
+        assert [r["scheduled_s"] for r in run["discarded"]] == [t for t in arrivals if t < 0.1]
+        assert [r["scheduled_s"] for r in run["requests"]] == [t for t in arrivals if t >= 0.1]
+        assert run["problems"] == []
+    assert len(arrivals) > sc.num_requests  # the duration, not the count, set how many were sent
+
+
+@pytest.mark.anyio
+async def test_the_command_line_turns_the_window_on_and_the_result_says_so(monkeypatch, tmp_path):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3, token_delay_s=0.01))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    assert await loadgen.main_async(cli_args(tmp_path, duration=0.3, ramp_up=0.1)) == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert (result["scenario"]["duration_s"], result["scenario"]["ramp_up_s"], result["status"]) == (0.3, 0.1, "complete")
+    for run in result["runs"]:
+        assert run["discarded"] and run["summary"]["wall_s"] == 0.3
+    report = (tmp_path / "toy.md").read_text()
+    assert "fixed duration, 0.3 s measured after a 0.1 s ramp-up, after 1 warm-up" in report
+    assert "The measured window of a run starts 0.1 s into it and ends at 0.4 s" in report
+    assert "| Measured window (s) |" in report and "| Requests sent in ramp-up, not measured |" in report
+    assert "warm-up plus measured and discarded requests" in report
+    assert "Throughput is the sum of" not in report and "They are included" not in report
+
+    assert await loadgen.main_async(cli_args(tmp_path, out="plain")) == 0
+    plain = (tmp_path / "plain.md").read_text()
+    assert "Throughput is the sum of" in plain and "They are included" in plain and "ramp-up" not in plain
+    assert "discarded" not in json.loads((tmp_path / "plain.json").read_text())["runs"][0]
