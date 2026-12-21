@@ -107,10 +107,11 @@ class Seq:
     it when it was admitted, which no step has to carry.
 
     block_keys are the keys of its whole token blocks, prompt first
-    (prefix_cache.block_hashes); they only matter under a budget with a
+    (prefix_cache.BlockHasher); they only matter under a budget with a
     prefix cache. The engine may append the keys of blocks that generated
-    tokens complete. lost is the engine's report that the sequence's cells
-    are gone or incomplete, so nothing of it may be kept.
+    tokens complete, from the same BlockHasher that was fed the prompt. lost
+    is the engine's report that the sequence's cells are gone or incomplete,
+    so nothing of it may be kept.
     """
 
     id: Hashable
@@ -328,15 +329,19 @@ class Scheduler:
         step = self.step_count
 
         retired = []
+        retiring = []
         for slot, seq in enumerate(self._slots):
             if seq is not None and seq.state is not SeqState.RUNNING:
                 seq.retired_step = step
                 self._slots[slot] = None
                 del self._tracked[seq.id]
-                self.budget.release(seq, retain=not seq.lost)
+                retiring.append(seq)
                 retired.append((seq.id, slot))
                 if seq is self._joining:
                     self._joining = None
+        # Lost sequences let go first: an intact one that retires beside them is then kept if it can be.
+        for seq in sorted(retiring, key=lambda seq: not seq.lost):
+            self.budget.release(seq, retain=not seq.lost)
 
         chunked = self.prefill_chunk > 0
         room = self.prefill_chunk  # prompt tokens this step can still carry

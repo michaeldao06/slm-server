@@ -21,6 +21,7 @@ its last holder lets go: that is the refcount.
     -------------------  ----------------------------------------------------
     holder               a seq id whose cells cover the block's positions
     a hit ("share")      llama_memory_seq_cp() from a holder to the new seq id
+    a hit ("move")       the new sequence takes over an entry's seq id
     entry                a seq id kept after its request has ended, cut down
                          to whole blocks with llama_memory_seq_rm()
     eviction ("trim")    llama_memory_seq_rm() of the entry's last block
@@ -33,9 +34,13 @@ One rule keeps it free of duplicates: an entry exists only while nobody else
 holds its last block. So entries are exactly the blocks with no pins and no
 children, one seq id each.
 
-What the binding has to do comes out as operations, in order (take_ops()):
+What the binding has to do comes out as operations (take_ops()). Done in
+order, they never need more seq ids than the cache was given:
 
-    ("share", seq, source, tokens)   seq starts with source's first tokens
+    ("share", seq, source, tokens)   seq starts with a copy of source's first
+                                     tokens; source stays as it is
+    ("move", seq, entry, tokens)     seq takes the entry's place: its seq id
+                                     and its first tokens. The entry is gone
     ("retain", seq, tokens)          the retired seq stays, as an entry
     ("trim", entry, tokens)          the entry keeps its first tokens
     ("drop", entry)                  the entry is gone
@@ -93,14 +98,6 @@ class Block:
     stamp: int = 0  # the cache's clock when a running sequence last let go of it
 
 
-@dataclass(eq=False)
-class _Lease:
-    """What a running sequence holds: its path, and whether it may still add to it."""
-
-    path: list[Block]
-    open: bool = True
-
-
 class PrefixCache:
     """The index of cached blocks, who holds them, and which to give up
     first. See the module docstring.
@@ -128,13 +125,13 @@ class PrefixCache:
         self.misses = 0  # admissions that could have and found none
         self.hit_tokens = 0
         self.retained = 0  # entries made
-        self.evictions = 0  # blocks that left the cache to make room
+        self.evictions = 0  # blocks that left the index to make room, for cells or for a seq id
         self._blocks: dict[int, Block] = {}
-        self._running: dict[Hashable, _Lease] = {}
+        self._running: dict[Hashable, list[Block]] = {}
         self._entries: dict[Hashable, list[Block]] = {}
         self._clock = 0
         self._pinned = 0  # blocks with pins > 0
-        self._lease_blocks = 0  # blocks on running sequences' paths, counted once per sequence
+        self._running_blocks = 0  # blocks on running sequences' paths, counted once per sequence
         self._entry_blocks = 0  # the same for entries
         self._ops: list[tuple] = []
 
@@ -146,7 +143,7 @@ class PrefixCache:
         hold them in blocks that are counted once however many share them."""
         if self.layout == "streams":
             return 0
-        return self.block_tokens * (self._lease_blocks - self._pinned)
+        return self.block_tokens * (self._running_blocks - self._pinned)
 
     @property
     def cached(self) -> int:
@@ -162,7 +159,7 @@ class PrefixCache:
     @property
     def running(self) -> dict[Hashable, tuple[Block, ...]]:
         """The path of every running sequence."""
-        return {seq_id: tuple(lease.path) for seq_id, lease in self._running.items()}
+        return {seq_id: tuple(path) for seq_id, path in self._running.items()}
 
     @property
     def entries(self) -> dict[Hashable, tuple[Block, ...]]:
@@ -204,10 +201,17 @@ class PrefixCache:
     def acquire(self, seq_id: Hashable, keys: Sequence[int], limit: int) -> int:
         """A sequence is admitted: it becomes a holder of the cached blocks
         its keys begin with, at most `limit` of them. Returns that hit in
-        tokens. An entry it makes redundant is dropped, and so are the least
-        recently used entries if the context has no seq id left for it."""
+        tokens.
+
+        If the hit reaches the end of an entry, the sequence takes the
+        entry's place ("move"). Otherwise it gets a copy ("share"), and if
+        the context has no seq id left for it, the entry whose own blocks
+        were used longest ago gives up its id first. If that entry is the
+        one the hit comes from, that is a move too."""
         if self.holds(seq_id):
             raise ValueError(f"sequence id {seq_id!r} is already in the prefix cache")
+        if self.seq_ids is not None and len(self._running) >= self.seq_ids:
+            raise ValueError(f"all {self.seq_ids} seq ids are held by running sequences")
         path = self._match(keys, limit)
         if limit >= 1 and keys:
             if path:
@@ -215,61 +219,63 @@ class PrefixCache:
                 self.hit_tokens += len(path) * self.block_tokens
             else:
                 self.misses += 1
-        self._running[seq_id] = _Lease(path)
+        source = None
+        moved = False
         if path:
-            last = path[-1]
-            source = next(iter(last.holders))
-            redundant = last.pins == 0 and last.children == 0  # then `source` is the entry that ends here
-            for block in path:
-                self._pin(block, seq_id)
-            self._ops.append(("share", seq_id, source, len(path) * self.block_tokens))
-            if redundant:
-                self._drop(source)
-        while self.seq_ids is not None and self._entries and len(self._running) + len(self._entries) > self.seq_ids:
+            source = next(iter(path[-1].holders))
+            moved = path[-1].pins == 0 and path[-1].children == 0  # then `source` is the entry that ends here
+        self._running[seq_id] = path
+        for block in path:
+            self._pin(block, seq_id)
+        if moved:
+            self._drop(source, report=False)
+        elif self.seq_ids is not None and len(self._running) + len(self._entries) > self.seq_ids:
+            victim = self._coldest_entry()
+            moved = bool(path) and victim == source
             before = len(self._blocks)
-            self._drop(self._least_recently_used())
+            self._drop(victim, report=not moved)  # listed before the share, which needs the id
             self.evictions += before - len(self._blocks)
+        if path:
+            self._ops.append(("move" if moved else "share", seq_id, source, len(path) * self.block_tokens))
         return len(path) * self.block_tokens
 
     def publish(self, seq_id: Hashable, keys: Sequence[int], blocks: int) -> None:
         """The running sequence now has its first `blocks` blocks in the
         context. Those it has a key for join its path, in order, for as long
         as they can: see the "same step" row of the layouts table."""
-        lease = self._running[seq_id]
-        path = lease.path
-        while lease.open and len(path) < min(blocks, len(keys)):
+        path = self._running[seq_id]
+        while len(path) < min(blocks, len(keys)):
             key = keys[len(path)]
             parent = path[-1] if path else None
             block = self._blocks.get(key)
-            redundant = None
+            covered = None
             if block is None:
                 block = Block(key, parent, len(path))
                 self._blocks[key] = block
                 if parent is not None:
                     parent.children += 1
             elif self.layout == "unified" or block.parent is not parent:
-                # Other cells already stand for this prefix in the index (or the keys are not a
-                # chain). The sequence's own stay private and it publishes nothing more.
-                lease.open = False
+                # Other cells stand for this prefix in the index (or the keys are not a chain), so the
+                # sequence's own stay private. The next call tries again: the others may be gone by then.
                 break
             elif block.pins == 0 and block.children == 0:
-                redundant = next(iter(block.holders))  # the entry that ends here: this sequence has a copy now
+                covered = next(iter(block.holders))  # the entry that ends here: this sequence has a copy now
             self._pin(block, seq_id)
             path.append(block)
-            if redundant is not None:
-                self._drop(redundant)
+            if covered is not None:
+                self._drop(covered)
 
     def release(self, seq_id: Hashable, retain: bool = True) -> None:
         """The running sequence is retired. With `retain` it stays as an
         entry, unless someone else already holds its last block."""
-        path = self._running.pop(seq_id).path
+        path = self._running.pop(seq_id)
         self._clock += 1
         for block in path:
             block.pins -= 1
             if block.pins == 0:
                 self._pinned -= 1
             block.stamp = self._clock
-        self._lease_blocks -= len(path)
+        self._running_blocks -= len(path)
         if retain and path and path[-1].pins == 0 and path[-1].children == 0:
             self._entries[seq_id] = path
             self._entry_blocks += len(path)
@@ -287,8 +293,7 @@ class PrefixCache:
         path = self._entries[entry_id]
         last = path.pop()
         self._entry_blocks -= 1
-        del last.holders[entry_id]
-        self._forget(last)
+        self._unhold(entry_id, [last])
         self.evictions += 1
         if path and path[-1].pins == 0 and path[-1].children == 0:
             if self._ops and self._ops[-1][:2] == ("trim", entry_id):
@@ -300,13 +305,13 @@ class PrefixCache:
 
     def clear(self, report: bool = True) -> None:
         """Drop every entry. Blocks that running sequences hold stay. With
-        report=False the drops are not listed as operations: the context has
-        lost the entries already, so there is nothing for the binding to do."""
-        reported = len(self._ops)
+        report=False the context has lost its cells already: no operation is
+        listed for the entries, and those still waiting to be taken are
+        withdrawn, because there is nothing left to do them to."""
         for entry_id in list(self._entries):
             self._drop(entry_id)
         if not report:
-            del self._ops[reported:]
+            self._ops.clear()
 
     # --- internals ---
 
@@ -325,18 +330,30 @@ class PrefixCache:
             self._pinned += 1
         block.pins += 1
         block.holders[seq_id] = None
-        self._lease_blocks += 1
+        self._running_blocks += 1
 
     def _least_recently_used(self) -> Hashable:
+        """The entry to take a block from: the one whose last block was used longest ago."""
         return min(self._entries, key=lambda entry_id: self._entries[entry_id][-1].stamp)
 
-    def _drop(self, entry_id: Hashable) -> None:
+    def _coldest_entry(self) -> Hashable:
+        """The entry to give up whole, for its seq id: the one whose own
+        blocks, those nobody else holds, were used longest ago. What it
+        shares with others stays, however cold its tail is."""
+
+        def own(entry_id: Hashable) -> int:
+            return next(block.stamp for block in self._entries[entry_id] if len(block.holders) == 1)
+
+        return min(self._entries, key=own)
+
+    def _drop(self, entry_id: Hashable, report: bool = True) -> None:
         path = self._entries.pop(entry_id)
         self._entry_blocks -= len(path)
         self._unhold(entry_id, path)
-        if self._ops and self._ops[-1][:2] == ("trim", entry_id):
-            self._ops.pop()
-        self._ops.append(("drop", entry_id))
+        if report:
+            if self._ops and self._ops[-1][:2] == ("trim", entry_id):
+                self._ops.pop()
+            self._ops.append(("drop", entry_id))
 
     def _unhold(self, holder: Hashable, path: list[Block]) -> None:
         """The holder lets go of its path; blocks nobody holds leave the index."""

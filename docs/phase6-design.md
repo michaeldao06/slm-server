@@ -1,6 +1,6 @@
 # Phase 6 design: KV accounting, prefix cache, admission
 
-Written 2026-12-21 on branch `kv-budget`, before the code. This is the bookkeeping of Phase 6 as pure logic, the way `server/scheduler.py` was built before the Phase 5 engine: no llama.cpp, no clock, no randomness, so every decision is a deterministic function of the calls made and can be tested to the step. Nothing here has run against a model. What has to be verified on a real context is listed under "To verify on llama.cpp".
+Written 2026-12-21 on branch `kv-budget`, before the code, and revised the same day after a cold review and mutation tests (the last two sections say what changed). This is the bookkeeping of Phase 6 as pure logic, the way `server/scheduler.py` was built before the Phase 5 engine: no llama.cpp, no clock, no randomness, so every decision is a deterministic function of the calls made and can be tested to the step. Nothing here has run against a model. What has to be verified on a real context is listed under "To verify on llama.cpp".
 
 Code: `server/kv.py` (the budget), `server/prefix_cache.py` (hashing, the index of cached blocks, retention, eviction), `server/scheduler.py` (admission, the wait queue). Tests: `tests/test_kv.py`, `tests/test_prefix_cache.py`, `tests/test_scheduler.py`.
 
@@ -52,11 +52,11 @@ What differs, and where it shows in the code:
 | charge on admission | `prompt + max_new` minus the hit blocks that a running sequence already pins | `prompt + max_new` |
 | what an entry costs | only the blocks no running sequence pins | all of its blocks |
 | what an entry occupies | a seq id (cheap: ids have no memory of their own) | a seq id, which is a whole preallocated stream (512 MiB at 4096 cells on Phi-4-mini) |
-| two sequences that compute the same block in the same step | two physical copies. The first is indexed; the second sequence's cells stay private, and it publishes nothing from there on | both become holders of the block: each has a copy anyway |
+| two sequences that compute the same block in the same step | two physical copies. The first is indexed; the second sequence's cells stay private, and it publishes nothing while that block is in the index. It tries again at every step, and goes on from its own cells once the other copy is gone | both become holders of the block: each has a copy anyway |
 | evicting an entry's last block | frees `block_tokens` cells | frees `block_tokens` cells |
 | dropping an entry whose blocks someone else also holds | frees nothing (the cells stay with the other holder) | frees its whole copy |
 | capacity | one pool: the budget is at most `n_ctx` | `n_seq_max` streams of `n_ctx_seq`: a budget in total cells is a cap on top, and the per-request limit stays the engine's check |
-| how a hit reaches the new sequence (binding) | `seq_cp(src, dst, 0, tokens)` | `seq_cp(src, dst, -1, -1)` then `seq_rm(dst, tokens, -1)`, or taking over the entry's stream in place when the same admission drops the entry |
+| how a hit reaches the new sequence (binding) | `share`: `seq_cp(src, dst, 0, tokens)`. `move`: the sequence takes over the entry's seq id | `share`: `seq_cp(src, dst, -1, -1)` then `seq_rm(dst, tokens, -1)`. `move`: the sequence takes over the entry's stream, no copy |
 
 Everything else is the same in both: keys, lookup, what is retained, eviction order, the wait queue.
 
@@ -109,23 +109,23 @@ What a path contains: the blocks it hit on admission, plus every block it filled
 
 A cancelled sequence is retained like a finished one, with what it had got to. A sequence the engine reports as `lost` is not (see Failures).
 
-**Admit.** For the head of the queue, in this order: look up its keys, check `used + charge <= capacity` (if not, nothing is admitted this step: FCFS is unchanged), pin the hit blocks, drop entries that the new sequence makes redundant, free a seq id if there is none, evict until the total fits. The hit is returned to the scheduler as `seq.cached_tokens`; prefill starts there (`seq.prefilled` starts at `cached_tokens`, so a chunked prefill spends its budget only on the tokens that are missing).
+**Admit.** For the head of the queue, in this order: look up its keys, check `used + charge <= capacity` (if not, nothing is admitted this step: FCFS is unchanged), pin the hit blocks, take the place of the entry the hit reaches the end of or else free a seq id if there is none, evict until the total fits. The hit is returned to the scheduler as `seq.cached_tokens`; prefill starts there (`seq.prefilled` starts at `cached_tokens`, so a chunked prefill spends its budget only on the tokens that are missing).
 
-**Advance.** After the step's tokens are counted, each running sequence publishes the blocks that the step completes: tokens in KV are `prefilled + max(generated - 1, 0)` (the newest sampled token is not decoded yet), and every whole block below that with a key is published. Publishing a block that is not in the index creates it under the sequence. Publishing one that is there already is the same-step duplicate of the table above.
+**Advance.** After the step's tokens are counted, each running sequence publishes the blocks that the step completes: tokens in KV are `prefilled + max(generated - 1, 0)` (the newest sampled token is not decoded yet), and every whole block below that with a key is published. Publishing a block that is not in the index creates it under the sequence. Publishing one that is there already is the same-step duplicate of the table above. Every block a sequence has decoded and has a key for is on its path after the step, with that one exception.
 
 **Visibility.** A block published in step t can be hit from step t+1. Admissions come before the advance in a step, so two requests admitted in the same step never share what either of them has yet to decode, even with identical prompts: both miss and both prefill. This is deliberate. The scheduler plans a step before the engine runs it, and a block is only safe to hand out once the decode that fills it has happened. The cost is the first wave of a closed loop (every client's first request arrives in the same step); after that each request is admitted alone.
 
-What two requests of one step can share is cells that were there before the step. If the first starts from an entry, the second can start from the first: the source of a `share` may be a sequence admitted a moment earlier, which holds those cells by its own `share`.
+What two requests of one step can share is cells that were there before the step. If the first starts from an entry, the second can start from the first: the source of a `share` may be a sequence admitted a moment earlier, which holds those cells by its own `share` or `move`.
 
 ## Entries and redundancy
 
-One rule keeps the cache free of duplicates: **an entry exists only while nobody else holds its last block.** It is dropped the moment a running sequence pins its last block (a hit that covers the whole entry, or with streams a sequence that publishes the same block), and a retiring sequence does not become an entry if a running sequence or an entry already holds its last block.
+One rule keeps the cache free of duplicates: **an entry exists only while nobody else holds its last block.** It goes the moment a running sequence pins its last block (a hit that reaches the end of the entry, or with streams a sequence that publishes the same block), and a retiring sequence does not become an entry if a running sequence or an entry already holds its last block.
 
 Consequences:
 
 - Entries correspond one to one to the blocks that have no pins and no children. Counting entries is counting the seq ids the cache needs.
-- With streams, a hit that covers a whole entry is a take-over: the entry is dropped by the same admission, and the binding can relabel the stream instead of copying it.
-- The price: a request that took over an entry and then fails takes the prefix with it (the next request misses once). Keeping the entry until the request ends would cost a seq id, and with streams a second copy.
+- A hit that reaches the end of an entry is a `move` in both layouts: the new sequence takes the entry's place, seq id and cells, and nothing is copied. This is the next turn of a conversation, the commonest hit there is.
+- The price: a request that took an entry's place and then fails takes the prefix with it (the next request misses once). Keeping the entry until the request ends would cost a seq id, and with streams a second copy.
 
 ## Eviction
 
@@ -137,7 +137,13 @@ Least recently used, at block granularity, last block first.
 
 Because a hit pins the blocks it uses and they are stamped again when the request retires, a prefix that many requests share has the newest stamp of all its continuations. The tails that only one request used go first and the shared prefix goes last, without the cache having to know which is which.
 
-Seq ids are a second resource: `running + entries <= seq_ids` (`PrefixCache(seq_ids=...)`, the context's `n_seq_max`). An admission that would pass it drops whole entries, least recently used first.
+Seq ids are a second resource: `running + entries <= seq_ids` (`PrefixCache(seq_ids=...)`, the context's `n_seq_max`). An admission is one sequence more, so at most one entry has to give up its id, and a whole entry at that: an id cannot be freed a block at a time. Which one is a different question from which block to take:
+
+- The victim is the entry whose own blocks, the ones nobody else holds, were used longest ago. What it shares with others is not lost with it, so it does not count for it; what only it holds is lost whole, so the newest of that counts. An entry with a cold tail behind a system prompt that only it holds is therefore not the first to go, where ranking by last block would take it and the system prompt with it.
+- The drop is listed before the admission's `share`, which needs the id.
+- If the victim is the entry the hit comes from, there is no drop and no copy: the new sequence takes its place (`move`), keeps the blocks it hit, and the rest of the entry goes.
+
+`evictions` counts blocks that left the index to make room, for cells or for a seq id. With streams the cells freed can be more than that: dropping an entry also frees its copies of blocks that others still hold.
 
 ## Admission and the wait queue
 
@@ -160,7 +166,7 @@ No deadlock: `can_ever_admit` guarantees the head fits an empty budget, the cach
 
 The scheduler plans; the engine executes. If the engine does not get as far as the plan, the bookkeeping must not go on believing in cells that do not exist, or a later hit would share them.
 
-- `Scheduler.cancel(seq_id, lost=True)`: the sequence's cells are gone or are not what the plan says. Nothing of it is retained, and blocks that only it held leave the index at the next step, before any admission can hit them. It marks a sequence that has already finished too. The engine must pass it (1) when `llama_decode()` refuses a batch (BatchedLlama clears those sequences), and (2) when a client disconnect cuts a whole-prompt prefill short, since the plan counted the whole prompt.
+- `Scheduler.cancel(seq_id, lost=True)`: the sequence's cells are gone or are not what the plan says. Nothing of it is retained, and blocks that only it held leave the index at the next step, before any admission can hit them. Lost sequences let go before the others that retire in the same step, so an intact sequence that holds the same blocks is still kept. It marks a sequence that has already finished too. The engine must pass it (1) when `llama_decode()` refuses a batch (BatchedLlama clears those sequences), and (2) when a client disconnect cuts a whole-prompt prefill short, since the plan counted the whole prompt.
 - `Scheduler.context_lost()`: the engine emptied the context. Every sequence holding a slot is cancelled as lost and every entry is forgotten. No operation reports the forgotten entries: the engine has cleared their seq ids already.
 - A plain cancel between steps needs no flag: the context holds exactly what the plan says.
 
@@ -168,24 +174,25 @@ When in doubt the engine should say `lost`: the cost is a later miss, never a wr
 
 ## What the binding replays
 
-`StepResult.cache` lists the cache's operations of the step, in order. The engine applies them before the step's `llama_decode()`. Entries are named by the id of the sequence that left them.
+`StepResult.cache` lists the cache's operations of the step, in order. The engine applies them before the step's `llama_decode()`. Entries are named by the id of the sequence that left them. Which llama.cpp seq id a sequence or an entry has is the binding's to keep track of; it is not the scheduler's slot, which the next request reuses while the entry lives on.
 
 | operation | meaning | shared buffer | streams |
 |---|---|---|---|
-| `("share", seq, source, tokens)` | the admitted sequence starts with the first `tokens` cells of `source`, a running sequence or an entry | `seq_cp(src, dst, 0, tokens)` | `seq_cp(src, dst, -1, -1)`, `seq_rm(dst, tokens, -1)` |
+| `("share", seq, source, tokens)` | the admitted sequence starts with a copy of the first `tokens` cells of `source`, a running sequence or an entry, which stays as it is | a free seq id; `seq_cp(src, dst, 0, tokens)` | a free seq id; `seq_cp(src, dst, -1, -1)`, `seq_rm(dst, tokens, -1)` |
+| `("move", seq, entry, tokens)` | the admitted sequence takes the entry's place: its seq id and its first `tokens` cells. The entry is gone | the sequence gets the entry's seq id; `seq_rm(id, tokens, -1)` if the entry held more | the same |
 | `("retain", seq, tokens)` | the retired sequence stays as an entry with its first `tokens` cells | `seq_rm(id, tokens, -1)`, keep the id | the same |
 | `("trim", entry, tokens)` | the entry keeps its first `tokens` cells | `seq_rm(id, tokens, -1)` | the same |
 | `("drop", entry)` | the entry is gone | `seq_rm(id, -1, -1)`, the id is free | the same |
 
-A retired sequence with no `retain` is cleared as today, before the list is applied. A `share` always comes before a `drop` of its source in the list, so applying the list in order copies before it removes. With streams, two shares in a row can form a chain (b from the entry a, then c from b): llama.cpp queues stream copies and has to run them in that order. Operations that the advance of step t causes (with streams, an entry made redundant by a sequence that publishes the same block) are in step t's list too; applying them before the decode is safe, because they only remove a copy.
+A retired sequence with no `retain` is cleared as today, before the list is applied. Done in that order, the list never needs more than `seq_ids` seq ids at any point: a drop that frees an id for a `share` comes before it, and a `move` needs none. A `share` always comes before a later `drop` of its source (an eviction for cells can drop the entry a moment after it was copied from), so applying the list in order copies before it removes. With streams, two operations in a row can form a chain (b takes the entry a, then c is copied from b): llama.cpp queues stream copies and has to run them in that order. Operations that the advance of step t causes (with streams, an entry made redundant by a sequence that publishes the same block) are in step t's list too; applying them before the decode is safe, because they only remove a copy.
 
 ## Tests
 
 In the style of `tests/test_scheduler.py`:
 
 - exact traces: small workloads where every number is worked out by hand, in both layouts;
-- a stand-in for llama.cpp's memory (`FakeKV` in the tests) that replays every operation and every decode. At every step of seeded random workloads: each running sequence's cells hold exactly its tokens (a hit never hands out wrong or missing cells), each entry holds exactly what the cache says, the cells really in use are at most `used + cached`, which is at most the capacity, `cached` equals the cells only entries hold, and seq ids in use are at most `seq_ids`;
-- structure recounted from scratch at every step: pins, holders, children, parents, the one-to-one rule for entries, the counters behind `used` and `cached`;
+- a stand-in for llama.cpp's memory (`FakeKV` in `tests/test_kv.py`) that replays every operation and every decode. At every step of seeded random workloads: each running sequence's cells hold exactly its tokens (a hit never hands out wrong or missing cells), each entry holds exactly what the cache says, the cells really in use are at most `used + cached`, which is at most the capacity, and `cached` equals the cells only entries hold. After every single operation and decode, the seq ids in use are at most `seq_ids`;
+- structure recounted from scratch at every step: pins, holders, children, parents, the one-to-one rule for entries, the counters behind `used` and `cached`, and that every sequence has published as far as it can;
 - after the workload: no pins, and after `clear()` no blocks, no cells, nothing used;
 - determinism: the same calls give the same trace, also under another `PYTHONHASHSEED`;
 - the workloads include shared system prompts, conversations that continue an earlier reply, identical prompts in the same step, cancellations, early finishes, lost sequences, a lost context, both prefill modes and a bounded queue.
@@ -202,10 +209,10 @@ In the style of `tests/test_scheduler.py`:
 
 - `KVBudget` now lives in `server/kv.py`. `from .scheduler import KVBudget` still works; nothing has to change until the engine wants the cache.
 - Build the budget with `KVBudget.for_context(llm.n_ctx, bytes_per_token, cache=PrefixCache(block_tokens, layout, seq_ids=llm.n_seq_max))`. `bytes_per_token` needs the model's layer count and KV head sizes (`llama_model_n_layer`, `n_embd`, `n_head`, `n_head_kv`), or the context's reported KV size divided by its cells.
-- On submit: `Seq(..., block_keys=block_hashes(prompt, block_tokens))`. To retain replies, append `BlockHasher.feed([token])` as tokens are sampled.
+- On submit: one `BlockHasher(block_tokens)` per request, and `Seq(..., block_keys=hasher.feed(prompt))`. To retain replies, `seq.block_keys.extend(hasher.feed([token]))` with that same hasher as each token is sampled. A fresh hasher for the reply would give keys that name nothing.
 - Per step: apply `StepResult.cache` before the decode; start a joiner's prefill at `seq.cached_tokens`, at that position; do not clear a retired sequence that has a `retain`.
-- BatchedLlama needs a `share(src, dst, tokens)` and a `trim(seq, tokens)`; `clear()` is the drop.
-- Seq ids: entries keep theirs. With streams, the consecutive-ids rule for running sequences has to leave entries alone (entries above, running below, for example). With the shared buffer, `n_seq_max` can be larger than `max_seqs` to give the cache ids of its own.
+- BatchedLlama needs a `share(src, dst, tokens)` and a `trim(seq, tokens)`; `clear()` is the drop. A `move` needs no call beyond a trim: it is a change in the engine's own table of who has which seq id.
+- Seq ids: entries keep theirs, so a sequence's seq id can no longer be its slot. With streams, the consecutive-ids rule for running sequences has to leave entries alone (entries above, running below, for example). `PrefixCache(seq_ids=n_seq_max)` is exact: the operations never need an id more. With `n_seq_max == max_seqs` every entry is given up as soon as all slots are busy, so the cache wants ids of its own (cheap with the shared buffer, a stream each without).
 - `cancel(..., lost=True)` on every error path and on a prefill cut short, `context_lost()` where the context is emptied (see Failures).
 - `QueueFull` from `submit()` becomes an overload response.
 - An id may not be reused while its entry lives. The engine uses the request object as the id, which is unique, but the cache then keeps that object alive as long as the entry; a small id would be better.
@@ -226,7 +233,23 @@ Nothing below was run; no model may be loaded from this branch while the benchma
 
 - Sharing between requests admitted in the same step (see Visibility).
 - Hits finer than a block, and a hit of the prompt's very last block when the prompt ends on a block boundary.
-- Swapping a running sequence onto an indexed copy when it has computed a duplicate (shared buffer). It would free the duplicate's cells and let the sequence go on publishing; it also relabels cells under a running sequence, which I would not do untested.
+- Swapping a running sequence onto an indexed copy when it has computed a duplicate (shared buffer). It would free the duplicate's cells and let the sequence go on publishing at once instead of when the other copy is gone; it also relabels cells under a running sequence, which I would not do untested. The reviewer's brute-force count, run again on the code as it is now, puts the blocks this misses at about 0.05% of those a hit could have had (42 of 76,392 over 24,000 admissions; none with streams).
 - The `current` policy with a cache.
 - Anything about time: the cache has a logical clock only, and no entry expires.
 - Isolation between clients. One cache serves everyone, and a hit is visible in TTFT. The server has no auth and that is a non-goal (PLAN.md).
+
+## Cold review
+
+Before this was called finished, a subagent that had seen none of the work reviewed this document and the code. It built its own model of the context and its own fuzzers (3,800 runs through the scheduler, 3,000 of the cache alone, a brute-force count of the hits that were possible, and 71 mutants). Its verdict on the books: no wrong cell, no budget overrun, no drifting counter, no stuck admission. Its findings, most serious first, and what was done about each:
+
+1. **A `share` was listed before the `drop` that freed the seq id it needed.** Replayed in order, the operations of a step could need `seq_ids + 1` seq ids: with two ids, both taken by entries, a request that hit one of them produced `share` and then `drop`. The books were right at step boundaries, and the tests only looked there. In the configuration this document suggested (`seq_ids = n_seq_max = max_seqs`) it happened in 227 of the reviewer's 800 runs. Fixed: the drop comes first; a hit that reaches the end of an entry, or whose source is the entry that has to give up its id, is a `move`, which needs no id; `FakeKV` now checks the limit after every operation and decode. Tests: `test_a_seq_id_is_freed_before_the_share_that_needs_it`, `test_a_sequence_takes_the_place_of_the_entry_it_starts_from_if_that_is_the_one_to_go`, `test_the_operations_of_a_step_never_need_more_seq_ids_than_there_are`.
+2. **Freeing a seq id dropped a prefix that had just been used.** The victim was the entry with the coldest last block, and the whole entry went, so a cold tail took a system prompt with it that a request had used a moment before; under pressure for cells the same state only lost the tail. Lost hits, not wrong cells, but with few spare ids this is the main way entries go. Fixed: the victim is the entry whose own blocks are coldest (see Eviction). Tests: `test_a_seq_id_is_taken_from_the_entry_whose_own_blocks_are_coldest`, `test_what_an_entry_shares_does_not_keep_its_seq_id`.
+3. **A lost sequence could take an intact sequence's blocks with it.** Two sequences holding the same last block retire in one step, the intact one in the lower slot: it was released first, not kept because the other still pinned the block, and then the lost one took the blocks out of the index. Rare, and lost hits only. Fixed: lost sequences let go first. Test: `test_an_intact_sequence_is_kept_when_a_lost_one_retires_beside_it`.
+4. **Five mutants that no test caught**, all of them losses of efficiency or of a metric rather than of correctness: eviction taking a block when the total is exactly the capacity; a block published one token late (the reply test's 10 + 8 tokens gave four blocks either way); with streams, an entry dropped by a sequence that fills a block the entry only passes through; only the last block stamped at a retirement; peaks not recorded at admission. Each is caught now: `test_eviction_stops_as_soon_as_the_admission_fits`, a reply of seven tokens in `test_a_reply_is_retained_when_the_engine_appends_its_keys` together with the per-step check that every sequence has published as far as it can, `test_with_streams_a_sequence_that_fills_a_block_an_entry_passes_through_leaves_the_entry`, the exact stamps in the tests of finding 2, and the peaks in `test_a_hit_always_leaves_a_prompt_token_to_decode`.
+5. **Minor.** `evictions` is not the number of cells freed with streams: the wording now says what it counts (see Eviction). `clear(report=False)` could still list a drop when a trim of the same entry was waiting to be taken, which the scheduler cannot reach because it takes the operations at the end of every step: it now withdraws everything that is waiting (`test_a_cache_cleared_without_a_report_lists_nothing`). The instruction for reply keys could be read as "use a fresh hasher": reworded here and in `Seq`'s docstring.
+
+The reviewer's general point under 4 stands in part: the seeded workloads check that the books are consistent and that every block that can be published is, but that the cache gives up no more than it must is pinned only by the exact traces.
+
+What it tried and could not break: token-exact cells for every running sequence and entry under cancels, early finishes, lost sequences (cells cleared, cut or untouched), lost contexts, reply keys always, never or cut off, id reuse, empty and block-boundary prompts, static mode, chunked prefill and a bounded queue; pins, holders, children and the entry rule recounted; `used` and `cached` recounted and never negative; no stuck step; the plain scheduler without a cache against the Phase 5 code (2,000 seeds, identical plans and books).
+
+After the fixes I ran its fuzzers again, with `move` added to its model of the context and the seq-id limit checked after every operation: 1,600 scheduler runs and 3,000 cache runs, no failure and no id too many; its three demonstrations no longer reproduce. Its scripts were scratch files and are not in the repository.

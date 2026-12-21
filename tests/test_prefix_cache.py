@@ -80,12 +80,15 @@ def test_a_lookup_follows_the_keys_from_the_first_block_and_stops_at_the_first_m
 @both_layouts
 def test_keys_that_are_not_a_chain_match_nothing_and_publish_nothing(layout):
     cache = PrefixCache(B, layout)
-    entry(cache, "a", chain("s", "t"))
-    second_block_only = chain("s", "t")[1:]
+    st = chain("s", "t")
+    entry(cache, "a", st)
+    second_block_only = st[1:]
     assert admit(cache, "b", second_block_only) == 0
     cache.publish("b", second_block_only, 1)
     assert cache.running["b"] == () and len(cache.blocks) == 2
     cache.release("b")
+    assert admit(cache, "c", [st[0], 12345, st[1]]) == 4  # the lookup ends at the first key that is not there
+    cache.release("c")
     assert lengths(cache.entries) == {"a": 2}
 
 
@@ -153,7 +156,7 @@ def test_a_retired_sequence_is_kept_only_if_nobody_else_holds_its_last_block(lay
     cache.release("c")  # the entry a holds c's last block
     assert lengths(cache.entries) == {"a": 3}
 
-    assert admit(cache, "d", stuv) == 12  # d pins a's last block: a is redundant from here on
+    assert admit(cache, "d", stuv) == 12  # d pins a's last block: it takes a's place
     assert cache.entries == {}
     cache.publish("d", stuv, 4)
     cache.release("d")
@@ -162,8 +165,7 @@ def test_a_retired_sequence_is_kept_only_if_nobody_else_holds_its_last_block(lay
         ("share", "b", "a", 8),
         ("retain", "a", 12),
         ("share", "c", "a", 8),
-        ("share", "d", "a", 12),
-        ("drop", "a"),
+        ("move", "d", "a", 12),
         ("retain", "d", 16),
     )
     assert cache.retained == 2
@@ -221,7 +223,7 @@ def test_a_shared_block_is_counted_once_in_the_shared_buffer_and_per_holder_with
 def test_two_sequences_that_compute_the_same_block_in_the_same_step():
     st, su = chain("s", "t"), chain("s", "u")
 
-    # Shared buffer: the second one's cells are a private duplicate, and it publishes nothing from there on.
+    # Shared buffer: the second one's cells are a private duplicate, and it publishes nothing while a's are there.
     cache = PrefixCache(B, "unified")
     assert (admit(cache, "a", st), admit(cache, "b", su)) == (0, 0)  # neither has anything in the context yet
     cache.publish("a", st, 2)
@@ -267,6 +269,43 @@ def test_a_sequence_that_fills_the_block_an_entry_ends_with():
     cache.publish("b", stu, 3)
     cache.release("b")
     assert (lengths(cache.entries), cache.take_ops()) == ({"b": 3}, (("retain", "b", 12),))
+
+
+def test_in_the_shared_buffer_a_sequence_publishes_its_own_cells_once_the_others_are_gone():
+    st, stu = chain("s", "t"), chain("s", "t", "u")
+
+    cache = PrefixCache(B, "unified")  # behind an entry that is evicted
+    entry(cache, "a", st)
+    assert admit(cache, "b", st, limit=1) == 4
+    cache.publish("b", stu, 3)
+    assert lengths(cache.running) == {"b": 1}
+    assert cache.evict()  # a's t goes, and so does a: b holds all that is left of it
+    assert cache.take_ops() == (("share", "b", "a", 4), ("drop", "a"))
+    cache.publish("b", stu, 3)
+    assert (lengths(cache.running), cache.saved, cache.cached) == ({"b": 3}, 0, 0)
+    cache.release("b")
+    assert cache.take_ops() == (("retain", "b", 12),)
+
+    cache = PrefixCache(B, "unified")  # behind a sequence that is lost
+    assert (admit(cache, "a", st), admit(cache, "b", stu)) == (0, 0)
+    cache.publish("a", st, 2)
+    cache.publish("b", stu, 3)
+    assert lengths(cache.running) == {"a": 2, "b": 0}
+    cache.release("a", retain=False)
+    assert cache.blocks == ()
+    cache.publish("b", stu, 3)
+    assert [list(block.holders) for block in cache.blocks] == [["b"], ["b"], ["b"]]
+
+
+def test_with_streams_a_sequence_that_fills_a_block_an_entry_passes_through_leaves_the_entry():
+    stu, sx = chain("s", "t", "u"), chain("s", "x")
+    cache = PrefixCache(B, "streams")
+    assert (admit(cache, "a", stu), admit(cache, "b", sx)) == (0, 0)  # nothing is in the context yet
+    cache.publish("a", stu, 3)
+    cache.release("a")
+    cache.publish("b", sx, 2)  # b's own copy of s, which a goes beyond
+    assert (lengths(cache.entries), lengths(cache.running), cache.cached) == ({"a": 3}, {"b": 2}, 12)
+    assert cache.take_ops() == (("retain", "a", 12),)
 
 
 # --- eviction ---
@@ -336,10 +375,59 @@ def test_an_admission_without_a_free_seq_id_drops_the_least_recently_used_entry(
         entry(cache, name, chain(block))
     assert admit(cache, "d", chain("x")) == 0
     assert (cache.take_ops(), cache.evictions, list(cache.entries)) == ((("drop", "a"),), 1, ["b", "c"])
-    assert admit(cache, "e", chain("q", "y")) == 4  # b is redundant now, which frees the id e needs
-    assert (cache.take_ops(), cache.evictions, list(cache.entries)) == ((("share", "e", "b", 4), ("drop", "b")), 1, ["c"])
+    assert admit(cache, "e", chain("q", "y")) == 4  # e takes b's place, and its seq id
+    assert (cache.take_ops(), cache.evictions, list(cache.entries)) == ((("move", "e", "b", 4),), 1, ["c"])
     assert admit(cache, "f", chain("z")) == 0
     assert (cache.take_ops(), cache.evictions, list(cache.entries)) == ((("drop", "c"),), 2, [])
+
+
+@both_layouts
+def test_a_seq_id_is_freed_before_the_share_that_needs_it(layout):
+    cache = PrefixCache(B, layout, seq_ids=2)
+    entry(cache, "x", chain("p"))
+    entry(cache, "a", chain("s", "t", "u"))
+    assert admit(cache, "n", chain("s", "y")) == 4
+    assert cache.take_ops() == (("drop", "x"), ("share", "n", "a", 4))  # in this order: there are two seq ids
+    assert (list(cache.entries), cache.evictions) == (["a"], 1)
+
+
+@both_layouts
+def test_a_sequence_takes_the_place_of_the_entry_it_starts_from_if_that_is_the_one_to_go(layout):
+    cache = PrefixCache(B, layout, seq_ids=2)
+    entry(cache, "a", chain("s", "t", "u"))
+    entry(cache, "x", chain("p"))
+    assert admit(cache, "n", chain("s", "y")) == 4
+    # What only a holds, t and u, is colder than x: n gets a's seq id with s under it, and the rest of a goes.
+    assert cache.take_ops() == (("move", "n", "a", 4),)
+    assert (list(cache.entries), cache.evictions) == (["x"], 2)
+    assert [list(block.holders) for block in cache.blocks] == [["n"], ["x"]]
+
+
+@both_layouts
+def test_a_seq_id_is_taken_from_the_entry_whose_own_blocks_are_coldest(layout):
+    """Not from the one with the coldest last block: its first blocks may be what every request starts from."""
+    cache = PrefixCache(B, layout, seq_ids=3)
+    entry(cache, "a", chain("s", "t", "o"))  # a system prompt of two blocks and a block of a's own
+    entry(cache, "b", chain("p", "q"))
+    assert admit(cache, "m", chain("s", "t", "z")) == 8  # the system prompt is used again
+    cache.release("m")  # by a sequence that leaves nothing whole of its own
+    entry(cache, "c", chain("v", "w"))
+    assert [block.stamp for block in cache.entries["a"]] == [3, 3, 1]
+    cache.take_ops()
+    assert admit(cache, "u", chain("k")) == 0
+    assert (cache.take_ops(), list(cache.entries)) == ((("drop", "b"),), ["a", "c"])
+
+
+@both_layouts
+def test_what_an_entry_shares_does_not_keep_its_seq_id(layout):
+    """s was used a moment ago, by c. That says nothing for a, whose own block is the oldest thing here."""
+    cache = PrefixCache(B, layout, seq_ids=3)
+    entry(cache, "a", chain("s", "t"))
+    entry(cache, "b", chain("p"))
+    entry(cache, "c", chain("s", "u"))  # starts from a's s
+    assert [[block.stamp for block in path] for path in cache.entries.values()] == [[3, 1], [2], [3, 3]]
+    assert admit(cache, "n", chain("k")) == 0
+    assert (cache.take_ops(), list(cache.entries), len(cache.blocks)) == ((("drop", "a"),), ["b", "c"], 3)
 
 
 @both_layouts
@@ -353,6 +441,22 @@ def test_clear_drops_every_entry_and_leaves_what_running_sequences_hold(layout):
     assert cache.take_ops() == (("drop", "a"), ("drop", "b"))
     assert (cache.entries, cache.cached, cache.evictions) == ({}, 0, 0)
     assert [(block.key, list(block.holders)) for block in cache.blocks] == [(chain("s")[0], ["c"])]
+
+
+@both_layouts
+def test_a_cache_cleared_without_a_report_lists_nothing(layout):
+    cache = PrefixCache(B, layout)
+    entry(cache, "old", chain("p", "q"))
+    entry(cache, "a", chain("s", "t"))
+    assert admit(cache, "c", chain("s", "x")) == 4
+    admit(cache, "d", chain("v"))
+    cache.publish("d", chain("v"), 1)
+    cache.release("d")
+    assert cache.evict()
+    # ("share", "c", "a", 4), ("retain", "d", 4) and ("trim", "old", 4) are waiting, for a context that is gone
+    cache.clear(report=False)
+    assert cache.take_ops() == ()
+    assert (cache.entries, cache.cached, [list(block.holders) for block in cache.blocks]) == ({}, 0, [["c"]])
 
 
 # --- the rest ---
@@ -374,6 +478,17 @@ def test_stats_report_the_counters():
         "blocks": 6,
         "cached_tokens": 8,
     }
+
+
+def test_the_defaults_and_the_smallest_arguments():
+    cache = PrefixCache()
+    assert (cache.block_tokens, cache.layout, cache.seq_ids) == (32, "unified", None)
+    assert len(block_hashes([5, 6, 7], 1)) == 3
+    one = PrefixCache(1, seq_ids=1)
+    assert admit(one, "a", block_hashes([5], 1)) == 0
+    with pytest.raises(ValueError, match="all 1 seq ids are held by running sequences"):
+        admit(one, "b", [])
+    assert not one.holds("b")
 
 
 def test_invalid_arguments_are_rejected():

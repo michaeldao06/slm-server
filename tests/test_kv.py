@@ -113,6 +113,7 @@ def test_invalid_budgets_are_rejected():
         KVBudget(40, "current", PrefixCache(B))
     with pytest.raises(ValueError, match="bytes_per_token must be >= 1"):
         KVBudget(40, bytes_per_token=0)
+    assert KVBudget(40, bytes_per_token=1).stats()["capacity_bytes"] == 40
     with pytest.raises(ValueError, match="3 seq ids, fewer than max_seqs=4"):
         Scheduler(4, KVBudget(40, cache=PrefixCache(B, seq_ids=3)))
     assert Scheduler(4, KVBudget(40, cache=PrefixCache(B, seq_ids=4))).idle
@@ -144,10 +145,8 @@ def test_three_requests_behind_one_system_prompt_step_by_step(layout):
         StepResult(2, (), (), only_a, ()),
         StepResult(3, (), (), only_a, ("a",)),
         StepResult(4, retired=only_a, admitted=(), advanced=(), finished=(), cache=(("retain", "a", 8),)),
-        # b starts from the entry a, which it makes redundant; c starts from b, admitted a moment before it
-        StepResult(
-            5, (), b_and_c, b_and_c, (), cache=(("share", "b", "a", 8), ("drop", "a"), ("share", "c", "b", 8))
-        ),
+        # b takes the place of the entry a; c gets a copy from b, admitted a moment before it
+        StepResult(5, (), b_and_c, b_and_c, (), cache=(("move", "b", "a", 8), ("share", "c", "b", 8))),
         StepResult(6, (), (), b_and_c, ()),
         StepResult(7, (), (), b_and_c, ("b", "c")),
         # b is not kept, because c still holds its last block when b goes; c is
@@ -212,6 +211,18 @@ def test_an_admission_evicts_least_recently_used_blocks_until_it_fits(layout):
 
 
 @both_layouts
+@pytest.mark.parametrize("capacity, evicted", [(26, ()), (25, (("trim", "x", 8),))])
+def test_eviction_stops_as_soon_as_the_admission_fits(layout, capacity, evicted):
+    sched = cached_scheduler(layout, capacity, max_seqs=1)
+    sched.submit(request("x", list(range(200, 212)), 2))
+    sched.submit(request("y", list(range(300, 312)), 2))
+    results = [sched.step() for _ in range(3)]
+    # y's 14 beside the 12 that x left: exactly 26
+    assert results[2].cache == (("retain", "x", 12), *evicted)
+    assert (sched.budget.used, sched.budget.cached, sched.budget.cache.evictions) == (14, 12 - 4 * len(evicted), len(evicted))
+
+
+@both_layouts
 def test_what_is_cached_never_keeps_a_sequence_waiting(layout):
     sched = cached_scheduler(layout, capacity=20, max_seqs=1)
     sched.submit(request("x", list(range(200, 212)), 2))
@@ -233,11 +244,13 @@ def test_a_hit_always_leaves_a_prompt_token_to_decode():
         b = sched.submit(request("b", SYSTEM, 2))
         trace = sched.run()
         assert (b.cached_tokens, b.prefilled) == (4, 8)
-        seen[layout] = ([r.cache for r in trace], lengths(sched.budget.cache.entries))
+        seen[layout] = ([r.cache for r in trace], lengths(sched.budget.cache.entries), sched.budget.peak_total)
     # Shared buffer: b's own second block duplicates a's, so a stays the entry and b leaves nothing.
-    assert seen["unified"] == ([(("share", "b", "a", 4),), (), ()], {"a": 2})
+    # The most the books held is b's 10 beside a's second block.
+    assert seen["unified"] == ([(("share", "b", "a", 4),), (), ()], {"a": 2}, 14)
     # Streams: once b has decoded it, b's copy covers all of a's. The entry goes and b is kept in its place.
-    assert seen["streams"] == ([(("share", "b", "a", 4), ("drop", "a")), (), (("retain", "b", 8),)], {"b": 2})
+    # The most the books held is b's 10 beside a's 8, at b's admission and before a went.
+    assert seen["streams"] == ([(("share", "b", "a", 4), ("drop", "a")), (), (("retain", "b", 8),)], {"b": 2}, 18)
 
 
 @both_layouts
@@ -258,12 +271,12 @@ def test_a_chunked_prefill_carries_only_the_tokens_the_cache_does_not_have(layou
     assert (b.cached_tokens, b.prefilled) == (8, 13)
     assert [r.prefilled for r in trace] == [(("b", 0, 3),), (("b", 0, 2),), (), ()]
     assert [r.advanced for r in trace] == [(), (("b", 0),), (("b", 0),), ()]
-    assert [r.cache for r in trace] == [(("share", "b", "a", 8), ("drop", "a")), (), (), (("retain", "b", 12),)]
+    assert [r.cache for r in trace] == [(("move", "b", "a", 8),), (), (), (("retain", "b", 12),)]
 
 
 @both_layouts
 def test_a_reply_is_retained_when_the_engine_appends_its_keys(layout):
-    prompt, reply = SYSTEM + [1, 2], [51, 52, 53, 54, 55, 56, 57, 58]
+    prompt, reply = SYSTEM + [1, 2], [51, 52, 53, 54, 55, 56, 57]
 
     def two_turns(append_keys: bool) -> tuple[dict, int]:
         sched = cached_scheduler(layout, capacity=80, max_seqs=1)
@@ -277,9 +290,26 @@ def test_a_reply_is_retained_when_the_engine_appends_its_keys(layout):
         sched.step()
         return retained, b.cached_tokens
 
-    # At the end the context holds the prompt and seven of the eight reply tokens: four whole blocks.
+    # At the end the context holds the prompt and six of the seven reply tokens: four blocks exactly.
     assert two_turns(append_keys=True) == ({"a": 4}, 16)
     assert two_turns(append_keys=False) == ({"a": 2}, 8)
+
+
+@both_layouts
+def test_a_block_is_published_by_the_step_that_decodes_its_last_token(layout):
+    """Not by the step that samples it, even when its key is there already."""
+    prompt, reply = SYSTEM + [1, 2], [51, 52, 53, 54, 55, 56, 57, 58]
+    sched = cached_scheduler(layout, capacity=80, max_seqs=1)
+    hasher = BlockHasher(B)
+    a = sched.submit(Seq("a", len(prompt), len(reply), hasher.feed(prompt)))
+    sched.step()
+    a.block_keys.extend(hasher.feed(reply))  # an engine that knows the reply ahead of sampling it
+    blocks = [len(sched.budget.cache.blocks)]
+    while not sched.idle:
+        sched.step()
+        blocks.append(len(sched.budget.cache.blocks))
+    # Tokens decoded after each step: 10, 11, 12, ... 17. The eighteenth is sampled and never decoded.
+    assert blocks == [2, 2, 3, 3, 3, 3, 4, 4, 4]
 
 
 @both_layouts
@@ -294,6 +324,26 @@ def test_entries_give_way_when_running_sequences_need_their_seq_ids(layout):
     result = sched.step()
     assert (result.admitted, result.cache) == ((("c", 0), ("d", 1)), (("drop", "a"), ("drop", "b")))
     assert sched.budget.cache.evictions == 4
+
+
+@both_layouts
+def test_the_operations_of_a_step_never_need_more_seq_ids_than_there_are(layout):
+    """Two seq ids, both taken by entries, and a request that starts from one of them."""
+
+    def third_request(order: tuple[str, str]) -> tuple:
+        sched = cached_scheduler(layout, capacity=100, max_seqs=1, seq_ids=2)
+        prompts = {"a": SYSTEM + [1, 2, 3, 4, 5], "x": list(range(200, 209))}
+        for name in order:
+            sched.submit(request(name, prompts[name], 1))
+        sched.run()
+        assert lengths(sched.budget.cache.entries) == {name: {"a": 3, "x": 2}[name] for name in order}
+        n = sched.submit(request("n", SYSTEM + [7, 8], 1))
+        return sched.step().cache, n.cached_tokens, list(sched.budget.cache.entries)
+
+    # x is the colder: it gives up its seq id, and only then is a's system prompt copied for n.
+    assert third_request(("x", "a")) == ((("drop", "x"), ("share", "n", "a", 8)), 8, ["a"])
+    # a's own block is the colder: n takes a's seq id, with the system prompt under it.
+    assert third_request(("a", "x")) == ((("move", "n", "a", 8),), 8, ["x"])
 
 
 # --- what the engine did not get to ---
@@ -329,7 +379,7 @@ def test_lost_also_marks_a_sequence_that_has_already_finished(layout):
     assert sched.cancel("a", lost=True) is False  # nothing to cancel, and still it is lost
     assert (a.state, a.lost) == (FINISHED, True)
     assert sched.cancel("w", lost=True) is True  # a waiting sequence has no cells to lose
-    assert (waiting.state, waiting.lost) == (CANCELLED, False)
+    assert (waiting.state, waiting.lost, waiting.cached_tokens) == (CANCELLED, False, 0)
     assert sched.cancel("unknown", lost=True) is False
     result = sched.step()
     assert (result.retired, result.cache, sched.budget.cache.blocks) == ((("a", 0),), (), ())
@@ -353,7 +403,24 @@ def test_a_lost_sequence_takes_an_entry_it_took_over_but_not_what_another_sequen
         return len(sched.budget.cache.blocks), d.cached_tokens, result.cache
 
     assert after_losing_b(with_c=False) == (2, 0, ())  # the prefix went with b: d decodes it again
-    assert after_losing_b(with_c=True) == (2, 8, (("retain", "c", 8), ("share", "d", "c", 8), ("drop", "c")))
+    assert after_losing_b(with_c=True) == (2, 8, (("retain", "c", 8), ("move", "d", "c", 8)))
+
+
+@both_layouts
+@pytest.mark.parametrize("lost", ["b", "c"])
+def test_an_intact_sequence_is_kept_when_a_lost_one_retires_beside_it(layout, lost):
+    """b in slot 0 and c in slot 1 hold the same two blocks and retire in the same step."""
+    sched = cached_scheduler(layout, capacity=60)
+    sched.submit(request("a", SYSTEM + [1, 2], 2))
+    sched.run()
+    sched.submit(request("b", SYSTEM + [3, 4], 4))
+    sched.submit(request("c", SYSTEM + [5, 6], 4))
+    sched.step()
+    intact = "c" if lost == "b" else "b"
+    sched.cancel(lost, lost=True)
+    sched.cancel(intact)
+    result = sched.step()
+    assert (result.retired, result.cache) == ((("b", 0), ("c", 1)), (("retain", intact, 8),))
 
 
 @both_layouts
@@ -405,12 +472,14 @@ class FakeKV:
     two seq ids can hold the same cell (the shared buffer) or equal copies
     (streams), and cells can be counted."""
 
-    def __init__(self, layout: str) -> None:
+    def __init__(self, layout: str, seq_ids: int | None = None) -> None:
         self.unified = layout == "unified"
+        self.seq_ids = seq_ids
         self.seqs: dict = {}
 
     def decode(self, seq_id, tokens) -> None:
         self.seqs.setdefault(seq_id, []).extend([token] for token in tokens)
+        assert self.seq_ids is None or len(self.seqs) <= self.seq_ids, f"no seq id left to decode {seq_id!r}"
 
     def clear(self, seq_id) -> None:
         self.seqs.pop(seq_id, None)
@@ -423,6 +492,12 @@ class FakeKV:
             cells = self.seqs[source][:tokens]
             assert len(cells) == tokens > 0, f"{op}: the source holds {len(cells)}"
             self.seqs[seq_id] = list(cells) if self.unified else [[token] for (token,) in cells]
+        elif kind == "move":
+            entry, tokens = args
+            assert seq_id not in self.seqs, f"{op}: the sequence has cells already"
+            cells = self.seqs.pop(entry)
+            assert len(cells) >= tokens > 0, f"{op}: the entry holds {len(cells)}"
+            self.seqs[seq_id] = cells[:tokens]
         elif kind in ("retain", "trim"):
             (tokens,) = args
             assert 0 < tokens <= len(self.seqs[seq_id]) - (kind == "trim"), f"{op}: it holds {len(self.seqs[seq_id])}"
@@ -430,6 +505,7 @@ class FakeKV:
         else:
             assert kind == "drop", op
             del self.seqs[seq_id]
+        assert self.seq_ids is None or len(self.seqs) <= self.seq_ids, f"{op}: more seq ids in use than there are"
 
     def tokens(self, seq_id) -> list[int]:
         return [cell[0] for cell in self.seqs.get(seq_id, ())]
@@ -500,7 +576,7 @@ def drive(
     rng = random.Random(seed)
     cache = PrefixCache(B, layout, seq_ids)
     sched = Scheduler(4, KVBudget(CAPACITY, cache=cache), prefill_chunk=prefill_chunk, max_waiting=max_waiting)
-    kv = FakeKV(layout)
+    kv = FakeKV(layout, seq_ids)
     systems = [[rng.randrange(1000) for _ in range(length)] for length in (4, 9, 22)]
     arrivals = deque(sorted(rng.randint(0, 80) for _ in range(60)))
     requests: list[Request] = []
@@ -553,12 +629,15 @@ def drive(
         running_before = {
             r.seq.id for r in requests if r.seq.admitted_step not in (None, result.step) and r.seq.retired_step is None
         }
+        before = ""
         for op in result.cache:
             kv.apply(op)
             seen[op[0]] += 1
             if op[0] == "share":
                 seen["share from a running sequence"] += op[2] in running_before
                 seen["share from a sequence admitted in the same step"] += op[2] in dict(result.admitted)
+                seen["share after a drop made room for it"] += before[:1] == "d"
+            before = op[0]
         for seq_id, _ in result.admitted:
             arrival = by_id[seq_id]
             arrival.fed = arrival.seq.cached_tokens
@@ -582,8 +661,9 @@ def drive(
 def check_everything(sched: Scheduler, kv: FakeKV, requests: list[Request], result: StepResult) -> None:
     budget, cache = sched.budget, sched.budget.cache
     blocks, running, entries = cache.blocks, cache.running, cache.entries
+    # A sequence the engine has lost is retired by the step that follows, so none is holding anything here.
     holding = [r for r in requests if r.seq.admitted_step is not None and r.seq.retired_step is None]
-    intact = [r for r in holding if not r.seq.lost]
+    assert not any(r.seq.lost for r in holding)
 
     # The index, recounted from the paths: every holder holds a whole chain from the first block,
     # every block is held by exactly the holders whose paths pass through it, and by at least one.
@@ -622,25 +702,27 @@ def check_everything(sched: Scheduler, kv: FakeKV, requests: list[Request], resu
     if sched.max_waiting is not None:
         assert len(sched.waiting) <= sched.max_waiting
 
-    # The context: every sequence that the engine has not lost holds exactly its tokens, so no hit handed
-    # out wrong or missing cells and nothing was freed under a holder. Its path is the start of them.
-    for r in intact:
-        assert kv.tokens(r.seq.id) == r.stream[: in_context(r.seq)]
-        path = running[r.seq.id]
-        assert len(path) * B <= in_context(r.seq)
+    # The context: every running sequence holds exactly its tokens, so no hit handed out wrong or missing
+    # cells and nothing was freed under a holder. Its path is the start of them, and as long as it can
+    # be: every block it has decoded and has a key for is on it, unless in the shared buffer other cells
+    # stand for that block in the index.
+    for r in holding:
+        seq, path = r.seq, running[r.seq.id]
+        assert kv.tokens(seq.id) == r.stream[: in_context(seq)]
         assert [block.key for block in path] == block_hashes(r.stream, B)[: len(path)]
+        decoded = min(in_context(seq) // B, len(seq.block_keys))
+        assert len(path) <= decoded
+        if len(path) < decoded:
+            other = by_key.get(seq.block_keys[len(path)])
+            assert cache.layout == "unified" and other is not None and seq.id not in other.holders
     for entry, path in entries.items():
         assert len(kv.tokens(entry)) == len(path) * B
         assert block_hashes(kv.tokens(entry), B) == [block.key for block in path]
     assert set(entries) <= set(kv.seqs) <= set(running) | set(entries)
-    # The cells really held are within what is accounted, and what only entries hold is exactly `cached`
-    # (a lost sequence still pins its blocks in the books until the next step retires it).
+    # The cells really held are within what is accounted, and what only entries hold is exactly `cached`.
     assert len(kv.cells()) <= budget.total
-    only_entries = kv.cells(entries) - kv.cells(r.seq.id for r in holding) if kv.unified else kv.cells(entries)
-    if len(intact) == len(holding):
-        assert len(only_entries) == budget.cached
-    else:
-        assert len(only_entries) >= budget.cached
+    only_entries = kv.cells(entries) - kv.cells(running) if kv.unified else kv.cells(entries)
+    assert len(only_entries) == budget.cached
 
 
 WORKLOADS = [
@@ -672,7 +754,7 @@ def test_invariants_hold_at_every_step(layout, options, seed):
     assert [seq_id for result in trace for seq_id, _ in result.admitted] == [s.id for s in admitted]
     # The counters agree with what the sequences saw.
     could_hit = [s for s in admitted if s.prompt_tokens > B]
-    assert cache.hits == sum(1 for s in admitted if s.cached_tokens) == seen["share"]
+    assert cache.hits == sum(1 for s in admitted if s.cached_tokens) == seen["share"] + seen["move"]
     assert cache.hits + cache.misses == len(could_hit)
     assert cache.hit_tokens == sum(s.cached_tokens for s in admitted)
     assert all(s.cached_tokens % B == 0 and s.cached_tokens < max(s.prompt_tokens, 1) for s in admitted)
@@ -698,8 +780,9 @@ def test_the_workloads_reach_what_they_are_meant_to(layout):
             seen += counts
             evicted += sched.budget.cache.evictions
             blocked += sum(1 for r in requests if (r.seq.admitted_step or 0) > r.seq.submitted_step + 1)
-    for kind in ("share", "retain", "trim", "drop", "lost", "context lost"):
+    for kind in ("share", "move", "retain", "trim", "drop", "lost", "context lost"):
         assert seen[kind] > 0, kind
+    assert seen["share after a drop made room for it"] > 0
     assert seen["share from a running sequence"] > 0 and seen["share from a sequence admitted in the same step"] > 0
     assert seen["share"] > seen["share from a running sequence"] + seen["share from a sequence admitted in the same step"]
     assert evicted > 0 and blocked > 0

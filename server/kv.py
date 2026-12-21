@@ -185,7 +185,7 @@ class KVBudget:
             self.cache.publish(seq.id, seq.block_keys, in_context // self.cache.block_tokens)
         self._record_peaks()
 
-    def release(self, seq, retain: bool = True) -> None:
+    def release(self, seq, retain: bool) -> None:
         """The sequence is retired. With `retain` the cache may keep its blocks."""
         self._reserved -= self._held.pop(seq.id)
         if self.cache is not None:
