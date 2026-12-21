@@ -273,11 +273,13 @@ def build_engine(config: Config) -> "EngineBase | BatchedEngine":
     if prefill_chunk < 0:
         raise ValueError(f"prefill_chunk must be >= 0, got {prefill_chunk}")
     if config.engine == "llama":
-        # Every sequence gets a KV stream of its own, n_ctx cells long. A step with chunked prefill
-        # is one llama_decode() of a chunk and a token of every other sequence, which has to fit n_batch.
+        # n_ctx cells for every sequence: a KV stream each, or with kv_unified one buffer of that size
+        # between them. A step with chunked prefill is one llama_decode() of a chunk and a token of
+        # every other sequence, which has to fit n_batch.
         llm = BatchedLlama(
             replace(config, n_ctx=config.n_ctx * config.max_seqs),
             config.max_seqs,
+            kv_unified=config.kv_unified and not static,
             n_batch=max(N_BATCH, prefill_chunk + config.max_seqs),
         )
         model_id = config.model_id
@@ -375,8 +377,11 @@ class BatchedLlama:
     seq id order, and anything else costs extra passes inside the same
     llama_decode(): a gap in the ids (an unused id between two running
     ones), or prompts of different lengths. With kv_unified on, all sequences
-    share one buffer of n_ctx cells and there is no such rule, but every
-    token then attends over a buffer that holds everyone's cells.
+    share one buffer of n_ctx cells and there is no such rule: llama.cpp
+    takes the tokens of a llama_decode() in order, n_ubatch to a pass,
+    whoever they belong to. So n_ubatch is n_batch there, and a prompt chunk
+    with a token of every other sequence is one pass. The price is that
+    every token attends over a buffer that holds everyone's cells.
 
     Model, context and thread settings match what llama-cpp-python's Llama
     object gives the sequential engine. Not thread-safe: one thread owns it.
@@ -390,7 +395,8 @@ class BatchedLlama:
         self._config = config
         self.n_seq_max = n_seq_max
         self.kv_unified = kv_unified
-        self.n_batch = n_batch  # most tokens per llama_decode(); a pass over the model still takes at most N_BATCH
+        self.n_batch = n_batch  # most tokens per llama_decode()
+        self.n_ubatch = n_batch if kv_unified else N_BATCH  # most tokens per pass over the model
         self.n_ctx = config.n_ctx
         self.n_ctx_seq = config.n_ctx
         self._lib = None
@@ -422,7 +428,7 @@ class BatchedLlama:
         cparams = llama_cpp.llama_context_default_params()
         cparams.n_ctx = cfg.n_ctx
         cparams.n_batch = self.n_batch
-        cparams.n_ubatch = N_BATCH
+        cparams.n_ubatch = self.n_ubatch
         cparams.n_seq_max = self.n_seq_max
         cparams.n_threads = max(os.cpu_count() // 2, 1)
         cparams.n_threads_batch = os.cpu_count()
@@ -797,6 +803,7 @@ class BatchedGeneration:
         self.seq_id: int | None = None  # its llama.cpp seq id, while it holds a slot
         self.completion_tokens = 0
         self.last_token = -1
+        self.token_at = 0.0  # when its last token was chosen
         self.ended = False  # its last event is sent; all that is left is to retire it
         self.matcher = _StopMatcher(params.stop)
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -837,7 +844,8 @@ class BatchedEngine:
     step in two passes over the model, one with a token of every sequence
     and one with the rest of the chunk, so the running requests keep
     getting tokens during a long prefill but each of those steps takes a
-    chunk's prefill longer.
+    chunk's prefill longer. With the shared KV buffer (kv_unified) it is one
+    pass.
 
     A request ends on an end-of-turn token or a stop sequence, which the
     scheduler is told with finish(); on max_tokens, which the scheduler
@@ -892,6 +900,8 @@ class BatchedEngine:
         self._prefill_cost = [0, 0.0]  # prompt tokens, seconds: prompts decoded whole
         # Steps that carried a chunk of a prompt, per number of sequences that got a token: [steps, seconds, prompt tokens].
         self._chunk_cost: dict[int, list] = {}
+        # Since the engine was last idle: requests retired, and the longest time between two tokens of one request.
+        self._busy = [0, 0.0]
 
     def load(self) -> None:
         self._llm.load()
@@ -952,6 +962,10 @@ class BatchedEngine:
             self._seqs = []
             for seq_id in range(self._llm.n_seq_max):
                 self._llm.clear(seq_id)
+        self._busy[0] += len(result.retired)
+        if self._scheduler.idle:
+            log.info("idle after %d requests: longest pause between two tokens of a request %.0f ms", self._busy[0], 1000 * self._busy[1])
+            self._busy = [0, 0.0]
 
     def _run(self) -> None:
         while self._drain(wait=self._scheduler.idle):
@@ -1094,6 +1108,10 @@ class BatchedEngine:
         if self.on_logits is not None:
             self.on_logits(generation, row)
         token = self._llm.sample(generation.seq_id)
+        now = time.perf_counter()
+        if generation.token_at:
+            self._busy[1] = max(self._busy[1], now - generation.token_at)
+        generation.token_at = now
         if self._llm.is_eog(token):
             return self._finish(generation, "stop")
         generation.completion_tokens += 1

@@ -873,6 +873,57 @@ def test_prefill_chunk_comes_from_the_environment_and_only_continuous_batching_u
         BatchedLlama(Config(), 2, n_batch=256)
 
 
+def test_kv_unified_comes_from_the_environment_and_only_continuous_batching_uses_it(monkeypatch):
+    assert Config().kv_unified is False  # off by default
+    llama = Config(scheduler="continuous", max_seqs=16)
+    assert build_engine(llama)._llm.kv_unified is False
+
+    monkeypatch.setenv("SLM_SCHEDULER", "continuous")
+    monkeypatch.setenv("SLM_MAX_SEQS", "16")
+    monkeypatch.setenv("SLM_KV_UNIFIED", "1")
+    config = Config.from_env()
+    assert config.kv_unified is True
+    engine = build_engine(config)
+    # One buffer of n_ctx cells per slot between them, and a request's limit is still n_ctx.
+    assert (engine._llm.kv_unified, engine._llm.n_seq_max, engine._llm.n_ctx, engine.n_ctx) == (True, 16, 16 * 4096, 4096)
+    assert build_engine(replace(config, scheduler="static"))._llm.kv_unified is False
+    assert type(build_engine(replace(config, scheduler="sequential"))) is LlamaEngine
+    assert type(build_engine(replace(config, engine="mock"))._llm) is MockBatched  # the mock has no KV layout
+    monkeypatch.setenv("SLM_KV_UNIFIED", "0")
+    assert build_engine(Config.from_env())._llm.kv_unified is False
+
+    # With the shared buffer a pass takes what a llama_decode() takes, so a chunk and the running
+    # requests' tokens are one pass; with a stream per sequence the context is the one it always was.
+    for prefill_chunk, n_batch in ((0, N_BATCH), (256, N_BATCH), (512, 512 + 16)):
+        unified = build_engine(replace(config, prefill_chunk=prefill_chunk))._llm
+        streams = build_engine(replace(config, prefill_chunk=prefill_chunk, kv_unified=False))._llm
+        assert (unified.n_batch, unified.n_ubatch) == (n_batch, n_batch)
+        assert (streams.n_batch, streams.n_ubatch) == (n_batch, N_BATCH)
+
+
+async def test_the_engine_logs_the_longest_pause_between_two_tokens_of_a_request_when_it_goes_idle(caplog):
+    prompts = prompts_of(3, 4)
+    llm = Toy(2)
+    engine = manual_engine(llm)
+    slow = {"left": 0}
+
+    def before_decode(feed):
+        if len(feed) == 2 and not slow["left"]:  # one step with both requests running takes 30 ms longer
+            slow["left"] = 1
+            time.sleep(0.03)
+
+    llm.before_decode = before_decode
+    with caplog.at_level("INFO", logger="slm.engine"):
+        generations = start_all(engine, prompts, [6, 4])
+        await drive(engine, *generations)
+        assert engine._busy == [0, 0.0]
+        (one,) = start_all(engine, prompts[:1], [1])  # a single token has no pause
+        await drive(engine, one)
+    lines = [record for record in caplog.records if record.msg.startswith("idle after")]
+    assert [record.args[0] for record in lines] == [2, 1]
+    assert 30 <= lines[0].args[1] < 500 and lines[1].args[1] == 0
+
+
 async def test_chunk_zero_prefills_every_prompt_whole_while_the_others_wait():
     engine = build_engine(Config(engine="mock", scheduler="continuous", prefill_chunk=0, max_seqs=2))
     calls = []
@@ -911,11 +962,12 @@ def sequential_replies(engine, params):
 
 
 async def batched_replies(
-    params, max_seqs: int, static: bool = False, moved: list | None = None, prefill_chunk: int = 0
+    params, max_seqs: int, static: bool = False, moved: list | None = None, prefill_chunk: int = 0, kv_unified: bool = False
 ):
     """The replies to CONVERSATIONS, all sent at once. `moved` collects the (from, to) of every seq id move."""
     scheduler = "static" if static else "continuous"
-    engine = build_engine(replace(TINY_CONFIG, scheduler=scheduler, max_seqs=max_seqs, prefill_chunk=prefill_chunk))
+    config = replace(TINY_CONFIG, scheduler=scheduler, max_seqs=max_seqs, prefill_chunk=prefill_chunk, kv_unified=kv_unified)
+    engine = build_engine(config)
     await asyncio.to_thread(engine.load)
     if moved is not None:
         move = engine._llm.move
@@ -964,10 +1016,42 @@ async def test_greedy_replies_with_a_prefill_chunk_match_the_sequential_engine(s
 
 
 @needs_tiny_model
-def test_a_chunk_and_a_running_token_over_512_tokens_together_are_one_llama_decode():
-    llm = BatchedLlama(replace(TINY_CONFIG, n_ctx=2 * 1024), n_seq_max=2, n_batch=N_BATCH + 2)
+@pytest.mark.parametrize("prefill_chunk", [0, 4, 256])
+@pytest.mark.parametrize("max_seqs", [1, 2, 4])
+async def test_greedy_replies_with_the_shared_kv_buffer_match_the_sequential_engine(sequential, max_seqs, prefill_chunk):
+    moved = []
+    got = await batched_replies(GREEDY, max_seqs, moved=moved, prefill_chunk=prefill_chunk, kv_unified=True)
+    assert got == sequential_replies(sequential, GREEDY)
+    assert bool(moved) == (max_seqs > 1)  # requests still change seq ids; with one buffer that copies nothing
+
+
+@needs_tiny_model
+async def test_with_the_shared_kv_buffer_a_request_is_still_limited_to_n_ctx_tokens():
+    config = replace(TINY_CONFIG, scheduler="continuous", max_seqs=2, n_ctx=512, kv_unified=True)
+    engine = build_engine(config)
+    await asyncio.to_thread(engine.load)
+    try:
+        llm = engine._llm
+        assert (llm.n_ctx, llm.n_ctx_seq, engine.n_ctx) == (1024, 1024, 512)  # llama.cpp: a sequence may fill the buffer
+        assert engine._scheduler.budget.capacity == 1024  # two requests at their limit fit it together
+        prompt_tokens = engine.count_tokens(CONVERSATIONS[1])
+        too_long = engine.start(CONVERSATIONS[1], GenParams(max_tokens=513 - prompt_tokens, temperature=0.0))
+        with pytest.raises(ValueError, match="needs 513 tokens but a sequence has 512"):
+            await reply(too_long)
+        fits = engine.start(CONVERSATIONS[1], GenParams(max_tokens=8, temperature=0.0))
+        assert (await reply(fits))[1].completion_tokens > 0
+    finally:
+        await asyncio.to_thread(engine.close)
+
+
+@needs_tiny_model
+@pytest.mark.parametrize("kv_unified", [False, True])
+def test_a_chunk_and_a_running_token_over_512_tokens_together_are_one_llama_decode(kv_unified):
+    llm = BatchedLlama(replace(TINY_CONFIG, n_ctx=2 * 1024), n_seq_max=2, kv_unified=kv_unified, n_batch=N_BATCH + 2)
     llm.load()
     with closing(llm):
+        # A pass over the model takes 512 tokens with a stream per sequence, the whole llama_decode() with one buffer.
+        assert llama_cpp.llama_n_ubatch(llm._ctx) == (N_BATCH + 2 if kv_unified else N_BATCH)
         short = llm.tokenize(CONVERSATIONS[1])
         long = llm.tokenize([{"role": "user", "content": " ".join(WORDS * 4)}])[:N_BATCH]
         assert len(long) == N_BATCH

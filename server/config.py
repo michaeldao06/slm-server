@@ -19,6 +19,10 @@ class Config:
     # 0 = a joiner's whole prompt at once while the running requests pause (the default: Phase 5.5's gate
     # failed, see NOTES.md). 512 bounds the pause and allows cancelling a prefill, at a cost to short requests.
     prefill_chunk: int = 0
+    # "continuous" only: all sequences share one KV buffer of n_ctx x max_seqs cells (llama.cpp's kv_unified)
+    # instead of holding a stream of n_ctx cells each. A request's limit stays n_ctx. A step that carries a
+    # prefill chunk is then one pass over the model instead of two. Off by default: see NOTES.md, Phase 6.
+    kv_unified: bool = False
     verbose: bool = False  # llama.cpp load/perf logs on stderr
     host: str = "127.0.0.1"
     port: int = 8000
