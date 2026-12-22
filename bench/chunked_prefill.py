@@ -45,7 +45,7 @@ from pathlib import Path
 import httpx
 
 from . import stats
-from .loadgen import RESULTS_DIR, Scenario, build_charts, environment, report_markdown, run_once
+from .loadgen import RESULTS_DIR, Scenario, build_charts, environment, report_markdown, run_once, server_identity, write_json
 
 REPO = Path(__file__).resolve().parent.parent
 SCENARIOS = {8: "baseline_mix.json", 16: "baseline_mix_c16.json"}
@@ -157,21 +157,35 @@ async def measure(args: argparse.Namespace) -> int:
             else:
                 stop("the server did not come up in 2 minutes")
             model = (await client.get("/v1/models")).json()["data"][0]["id"]
-            engine = (await client.get("/metrics")).json()["engine"]
+            metrics = (await client.get("/metrics")).json()
             note = (
                 f"Phase 5.5, chunked prefill: SLM_SCHEDULER=continuous SLM_MAX_SEQS={args.clients} "
                 f"SLM_PREFILL_CHUNK={args.chunk}, server started fresh for this result. AC power, Low Power Mode off, "
                 f"no pytest, uvicorn or other server process before each run; GPU busy before the server started: "
                 f"{'/'.join(map(str, gpu))}%."
             )
-            meta = {**environment(), "base_url": BASE_URL, "model": model, "engine": engine, "note": note}
-            runs = []
+            meta = {
+                **environment(),
+                "base_url": BASE_URL,
+                "model": model,
+                "engine": metrics["engine"],
+                "server": server_identity(metrics),
+                "note": note,
+            }
+            # On disk as each run finishes: a later failure, or a mistake in the report, must not cost a measurement.
+            raw = {"meta": meta, "scenario": asdict(scenario), "status": "running", "runs": []}
+            runs = raw["runs"]
             for i in range(args.runs):
                 gpu = wait_until_quiet(server.pid, args.wait_minutes * 60, say)
                 say(f"run {i + 1}/{args.runs}: quiet, GPU {gpu}% busy")
                 running.set()
                 runs.append(await run_once(client, model, scenario))
                 running.clear()
+                if runs[-1]["problems"]:
+                    raw["status"] = f"failed: run {i + 1} was not the server's only traffic: {'; '.join(runs[-1]['problems'])}"
+                write_json(targets[1], raw)
+                if runs[-1]["problems"]:
+                    stop(f"{raw['status']}; the raw records are in {targets[1]}")
                 s = runs[-1]["summary"]
                 say(f"run {i + 1}/{args.runs}: {s['throughput_tok_s']:.2f} tok/s over {s['wall_s']:.1f} s, {s['errors']} errors")
             rss = _out("ps", "-o", "rss=", "-p", str(server.pid)).strip()
@@ -183,17 +197,17 @@ async def measure(args: argparse.Namespace) -> int:
         except subprocess.TimeoutExpired:
             server.kill()
 
+    summaries = [run["summary"] for run in runs]
+    raw.update(status="complete", median=stats.median_summary(summaries))
+    write_json(targets[1], raw)
+    engine_lines = [line for line in log_path.read_text().splitlines() if " slm.engine " in line]
+    targets[2].write_text("\n".join(["# the runner", *notes, "", "# the engine", *engine_lines]) + "\n")
     charts = build_charts(args.out, runs)
     for name, (_, svg) in charts.items():
         (RESULTS_DIR / name).write_text(svg)
     targets[0].write_text(
         report_markdown(f"{args.out} ({scenario.name})", meta, scenario, runs, {n: alt for n, (alt, _) in charts.items()})
     )
-    summaries = [run["summary"] for run in runs]
-    raw = {"meta": meta, "scenario": asdict(scenario), "runs": runs, "median": stats.median_summary(summaries)}
-    targets[1].write_text(json.dumps(raw, indent=1) + "\n")
-    engine_lines = [line for line in log_path.read_text().splitlines() if " slm.engine " in line]
-    targets[2].write_text("\n".join(["# the runner", *notes, "", "# the engine", *engine_lines]) + "\n")
     print(f"wrote {', '.join(str(p) for p in targets)}")
     return 1 if seen or any(s["errors"] for s in summaries) else 0
 

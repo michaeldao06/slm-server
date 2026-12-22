@@ -47,7 +47,7 @@ import httpx
 
 from . import stats
 from .chunked_prefill import BASE_URL, CHART, GPU_IDLE_PERCENT, REPO, ROWS, SCENARIOS, _out, chart_svg, gpu_percent, load, others, stop, wait_until_quiet
-from .loadgen import RESULTS_DIR, Scenario, build_charts, environment, report_markdown, run_once, server_identity
+from .loadgen import RESULTS_DIR, Scenario, build_charts, environment, report_markdown, run_once, server_identity, write_json
 
 PREDICTION = "Phase 6, kv_unified: predictions"
 IDLE = re.compile(r"idle after (\d+) requests: longest pause between two tokens of a request (\d+) ms")
@@ -171,13 +171,20 @@ async def measure(args: argparse.Namespace) -> int:
                 "server": server_identity(metrics),
                 "note": note,
             }
-            runs = []
+            # On disk as each run finishes: a later failure must not cost the runs before it.
+            raw = {"meta": meta, "scenario": asdict(scenario), "status": "running", "runs": []}
+            runs = raw["runs"]
             for i in range(args.runs):
                 gpu = wait_until_still_quiet(server.pid, args.wait_minutes * 60, say)
                 say(f"run {i + 1}/{args.runs}: quiet, GPU {gpu}% busy")
                 with noticing(say, server.pid) as seen:
                     runs.append(await run_once(client, model, scenario))
                 disturbed |= seen
+                if runs[-1]["problems"]:
+                    raw["status"] = f"failed: run {i + 1} was not the server's only traffic: {'; '.join(runs[-1]['problems'])}"
+                write_json(targets[1], raw)
+                if runs[-1]["problems"]:
+                    stop(f"{raw['status']}; the raw records are in {targets[1]}")
                 s = runs[-1]["summary"]
                 say(f"run {i + 1}/{args.runs}: {s['throughput_tok_s']:.2f} tok/s over {s['wall_s']:.1f} s, {s['errors']} errors")
             rss = _out("ps", "-o", "rss=", "-p", str(server.pid)).strip()
@@ -191,8 +198,8 @@ async def measure(args: argparse.Namespace) -> int:
 
     # The numbers first: a mistake in the report must not cost a measurement.
     summaries = [run["summary"] for run in runs]
-    raw = {"meta": meta, "scenario": asdict(scenario), "runs": runs, "median": stats.median_summary(summaries)}
-    targets[1].write_text(json.dumps(raw, indent=1) + "\n")
+    raw.update(status="complete", median=stats.median_summary(summaries))
+    write_json(targets[1], raw)
     engine_lines = [line for line in log_path.read_text().splitlines() if " slm.engine " in line]
     targets[2].write_text("\n".join(["# the runner", *notes, "", "# the engine", *engine_lines]) + "\n")
     charts = build_charts(args.out, runs)
