@@ -17,7 +17,8 @@ leaves the batch, who joins it, and who gets a token out of it.
     advancing a sequence     its previous token enters the batch under its seq
                              id with logits requested; one token is sampled
     retiring a sequence      llama_memory_seq_rm(mem, slot, -1, -1): its KV
-                             cells are dropped and the seq id can be reused
+                             cells are dropped and the seq id can be reused,
+                             unless the prefix cache keeps them (server/kv.py)
     KVBudget capacity        KV-cache cells, one per token held in context
 
 Each step() does three things, always in this order:
@@ -28,6 +29,16 @@ Each step() does three things, always in this order:
    head of the FIFO queue takes the lowest free slot.
 3. Advance. Every running sequence, including any admitted a moment ago,
    produces one token. One that reaches max_new_tokens becomes FINISHED.
+
+The KV budget (KVBudget in server/kv.py) admits a sequence only if its worst
+case fits. With a prefix cache behind it, a sequence whose prompt begins like
+an earlier one starts with those tokens already in the context
+(Seq.cached_tokens), a retired sequence's cells may be kept, and the step
+reports what the cache did in StepResult.cache.
+
+The queue can be bounded (max_waiting). A sequence submitted to a full queue
+is not queued: submit() raises QueueFull, which is the rejection the caller
+passes on.
 
 Retiring first means the slot of a sequence that finished in step t is
 already producing tokens for the next sequence in step t+1. A step in which
@@ -59,8 +70,14 @@ Not thread-safe: one thread, the engine loop, owns the scheduler.
 import enum
 import math
 from collections import deque
-from collections.abc import Hashable, Iterable
+from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass, field
+
+from .kv import KVBudget
+
+
+class QueueFull(Exception):
+    """submit() found the wait queue full. The sequence was not queued."""
 
 
 class SeqState(enum.Enum):
@@ -84,17 +101,29 @@ class Seq:
     sampled token each. If the last of them was an end-of-turn token, that is
     one more than the completion tokens the API reports.
 
-    prefilled is how many of its prompt tokens the steps so far have carried:
-    all of them from its admission on, unless prefill is chunked.
+    prefilled is how many of its prompt tokens are in the context after the
+    steps so far: all of them from its admission on, unless prefill is
+    chunked. It starts at cached_tokens, the tokens the prefix cache had for
+    it when it was admitted, which no step has to carry.
+
+    block_keys are the keys of its whole token blocks, prompt first
+    (prefix_cache.BlockHasher); they only matter under a budget with a
+    prefix cache. The engine may append the keys of blocks that generated
+    tokens complete, from the same BlockHasher that was fed the prompt. lost
+    is the engine's report that the sequence's cells are gone or incomplete,
+    so nothing of it may be kept.
     """
 
     id: Hashable
     prompt_tokens: int
     max_new_tokens: int
+    block_keys: Sequence[int] = ()
     state: SeqState = field(default=SeqState.WAITING, init=False)
     slot: int | None = field(default=None, init=False)
     generated: int = field(default=0, init=False)
     prefilled: int = field(default=0, init=False)
+    cached_tokens: int = field(default=0, init=False)
+    lost: bool = field(default=False, init=False)
     submitted_step: int | None = field(default=None, init=False)
     admitted_step: int | None = field(default=None, init=False)
     finished_step: int | None = field(default=None, init=False)
@@ -105,69 +134,6 @@ class Seq:
             raise ValueError(f"prompt_tokens must be >= 0, got {self.prompt_tokens}")
         if self.max_new_tokens < 1:
             raise ValueError(f"max_new_tokens must be >= 1, got {self.max_new_tokens}")
-
-
-class KVBudget:
-    """How many tokens of KV cache the admitted sequences may hold between
-    them, and what each one is charged.
-
-    "worst_case": a sequence reserves prompt_tokens + max_new_tokens when it
-    is admitted, the most it can ever hold. Admission is conservative and the
-    total can never pass the capacity.
-
-    "current": a sequence is charged what it holds right now, prompt_tokens +
-    generated. More sequences get in, but each keeps growing after admission,
-    so the total can pass the capacity. Nothing here prevents that: peak_used
-    records it, and what the engine does about it is Phase 6's decision. In
-    llama.cpp, running out of cells is llama_decode() returning 1 ("could not
-    find a KV slot for the batch").
-
-    A sampled token is counted as held at once, though llama.cpp only gives
-    it a cell when it is decoded, in the sequence's next step. So a running
-    sequence's charge is the cells it will hold after the next
-    llama_decode(), which is what an admission has to fit beside, and its
-    real peak is one cell under its worst-case reservation.
-
-    How llama.cpp shares n_ctx between sequences depends on the context's
-    kv_unified setting (see llama_n_ctx_seq), so the binding has to choose a
-    capacity the context can really hold.
-    """
-
-    POLICIES = ("worst_case", "current")
-
-    def __init__(self, capacity: float, policy: str = "worst_case") -> None:
-        if capacity < 1:
-            raise ValueError(f"capacity must be >= 1 token, got {capacity}")
-        if policy not in self.POLICIES:
-            raise ValueError(f"unknown reserve policy {policy!r} (expected one of {self.POLICIES})")
-        self.capacity = capacity
-        self.policy = policy
-        self.used = 0
-        self.peak_used = 0
-        self._held: dict[Hashable, int] = {}
-
-    def charge_for(self, seq: Seq) -> int:
-        """Tokens the policy charges this sequence at its current progress."""
-        if self.policy == "worst_case":
-            return seq.prompt_tokens + seq.max_new_tokens
-        return seq.prompt_tokens + seq.generated
-
-    def can_ever_admit(self, seq: Seq) -> bool:
-        """Whether the sequence could run to max_new_tokens alone in an empty budget."""
-        return seq.prompt_tokens + seq.max_new_tokens <= self.capacity
-
-    def can_admit(self, seq: Seq) -> bool:
-        return self.used + self.charge_for(seq) <= self.capacity
-
-    def charge(self, seq: Seq) -> None:
-        """Set what the sequence holds to the policy's charge for its current progress."""
-        charge = self.charge_for(seq)
-        self.used += charge - self._held.get(seq.id, 0)
-        self._held[seq.id] = charge
-        self.peak_used = max(self.peak_used, self.used)
-
-    def release(self, seq: Seq) -> None:
-        self.used -= self._held.pop(seq.id)
 
 
 @dataclass(frozen=True)
@@ -183,7 +149,11 @@ class StepResult:
     `prefilled` is empty unless prefill is chunked. Then it is (sequence id,
     slot, prompt tokens) for each sequence whose prompt tokens this step's
     llama_decode() carries, oldest first, and a sequence is in `advanced`
-    only from the step that carries the last of its prompt."""
+    only from the step that carries the last of its prompt.
+
+    `cache` is what the prefix cache did in this step, in order, for the
+    engine to do to the context before the step's llama_decode(): see
+    server/prefix_cache.py. Empty without a cache."""
 
     step: int
     retired: tuple[tuple[Hashable, int], ...]
@@ -191,6 +161,7 @@ class StepResult:
     advanced: tuple[tuple[Hashable, int], ...]
     finished: tuple[Hashable, ...]
     prefilled: tuple[tuple[Hashable, int, int], ...] = ()
+    cache: tuple[tuple, ...] = ()
 
 
 def _advance(seq: Seq, step: int) -> bool:
@@ -217,10 +188,20 @@ class Scheduler:
 
     prefill_chunk is the most prompt tokens one step may carry; 0 means a
     prompt is decoded whole in the step that admits its sequence. See
-    "Prefill" in the module docstring. Not available with static=True."""
+    "Prefill" in the module docstring. Not available with static=True.
+
+    max_waiting is the most sequences the queue may hold; None is no bound.
+    Sequences submitted between two steps all wait for the next one, so the
+    bound has to leave room for a burst: at least max_seqs is sensible.
+    `rejected` counts the submissions the bound turned away."""
 
     def __init__(
-        self, max_seqs: int, budget: KVBudget | None = None, static: bool = False, prefill_chunk: int = 0
+        self,
+        max_seqs: int,
+        budget: KVBudget | None = None,
+        static: bool = False,
+        prefill_chunk: int = 0,
+        max_waiting: int | None = None,
     ) -> None:
         if max_seqs < 1:
             raise ValueError(f"max_seqs must be >= 1, got {max_seqs}")
@@ -228,10 +209,17 @@ class Scheduler:
             raise ValueError(f"prefill_chunk must be >= 0, got {prefill_chunk}")
         if static and prefill_chunk:
             raise ValueError("static batching has no chunked prefill")
+        if max_waiting is not None and max_waiting < 1:
+            raise ValueError(f"max_waiting must be >= 1, got {max_waiting}")
         self.max_seqs = max_seqs
         self.static = static
         self.prefill_chunk = prefill_chunk
+        self.max_waiting = max_waiting
         self.budget = budget if budget is not None else KVBudget(math.inf)
+        cache = self.budget.cache
+        if cache is not None and cache.seq_ids is not None and cache.seq_ids < max_seqs:
+            raise ValueError(f"the prefix cache has {cache.seq_ids} seq ids, fewer than max_seqs={max_seqs}")
+        self.rejected = 0
         self.step_count = 0
         self._queue: deque[Seq] = deque()
         self._slots: list[Seq | None] = [None] * max_seqs
@@ -262,7 +250,11 @@ class Scheduler:
         return not self._tracked
 
     def submit(self, seq: Seq) -> Seq:
-        """Queue a new sequence. It can be admitted from the next step on."""
+        """Queue a new sequence. It can be admitted from the next step on.
+
+        Raises ValueError for a sequence that could never be queued (a
+        duplicate, or larger than the whole budget) and QueueFull when the
+        queue is at max_waiting; either way the sequence is left untouched."""
         if seq.submitted_step is not None:
             raise ValueError(f"sequence {seq.id!r} has already been submitted")
         if seq.id in self._tracked:
@@ -272,18 +264,32 @@ class Scheduler:
                 f"sequence {seq.id!r} needs {seq.prompt_tokens + seq.max_new_tokens} tokens of KV cache "
                 f"but the budget is {self.budget.capacity}: it could never be admitted"
             )
+        self.budget.check(seq)
+        if self.max_waiting is not None and len(self._queue) >= self.max_waiting:
+            self.rejected += 1
+            raise QueueFull(f"{len(self._queue)} sequences are waiting already (max_waiting={self.max_waiting})")
         seq.submitted_step = self.step_count
         self._tracked[seq.id] = seq
         self._queue.append(seq)
         return seq
 
-    def cancel(self, seq_id: Hashable) -> bool:
+    def cancel(self, seq_id: Hashable, lost: bool = False) -> bool:
         """Abandon a sequence. A waiting one leaves the queue at once; a
         running one stops advancing and gives up its slot at the next step.
         False if there was nothing to cancel: it had already finished, been
-        cancelled or retired, or was never submitted."""
+        cancelled or retired, or was never submitted.
+
+        lost=True is the engine's report that the context does not hold what
+        the steps so far planned for the sequence: llama.cpp refused its
+        batch, or its prefill was cut short. The prefix cache then keeps
+        nothing of it. That also holds for a sequence that had already
+        finished, for which the return value is still False."""
         seq = self._tracked.get(seq_id)
-        if seq is None or seq.state in (SeqState.FINISHED, SeqState.CANCELLED):
+        if seq is None:
+            return False
+        if lost and seq.state is not SeqState.WAITING:
+            seq.lost = True
+        if seq.state in (SeqState.FINISHED, SeqState.CANCELLED):
             return False
         if seq.state is SeqState.WAITING:
             self._queue.remove(seq)
@@ -308,21 +314,34 @@ class Scheduler:
         seq.finished_step = self.step_count
         return True
 
+    def context_lost(self) -> None:
+        """The engine's report that it has emptied the context. Every
+        sequence holding a slot is cancelled as lost, and the prefix cache
+        forgets what it had retained."""
+        for seq in self._slots:
+            if seq is not None:
+                self.cancel(seq.id, lost=True)
+        self.budget.forget()
+
     def step(self) -> StepResult:
         """Retire, admit, advance. See the module docstring."""
         self.step_count += 1
         step = self.step_count
 
         retired = []
+        retiring = []
         for slot, seq in enumerate(self._slots):
             if seq is not None and seq.state is not SeqState.RUNNING:
                 seq.retired_step = step
                 self._slots[slot] = None
                 del self._tracked[seq.id]
-                self.budget.release(seq)
+                retiring.append(seq)
                 retired.append((seq.id, slot))
                 if seq is self._joining:
                     self._joining = None
+        # Lost sequences let go first: an intact one that retires beside them is then kept if it can be.
+        for seq in sorted(retiring, key=lambda seq: not seq.lost):
+            self.budget.release(seq, retain=not seq.lost)
 
         chunked = self.prefill_chunk > 0
         room = self.prefill_chunk  # prompt tokens this step can still carry
@@ -352,7 +371,7 @@ class Scheduler:
             head.slot = slot
             head.admitted_step = step
             self._slots[slot] = head
-            self.budget.charge(head)
+            head.cached_tokens = head.prefilled = self.budget.admit(head)
             admitted.append((head.id, slot))
             if chunked:
                 prefill(head)
@@ -370,7 +389,15 @@ class Scheduler:
                     finished.append(seq.id)
             self.budget.charge(seq)
 
-        return StepResult(step, tuple(retired), tuple(admitted), tuple(advanced), tuple(finished), tuple(prefilled))
+        return StepResult(
+            step,
+            tuple(retired),
+            tuple(admitted),
+            tuple(advanced),
+            tuple(finished),
+            tuple(prefilled),
+            self.budget.take_ops(),
+        )
 
     def run(self) -> list[StepResult]:
         """Step until idle and return every step taken. For simulation; a

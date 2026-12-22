@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from server import scheduler
-from server.scheduler import KVBudget, Scheduler, Seq, SeqState, StepResult, run_static_batching
+from server.scheduler import KVBudget, QueueFull, Scheduler, Seq, SeqState, StepResult, run_static_batching
 
 WAITING, RUNNING, FINISHED, CANCELLED = SeqState.WAITING, SeqState.RUNNING, SeqState.FINISHED, SeqState.CANCELLED
 
@@ -466,14 +466,85 @@ def test_invalid_arguments_are_rejected():
 
 
 def test_scheduler_module_imports_only_the_standard_library():
-    imported = set()
-    for node in ast.walk(ast.parse(Path(scheduler.__file__).read_text())):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, "relative import"
-            imported.add(node.module.split(".")[0])
+    """The scheduler, and the KV budget and prefix cache it is built on: between them, nothing but
+    the standard library and each other."""
+    package = Path(scheduler.__file__).parent
+    imported, modules, todo = set(), set(), ["scheduler"]
+    while todo:
+        name = todo.pop()
+        if name in modules:
+            continue
+        modules.add(name)
+        for node in ast.walk(ast.parse((package / f"{name}.py").read_text())):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                todo.append(node.module)  # a module of this package: it is held to the same rule
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, "relative import"
+                imported.add(node.module.split(".")[0])
+    assert modules == {"scheduler", "kv", "prefix_cache"}
     assert imported and imported <= sys.stdlib_module_names
+
+
+# --- the bounded queue ---
+
+
+def test_a_full_queue_rejects_the_submission_and_keeps_what_it_holds():
+    sched = Scheduler(max_seqs=1, max_waiting=2)
+    a, b, c = seqs(3, 3, 3)
+    sched.submit(a)
+    sched.submit(b)
+    with pytest.raises(QueueFull, match=r"2 sequences are waiting already \(max_waiting=2\)"):
+        sched.submit(c)
+    assert (sched.rejected, sched.waiting) == (1, (a, b))
+    assert (c.state, c.submitted_step) == (WAITING, None)  # untouched, so it can be offered again
+
+    assert sched.step().admitted == (("a", 0),)  # one place in the queue is free again
+    assert sched.submit(c) is c
+    assert (c.submitted_step, sched.waiting, sched.rejected) == (1, (b, c), 1)
+    d = Seq("d", 0, 3)
+    with pytest.raises(QueueFull):
+        sched.submit(d)
+    sched.cancel("b")  # a waiting sequence that leaves makes room too
+    assert sched.submit(d) is d and sched.waiting == (c, d)
+    assert sched.rejected == 2
+
+    trace = sched.run()
+    assert [seq_id for result in trace for seq_id, _ in result.admitted] == ["c", "d"]
+    assert states(a, b, c, d) == [FINISHED, CANCELLED, FINISHED, FINISHED]
+
+
+def test_the_queue_bound_counts_sequences_that_the_next_step_would_admit():
+    sched = Scheduler(max_seqs=4, max_waiting=2)  # idle, with four free slots
+    a, b, c = seqs(1, 1, 1)
+    sched.submit(a)
+    sched.submit(b)
+    with pytest.raises(QueueFull):
+        sched.submit(c)
+    assert sched.step().admitted == (("a", 0), ("b", 1))
+
+
+def test_a_sequence_that_could_never_run_is_a_value_error_even_when_the_queue_is_full():
+    sched = Scheduler(max_seqs=1, budget=KVBudget(capacity=10), max_waiting=1)
+    sched.submit(Seq("a", 0, 5))
+    with pytest.raises(ValueError, match="could never be admitted"):
+        sched.submit(Seq("too-big", 6, 5))
+    with pytest.raises(ValueError, match="already in the scheduler"):
+        sched.submit(Seq("a", 0, 5))
+    assert sched.rejected == 0  # neither was turned away for load
+    with pytest.raises(QueueFull):
+        sched.submit(Seq("b", 0, 5))
+    assert sched.rejected == 1
+
+
+def test_without_a_bound_the_queue_takes_everything():
+    sched = Scheduler(max_seqs=1)
+    for i in range(500):
+        sched.submit(Seq(i, 0, 1))
+    assert (len(sched.waiting), sched.rejected, sched.max_waiting) == (500, 0, None)
+    with pytest.raises(ValueError, match="max_waiting must be >= 1"):
+        Scheduler(max_seqs=1, max_waiting=0)
 
 
 # --- determinism and invariants on a scripted workload ---
