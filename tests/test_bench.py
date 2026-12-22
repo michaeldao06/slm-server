@@ -266,7 +266,8 @@ def test_compare_puts_results_side_by_side_and_never_overwrites_the_chart(monkey
     assert "### two clients" in out and "### four clients" in out and out.count("| metric | one | other |") == 2
     assert "| Aggregate throughput (tok/s) | 9.3 | 13.7 |" in out and "| Aggregate throughput (tok/s) | 13.7 | 9.3 |" in out
     assert "| Short requests: latency p50 (s) | 11.00 | 3.00 |" in out
-    assert "| Short requests: latency p99 (s) | 11.98 | 3.98 |" in out
+    # one distinct short request: its 99th percentile is the largest value, and is called that
+    assert "| Short requests: latency max (s) (n < 100: no p99) | 12.00 | 4.00 |" in out and "latency p99" not in out
     assert "| Runs (result) | 3 (`slow`) | 3 (`fast`) |" in out
     svg = (tmp_path / "toy.money.svg").read_text()
     assert "two clients" in svg and "four clients" in svg and ">one</text>" in svg and ">12.0 s</text>" in svg
@@ -1063,7 +1064,8 @@ def cli_args(tmp_path, **overrides) -> argparse.Namespace:
     scenario_file.write_text(
         json.dumps(dict(name="toy", concurrency=2, num_requests=4, warmup_requests=1, seed=3, prompt_words=[40], max_tokens=[4, 8]))
     )
-    return argparse.Namespace(**{"scenario": scenario_file, "base_url": "http://test", "runs": 2, "out": "toy", "note": "", **overrides})
+    defaults = {"scenario": scenario_file, "base_url": "http://test", "runs": 2, "out": "toy", "note": "", "duration": None, "ramp_up": None, "vary_order": False}
+    return argparse.Namespace(**{**defaults, **overrides})
 
 
 def serve_through(monkeypatch, tmp_path, transport) -> None:
@@ -1132,12 +1134,12 @@ async def test_runs_reach_the_disk_as_they_finish_so_a_late_failure_keeps_them(m
     on_disk = []
     real_run_once = loadgen.run_once
 
-    async def failing_third_run(client, model, sc):
+    async def failing_third_run(client, model, sc, run):
         if path.exists():
             on_disk.append(json.loads(path.read_text()))
         if len(on_disk) == 3:  # the file is there before the first run and after each one
             raise RuntimeError("warm-up request failed: boom")
-        return await real_run_once(client, model, sc)
+        return await real_run_once(client, model, sc, run)
 
     path = tmp_path / "toy.json"
     monkeypatch.setattr(loadgen, "run_once", failing_third_run)
@@ -1162,11 +1164,11 @@ async def test_an_interrupted_command_marks_the_result_and_lets_the_interrupt_th
     real_run_once = loadgen.run_once
     calls = []
 
-    async def cancelled_second_run(client, model, sc):
+    async def cancelled_second_run(client, model, sc, run):
         calls.append(1)
         if len(calls) == 2:
             raise asyncio.CancelledError
-        return await real_run_once(client, model, sc)
+        return await real_run_once(client, model, sc, run)
 
     monkeypatch.setattr(loadgen, "run_once", cancelled_second_run)
     with pytest.raises(asyncio.CancelledError):
@@ -1369,7 +1371,7 @@ def test_under_a_hundred_requests_the_top_percentile_is_reported_as_the_maximum(
 
     _, rows = stats.headline_rows([stats.summarize(timed(120), wall_s=10.0)])
     assert row(rows, "Latency p99") == ["Latency p99 (s)", "118.81"]
-    assert row(rows, "Requests measured")[1] == "120" and not [r for r in rows if "max" in r[0]]
+    assert row(rows, "Requests measured")[1] == "120" and not [r for r in rows if r[0].startswith(("TTFT max", "Latency max"))]
 
     # one run short of a hundred puts every column on the maximum
     _, rows = stats.headline_rows([stats.summarize(timed(120), 10.0), stats.summarize(timed(99), 10.0), stats.summarize(timed(120), 10.0)])
@@ -1386,15 +1388,16 @@ def test_breakdown_counts_distinct_requests_because_replayed_runs_add_none():
     buckets = stats.breakdown(pooled, "max_tokens")
     assert [(b["max_tokens"], b["requests"], b["distinct_requests"]) for b in buckets] == [(32, 60, 20), (256, 60, 20)]
     header, rows = stats.breakdown_rows(pooled, "max_tokens", "max_tokens")
-    assert header[-2] == "latency max (s)" and [r[-2] for r in rows] == ["40.00", "39.00"]
+    top = header.index("latency max (s)")
+    assert [r[top] for r in rows] == ["40.00", "39.00"]
     assert [r[1] for r in rows] == ["60", "60"]  # the pooled count stays visible
 
     many = [record(index=i, max_tokens=32, latency_s=float(i + 1)) for i in range(150)]
     header, rows = stats.breakdown_rows(many * 2, "max_tokens", "max_tokens")
-    assert header[-2] == "latency p99 (s)" and rows[0][-2] == "149.00"
+    assert rows[0][header.index("latency p99 (s)")] == "149.00" and "latency max (s)" not in header
     # a table with a short bucket and a long one uses one statistic down the column
     header, rows = stats.breakdown_rows(many + [record(index=i, max_tokens=256) for i in range(10)], "max_tokens", "max_tokens")
-    assert header[-2] == "latency max (s)" and rows[0][-2] == "150.00"
+    assert rows[0][header.index("latency max (s)")] == "150.00" and "latency p99 (s)" not in header
 
 
 def test_the_latency_chart_marks_the_maximum_unless_there_are_enough_requests_for_a_p99():
@@ -1635,3 +1638,355 @@ async def test_a_shared_prefix_report_does_not_claim_the_prompts_diverge_at_once
     assert await loadgen.main_async(args) == 0
     plain = (tmp_path / "plain.md").read_text()
     assert "limited to the chat template's leading token" in plain and "Shared prefix" not in plain and "| prompt words |" in plain
+
+
+def streaming_transport(clock: list[float], script: list[tuple[float, str | None]]) -> httpx.MockTransport:
+    """A server that answers with one SSE chunk per (seconds since the previous one, content) of
+    `script`, moving `clock` along as it goes; content None is a delta without any."""
+
+    async def body():
+        for seconds, content in script:
+            clock[0] += seconds
+            delta = {} if content is None else {"content": content}
+            yield f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': None}]})}\n\n".encode()
+        yield f"data: {json.dumps({'choices': [], 'usage': {'prompt_tokens': 5, 'completion_tokens': 4}})}\n\n".encode()
+        yield b"data: [DONE]\n\n"
+
+    return httpx.MockTransport(lambda request: httpx.Response(200, content=body()))
+
+
+@pytest.mark.anyio
+async def test_a_record_carries_its_longest_gap_between_content_deltas(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(loadgen, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    sc = scenario()
+    request = plan(sc)[1][0]
+
+    async def gap(script) -> float | None:
+        async with httpx.AsyncClient(transport=streaming_transport(clock, script), base_url="http://test") as client:
+            result = await loadgen.send(client, "m", sc, request, clock[0])
+        assert result["error"] is None
+        return result["max_gap_s"]
+
+    # 9 s to the first content and 7 s from the last to the end of the stream are not gaps between tokens
+    assert await gap([(0.0, ""), (9.0, "a"), (0.5, "b"), (3.0, "c"), (1.0, "d"), (7.0, None)]) == pytest.approx(3.0)
+    # a chunk without content in between does not split a gap
+    assert await gap([(1.0, "a"), (2.0, None), (2.0, "b")]) == pytest.approx(4.0)
+    assert await gap([(1.0, "a"), (5.0, None)]) is None  # one delta: no gap
+    assert await gap([(1.0, None)]) is None
+
+
+def test_gaps_are_reported_as_p50_and_max_per_bucket_and_overall():
+    gaps = [(32, 0.1), (32, 0.2), (32, 0.6), (256, 2.0), (256, 4.0), (256, None)]
+    records = [record(index=i, max_tokens=m, max_gap_s=g) for i, (m, g) in enumerate(gaps)]
+    records.append(record(index=9, error="boom", latency_s=None, ttft_s=None, completion_tokens=None, max_gap_s=99.0))
+    summary = stats.summarize(records, wall_s=1.0)
+    assert (summary["max_gap_s_p50"], summary["max_gap_s_max"]) == (0.6, 4.0)
+
+    _, rows = stats.headline_rows([summary])
+    assert row(rows, "Longest token gap per request, p50")[1] == "0.600"
+    assert row(rows, "Longest token gap per request, max")[1] == "4.000"
+    header, rows = stats.breakdown_rows(records, "max_tokens", "max_tokens")
+    assert header[-2:] == ["longest gap p50 (s)", "longest gap max (s)"]
+    assert [(r[0], r[-2], r[-1]) for r in rows] == [("32", "0.200", "0.600"), ("256", "3.000", "4.000")]
+    assert stats.gap_buckets(records) == {
+        "max_tokens": {"32": {"p50": 0.2, "max": 0.6}, "256": {"p50": 3.0, "max": 4.0}},
+        "prompt_words": {"50": {"p50": 0.6, "max": 4.0}},
+    }
+
+    # records from before the field existed, and runs that were not streamed, have no gap to report
+    old = stats.summarize([record()], wall_s=1.0)
+    assert (old["max_gap_s_p50"], old["max_gap_s_max"]) == (None, None)
+    assert row(stats.headline_rows([old])[1], "Longest token gap per request, max")[1] == "n/a"
+    assert stats.breakdown_rows([record()], "max_tokens", "max_tokens")[1][0][-1] == "n/a"
+
+
+@pytest.mark.anyio
+async def test_a_result_has_the_gaps_in_its_json_and_its_report(monkeypatch, tmp_path):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=4))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    assert await loadgen.main_async(cli_args(tmp_path)) == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert all(r["max_gap_s"] >= 0 for run in result["runs"] for r in run["requests"])
+    assert all(run["summary"]["max_gap_s_max"] >= run["summary"]["max_gap_s_p50"] >= 0 for run in result["runs"])
+    assert set(result["median"]) >= {"max_gap_s_p50", "max_gap_s_max"}
+    buckets = result["max_gap_by_bucket"]
+    assert (sorted(buckets["max_tokens"]), sorted(buckets["prompt_words"])) == (["4", "8"], ["40"])
+    report = (tmp_path / "toy.md").read_text()
+    assert "| Longest token gap per request, p50 (s) |" in report and "| Longest token gap per request, max (s) |" in report
+    assert report.count("| longest gap p50 (s) | longest gap max (s) |") == 2  # by max_tokens and by prompt length
+
+
+def test_compare_shows_the_gaps_and_says_na_for_a_result_without_them(monkeypatch, tmp_path):
+    monkeypatch.setattr(compare, "RESULTS_DIR", tmp_path)
+
+    def result(name: str, gaps: dict) -> None:
+        requests = [record(index=0, max_tokens=32, **gaps.get(0, {})), record(index=1, max_tokens=256, **gaps.get(1, {}))]
+        runs = [{"summary": stats.summarize(requests, 10.0), "requests": requests}]
+        if not gaps:  # as the committed results are: no such key at all
+            del runs[0]["summary"]["max_gap_s_p50"], runs[0]["summary"]["max_gap_s_max"]
+        (tmp_path / f"{name}.json").write_text(json.dumps({"runs": runs}))
+
+    result("new", {0: {"max_gap_s": 0.25}, 1: {"max_gap_s": 12.5}})
+    result("old", {})
+    table = compare.table({"new": compare.load("new"), "old": compare.load("old")})
+    assert "| Longest token gap per request, p50 (s) | 6.375 | n/a |" in table
+    assert "| Longest token gap per request, max (s) | 12.500 | n/a |" in table
+    assert "| Longest token gap p50 / max (s), max_tokens 32 | 0.250 / 0.250 | n/a |" in table
+    assert "| Longest token gap p50 / max (s), max_tokens 256 | 12.500 / 12.500 | n/a |" in table
+    assert "| Longest token gap p50 / max (s), prompt_words 50 | 6.375 / 12.500 | n/a |" in table
+
+
+def test_duration_and_ramp_up_are_off_by_default_and_must_make_sense():
+    assert (scenario().duration_s, scenario().ramp_up_s, scenario().windowed) == (None, 0.0, False)
+    assert scenario(duration_s=30.0).windowed and scenario(ramp_up_s=5.0).windowed
+    assert scenario(duration_s=30.0, ramp_up_s=5.0).cutoff_s == 35.0
+    for bad in ({"duration_s": 0}, {"duration_s": -1.0}, {"duration_s": 5.0, "num_requests": 0}):
+        with pytest.raises(ValueError, match="fixed duration needs"):
+            scenario(**bad)
+    with pytest.raises(ValueError, match="cannot be negative"):
+        scenario(ramp_up_s=-0.5)
+
+
+def test_a_fixed_duration_sends_the_fixed_count_requests_first_and_then_more_of_the_same_mix():
+    fixed = scenario()
+    timed_run = replace(fixed, duration_s=60.0)
+    assert plan(timed_run) == plan(fixed)
+    stream = list(itertools.islice(loadgen.measured_requests(timed_run), 36))
+    assert stream[:12] == plan(fixed)[1] and list(loadgen.measured_requests(fixed)) == plan(fixed)[1]
+    assert [r.index for r in stream] == list(range(36)) and len({r.prompt for r in stream}) == 36
+    assert [r.seed for r in stream] == list(range(fixed.seed + 2, fixed.seed + 38))
+    for block in (stream[12:24], stream[24:]):
+        assert sorted(r.max_tokens for r in block) == [4] * 4 + [8] * 4 + [64] * 4
+    openers = [r.prompt.split()[0] for r in stream]
+    assert all(a != b for a, b in zip(openers, openers[1:]))
+
+    arriving = open_scenario(duration_s=60.0)
+    stream = list(itertools.islice(loadgen.measured_requests(arriving), 30))
+    assert [r.arrival_s for r in stream] == loadgen.arrival_times(arriving, 30)
+
+
+def test_a_windowed_summary_counts_the_output_inside_the_window_over_its_length():
+    carried_over = record(started_s=0.0, latency_s=4.0, completion_tokens=100, window_share=0.5)  # sent in ramp-up
+    inside = record(started_s=3.0, latency_s=2.0, completion_tokens=40, window_share=1.0)
+    runs_past_the_end = record(started_s=8.0, latency_s=20.0, completion_tokens=60, window_share=0.25)
+    s = stats.summarize_window([inside, runs_past_the_end], [carried_over], start_s=2.0, window_s=10.0)
+    assert (s["output_tokens"], s["throughput_tok_s"]) == (105.0, 10.5)
+    assert s["requests_per_s"] == 0.2  # two finished inside the window
+    assert (s["requests"], s["ramp_up_requests"], s["ramp_up_errors"], s["wall_s"]) == (2, 1, 0, 10.0)
+    assert (s["latency_s_p50"], s["latency_s_max"]) == (11.0, 20.0)  # the measured requests, to completion
+
+    _, rows = stats.headline_rows([s])
+    assert row(rows, "Measured window")[1] == "10.0" and row(rows, "Requests sent in ramp-up")[1] == "1"
+    assert row(rows, "Requests measured")[1] == "2" and not [r for r in rows if r[0].startswith("Wall time")]
+    assert row(stats.headline_rows([stats.summarize([record()], 1.0)])[1], "Wall time")[1] == "1.0"
+
+
+@pytest.mark.anyio
+async def test_a_record_says_which_share_of_its_output_fell_in_the_window(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(loadgen, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    sc = scenario()
+
+    async def share(script, window) -> float:
+        async with httpx.AsyncClient(transport=streaming_transport(clock, script), base_url="http://test") as client:
+            result = await loadgen.send(client, "m", sc, plan(sc)[1][0], clock[0], window)
+        return result["window_share"]
+
+    four = [(1.0, "a"), (1.0, "b"), (1.0, "c"), (1.0, "d")]  # arriving 1, 2, 3 and 4 s into the run
+    assert await share(four, (0.0, 100.0)) == 1.0
+    assert await share(four, (1.5, 3.5)) == 0.5
+    assert await share(four, (9.0, 10.0)) == 0.0
+    assert await share([(3.0, None)], (2.0, 5.0)) == 1.0  # no deltas: by when it finished
+    assert await share([(3.0, None)], (4.0, 5.0)) == 0.0
+
+
+@pytest.mark.anyio
+async def test_a_fixed_duration_run_sends_for_that_long_and_leaves_out_the_ramp_up():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3, token_delay_s=0.01))
+    sc = scenario(concurrency=2, num_requests=2, warmup_requests=1, duration_s=0.4, ramp_up_s=0.15)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        run = await run_once(client, "mock", sc)
+    measured, discarded = run["requests"], run["discarded"]
+    assert run["problems"] == []  # the server counted the discarded requests too
+    assert len(measured) + len(discarded) > sc.num_requests and discarded and measured
+    assert all(r["started_s"] < 0.15 for r in discarded)
+    assert all(0.15 <= r["started_s"] < 0.56 for r in measured)
+    assert [r["index"] for r in discarded + measured] == list(range(len(discarded) + len(measured)))
+    assert all(r["error"] is None and r["latency_s"] is not None for r in measured)  # none cut off at the end
+    assert run["summary"]["wall_s"] == 0.4 and run["summary"]["ramp_up_requests"] == len(discarded)
+
+
+@pytest.mark.anyio
+async def test_a_ramp_up_without_a_duration_drops_the_early_requests_of_a_fixed_count():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3, token_delay_s=0.01))
+    sc = scenario(concurrency=2, num_requests=10, ramp_up_s=0.1)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        run = await run_once(client, "mock", sc)
+        assert len(run["discarded"]) + len(run["requests"]) == 10 and run["discarded"] and run["requests"]
+        assert 0 < run["summary"]["wall_s"] < max(r["started_s"] + r["latency_s"] for r in run["requests"])
+        with pytest.raises(RuntimeError, match="nothing was measured"):
+            await run_once(client, "mock", replace(sc, ramp_up_s=60.0))
+
+
+@pytest.mark.anyio
+async def test_an_open_loop_window_goes_by_the_schedule_so_every_run_has_the_same_requests():
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=2))
+    sc = open_scenario(arrival_rate=100.0, duration_s=0.2, ramp_up_s=0.1, num_requests=4)
+    arrivals = list(itertools.takewhile(lambda t: t < sc.cutoff_s, loadgen.arrival_times(sc, 200)))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        first, second = await run_once(client, "mock", sc), await run_once(client, "mock", sc)
+    for run in (first, second):
+        assert [r["scheduled_s"] for r in run["discarded"]] == [t for t in arrivals if t < 0.1]
+        assert [r["scheduled_s"] for r in run["requests"]] == [t for t in arrivals if t >= 0.1]
+        assert run["problems"] == []
+    assert len(arrivals) > sc.num_requests  # the duration, not the count, set how many were sent
+
+
+@pytest.mark.anyio
+async def test_the_command_line_turns_the_window_on_and_the_result_says_so(monkeypatch, tmp_path):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3, token_delay_s=0.01))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    assert await loadgen.main_async(cli_args(tmp_path, duration=0.3, ramp_up=0.1)) == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert (result["scenario"]["duration_s"], result["scenario"]["ramp_up_s"], result["status"]) == (0.3, 0.1, "complete")
+    for run in result["runs"]:
+        assert run["discarded"] and run["summary"]["wall_s"] == 0.3
+    report = (tmp_path / "toy.md").read_text()
+    assert "fixed duration, 0.3 s measured after a 0.1 s ramp-up, after 1 warm-up" in report
+    assert "The measured window of a run starts 0.1 s into it and ends at 0.4 s" in report
+    assert "| Measured window (s) |" in report and "| Requests sent in ramp-up, not measured |" in report
+    assert "warm-up plus measured and discarded requests" in report
+    assert "Throughput is the sum of" not in report and "They are included" not in report
+
+    assert await loadgen.main_async(cli_args(tmp_path, out="plain")) == 0
+    plain = (tmp_path / "plain.md").read_text()
+    assert "Throughput is the sum of" in plain and "They are included" in plain and "ramp-up" not in plain
+    assert "discarded" not in json.loads((tmp_path / "plain.json").read_text())["runs"][0]
+
+
+def test_every_run_sends_the_same_order_unless_asked_to_vary_it():
+    fixed = scenario()
+    assert not fixed.vary_order
+    for run in (0, 1, 2):
+        assert list(loadgen.measured_requests(fixed, run)) == plan(fixed)[1]
+
+    varied = replace(fixed, vary_order=True)
+    assert plan(varied) == plan(fixed)
+    orders = [list(loadgen.measured_requests(varied, run)) for run in (0, 1, 2)]
+    assert orders[0] == plan(fixed)[1]  # the first run is the one the default sends
+    assert len({tuple(r.index for r in order) for order in orders}) == 3
+    for order in orders:
+        assert sorted(order, key=lambda r: r.index) == plan(fixed)[1]  # the same requests, prompts and seeds included
+    assert orders == [list(loadgen.measured_requests(varied, run)) for run in (0, 1, 2)]  # and repeatable
+
+    # a fixed duration is shuffled block by block, so the mix stays balanced however far a run gets
+    stream = list(itertools.islice(loadgen.measured_requests(replace(varied, duration_s=60.0), 1), 24))
+    assert stream[:12] == orders[1] and sorted(r.index for r in stream[12:]) == list(range(12, 24))
+    assert [r.index for r in stream[12:]] != list(range(12, 24))
+
+    # an open loop keeps its arrival times and deals the requests out over them differently
+    arriving = open_scenario(vary_order=True)
+    first, second = (list(loadgen.measured_requests(arriving, run)) for run in (0, 1))
+    assert [r.arrival_s for r in first] == [r.arrival_s for r in second] == loadgen.arrival_times(arriving, 8)
+    assert [r.index for r in first] != [r.index for r in second]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("vary", [False, True])
+async def test_the_runs_of_a_command_vary_their_order_only_with_the_flag(monkeypatch, tmp_path, vary):
+    app = create_app(Config(engine="mock"), MockEngine(reply_tokens=3))
+    serve_through(monkeypatch, tmp_path, httpx.ASGITransport(app=app))
+    args = cli_args(tmp_path, runs=3, vary_order=vary)
+    args.scenario.write_text(
+        json.dumps(dict(name="toy", concurrency=1, num_requests=8, warmup_requests=1, seed=3, prompt_words=[40], max_tokens=[4, 8]))
+    )
+    assert await loadgen.main_async(args) == 0
+    result = json.loads((tmp_path / "toy.json").read_text())
+    orders = [[r["index"] for r in sorted(run["requests"], key=lambda r: r["started_s"])] for run in result["runs"]]
+    assert orders[0] == list(range(8)) and all(sorted(order) == list(range(8)) for order in orders)
+    assert len({tuple(order) for order in orders}) == (3 if vary else 1)
+    assert result["scenario"]["vary_order"] is vary
+    assert ("in an order shuffled with a seed of its own" in (tmp_path / "toy.md").read_text()) is vary
+
+
+def write_result(path: Path, requests: int, latency: float, runs: int = 3, **fields) -> None:
+    """A loadgen result of `runs` replays of `requests` short requests (latencies latency + 1 .. latency + requests) and one long one."""
+    records = [record(index=i, max_tokens=32, latency_s=latency + i + 1, ttft_s=float(i + 1)) for i in range(requests)]
+    records.append(record(index=requests, max_tokens=256, latency_s=1.0, ttft_s=0.5))
+    run = {"summary": stats.summarize(records, 10.0), "requests": records}
+    path.write_text(json.dumps({"runs": [run] * runs, **fields}))
+
+
+@pytest.mark.parametrize("status", ["running", "interrupted", "failed: RuntimeError: warm-up request failed: boom"])
+def test_compare_refuses_a_partial_result(monkeypatch, tmp_path, capsys, status):
+    monkeypatch.setattr(compare, "RESULTS_DIR", tmp_path)
+    write_result(tmp_path / "whole.json", 4, 0.0, status="complete")
+    write_result(tmp_path / "old.json", 4, 0.0)  # no status: from before there was one
+    write_result(tmp_path / "part.json", 4, 0.0, runs=1, status=status)
+    argv = ["compare", "--out", "toy", "--group", "a", "one=whole", "other=old", "--group", "b", "one=whole", "other=part"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert compare.main() == 2
+    out = capsys.readouterr()
+    assert f"part.json is a partial result (status: {status})" in out.err
+    assert out.out == "" and not (tmp_path / "toy.money.svg").exists()  # not even the group that is fine
+
+    monkeypatch.setattr(sys, "argv", argv[:7])
+    assert compare.main() == 0
+
+
+def test_compare_calls_a_p99_the_maximum_below_a_hundred_distinct_requests(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(compare, "RESULTS_DIR", tmp_path)
+    write_result(tmp_path / "many.json", 120, 0.0)
+    write_result(tmp_path / "few.json", 40, 500.0)  # three runs: 120 short records, 40 distinct requests
+
+    def compared(out: str, *pairs: str) -> tuple[str, str]:
+        monkeypatch.setattr(sys, "argv", ["compare", "--out", out, "--group", "g", *pairs])
+        assert compare.main() == 0
+        return capsys.readouterr().out, (tmp_path / f"{out}.money.svg").read_text()
+
+    table, svg = compared("big", "one=many", "other=many")
+    assert "| Latency p99 (s) | 118.80 | 118.80 |" in table and "| Short requests: latency p99 (s) | 119.00 | 119.00 |" in table
+    assert "no p99" not in table and "Short requests: p99 latency" in svg
+
+    # one mode short of a hundred puts the whole row on the maximum, the other mode's too
+    table, svg = compared("mixed", "one=many", "other=few")
+    assert "| TTFT max (s) (n < 100: no p99) | 120.00 | 40.00 |" in table
+    assert "| Latency max (s) (n < 100: no p99) | 120.00 | 540.00 |" in table
+    assert "| Short requests: latency max (s) (n < 100: no p99) | 120.00 | 540.00 |" in table
+    assert "| Short requests: latency p99" not in table and "| TTFT p99" not in table
+    assert "Short requests: max latency" in svg and "p99" not in svg and ">540.0 s</text>" in svg
+
+    # the headline figures go by the requests of a run, the short ones by the short requests
+    write_result(tmp_path / "half.json", 99, 0.0)  # 99 short and 1 long: 100 a run
+    table, _ = compared("half", "one=half")
+    assert "| Latency p99 (s) |" in table and "| Short requests: latency max (s) (n < 100: no p99) |" in table
+
+
+def test_measure_of_a_batch_that_ended_at_its_first_tokens_has_no_decode_numbers(monkeypatch):
+    monkeypatch.setattr(batch_sweep, "generate_static", lambda *a: static_run(2, 0, reasons=["stop", "stop"]))
+    record = batch_sweep.measure(None, [[1] * 64] * 2, max_new=5, batch_size=2)
+    assert (record["decode_steps"], record["decode_tokens"], record["valid"]) == (0, 0, False)
+    assert [record[key] for key in ("tok_s", "step_ms", "step_ms_p95", "sample_ms")] == [None] * 4
+    assert record["prefill_s"] == pytest.approx(0.51)
+    # even at the limit, with nothing decoded there is no throughput to report
+    monkeypatch.setattr(batch_sweep, "generate_static", lambda *a: static_run(2, 0))
+    assert not batch_sweep.measure(None, [[1] * 64] * 2, max_new=1, batch_size=2)["valid"]
+
+
+@pytest.mark.parametrize("ending_sizes, status", [({2}, 0), ({1, 2, 4}, 1)])
+def test_sweep_survives_batches_whose_sequences_all_end_at_their_first_token(monkeypatch, tmp_path, capsys, ending_sizes, status):
+    # token 2 ends a turn, and it is what every sequence of the batches of `ending_sizes` picks first
+    monkeypatch.setattr(ToyLlama, "decode", lambda self, feed: {slot: np.eye(3)[2 if len(feed) in ending_sizes else 1] for slot in feed})
+    monkeypatch.setattr(ToyLlama, "is_eog", lambda self, token: token == 2)
+    assert sweep_main(monkeypatch, tmp_path, "--batch-sizes", "1", "2", "4", "--runs", "2") == status
+    out = capsys.readouterr()
+    assert "batch   2      n/a tok/s  step    n/a ms  INVALID: a sequence ended early" in out.out
+    result = json.loads((tmp_path / "toy.json").read_text())
+    assert [r["tok_s"] is None for r in result["runs"]] == [r["batch_size"] in ending_sizes for r in result["runs"]]
+    if status:
+        assert result["status"].startswith("failed: no batch size") and not (tmp_path / "toy.md").exists()
+    else:
+        report = (tmp_path / "toy.md").read_text()
+        assert [row["batch_size"] for row in result["summary"]] == [1, 4]
+        assert "| 1 | 2 | n/a | n/a | n/a | 0.00 | False |" in report

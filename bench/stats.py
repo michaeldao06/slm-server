@@ -28,7 +28,7 @@ def distinct_requests(records: list[dict]) -> int:
 
 
 def _values(records: list[dict], key: str) -> list[float]:
-    return [r[key] for r in records if r[key] is not None]
+    return [r[key] for r in records if r.get(key) is not None]  # results from before a field existed lack it
 
 
 def _fraction(records: list[dict], finish_reason: str) -> float | None:
@@ -57,10 +57,31 @@ def summarize(records: list[dict], wall_s: float) -> dict:
         for p in (50, 95, 99):
             summary[f"{key}_p{p}"] = percentile(_values(ok, key), p)
         summary[f"{key}_max"] = max(_values(ok, key), default=None)
+    summary["max_gap_s_p50"] = percentile(_values(ok, "max_gap_s"), 50)
+    summary["max_gap_s_max"] = max(_values(ok, "max_gap_s"), default=None)
     lags = [r["started_s"] - r["scheduled_s"] for r in records if r.get("scheduled_s") is not None]
     if lags:  # an open loop: how late the client was in sending, the largest of them
         summary["arrival_lag_s_max"] = max(lags)
     return summary
+
+
+def summarize_window(measured: list[dict], discarded: list[dict], start_s: float, window_s: float) -> dict:
+    """Aggregates for a run measured over the window_s seconds from start_s.
+    Request statistics are those of the `measured` requests. Throughput is what
+    came out inside the window from any request, `discarded` ones included, so
+    that work carried over from the ramp-up counts and work after the window
+    does not."""
+    ok = [r for r in measured + discarded if r["error"] is None]
+    output_tokens = sum(r["completion_tokens"] * r["window_share"] for r in ok)
+    finished = sum(start_s <= r["started_s"] + r["latency_s"] <= start_s + window_s for r in ok)
+    return {
+        **summarize(measured, window_s),
+        "output_tokens": output_tokens,
+        "throughput_tok_s": output_tokens / window_s,
+        "requests_per_s": finished / window_s,
+        "ramp_up_requests": len(discarded),
+        "ramp_up_errors": sum(r["error"] is not None for r in discarded),
+    }
 
 
 def median_summary(summaries: list[dict]) -> dict:
@@ -90,9 +111,19 @@ def breakdown(records: list[dict], key: str) -> list[dict]:
                 "latency_s_p99": percentile(_values(group, "latency_s"), 99),
                 "latency_s_max": max(_values(group, "latency_s"), default=None),
                 "finish_length_frac": _fraction(group, "length"),
+                "max_gap_s_p50": percentile(_values(group, "max_gap_s"), 50),
+                "max_gap_s_max": max(_values(group, "max_gap_s"), default=None),
             }
         )
     return rows
+
+
+def gap_buckets(records: list[dict]) -> dict:
+    """{request field: {bucket: p50 and max of the requests' longest token gaps}}, for the result JSON."""
+    return {
+        key: {str(b[key]): {"p50": b["max_gap_s_p50"], "max": b["max_gap_s_max"]} for b in breakdown(records, key)}
+        for key in ("max_tokens", "prompt_words")
+    }
 
 
 def headline_spec(n: int) -> list[tuple[str, str, str]]:
@@ -112,6 +143,8 @@ def headline_spec(n: int) -> list[tuple[str, str, str]]:
         ("latency_s_p95", "Latency p95 (s)", "{:.2f}"),
         (f"latency_s_{top[0]}", f"Latency {top[1]} (s){note}", "{:.2f}"),
         ("decode_tok_s_p50", "Per-request decode tok/s, p50", "{:.1f}"),
+        ("max_gap_s_p50", "Longest token gap per request, p50 (s)", "{:.3f}"),
+        ("max_gap_s_max", "Longest token gap per request, max (s)", "{:.3f}"),
         ("output_tokens", "Output tokens", "{:.0f}"),
         ("wall_s", "Wall time (s)", "{:.1f}"),
         ("finish_length_frac", 'Ended with finish_reason "length"', "{:.0%}"),
@@ -129,6 +162,8 @@ def breakdown_spec(few: bool) -> list[tuple[str, str, str]]:
         ("latency_s_p50", "latency p50 (s)", "{:.2f}"),
         ("latency_s_max", "latency max (s)", "{:.2f}") if few else ("latency_s_p99", "latency p99 (s)", "{:.2f}"),
         ("finish_length_frac", '"length"', "{:.0%}"),
+        ("max_gap_s_p50", "longest gap p50 (s)", "{:.3f}"),
+        ("max_gap_s_max", "longest gap max (s)", "{:.3f}"),
     ]
 
 
@@ -148,6 +183,10 @@ def headline_rows(summaries: list[dict]) -> tuple[list[str], list[list[str]]]:
         header = ["metric", f"median of {len(summaries)}"] + [f"run {i + 1}" for i in range(len(summaries))]
         columns = [median_summary(summaries)] + summaries
     spec = headline_spec(min(s["n_ok"] for s in summaries))
+    if "ramp_up_requests" in summaries[0]:  # measured over a window: its length is not the run's
+        spec = [(key, "Measured window (s)" if key == "wall_s" else label, fmt) for key, label, fmt in spec]
+        spec.insert(3, ("ramp_up_requests", "Requests sent in ramp-up, not measured", "{:.0f}"))
+        spec.insert(4, ("ramp_up_errors", "Errors among those", "{:.0f}"))
     if "arrival_lag_s_max" in summaries[0]:
         spec.insert(len(spec) - 1, ("arrival_lag_s_max", "Client arrival lag, max (s)", "{:.3f}"))
     rows = [[label] + [_fmt(c.get(key), fmt) for c in columns] for key, label, fmt in spec]

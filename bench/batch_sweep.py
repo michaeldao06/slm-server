@@ -80,7 +80,9 @@ def battery_percent() -> int | None:
 
 
 def measure(llm, prompts: list[list[int]], max_new: int, batch_size: int) -> dict:
-    """Run the first batch_size prompts as one static batch and time its decode steps."""
+    """Run the first batch_size prompts as one static batch and time its decode steps.
+    A batch whose sequences all ended at their first token has none: it is
+    invalid and its decode numbers are None."""
     run = generate_static(llm, prompts[:batch_size], [max_new] * batch_size, batch_size)
     prefill = run.steps[0]
     decode = [s for s in run.steps[1:] if s.result.advanced]  # the last step only retires the batch
@@ -88,15 +90,15 @@ def measure(llm, prompts: list[list[int]], max_new: int, batch_size: int) -> dic
     tokens = sum(len(s.result.advanced) for s in decode)
     return {
         "batch_size": batch_size,
-        "valid": all(reason == "length" for reason in run.finish_reasons),
+        "valid": bool(decode) and all(reason == "length" for reason in run.finish_reasons),
         "prefill_tokens": prefill.tokens_in,
         "prefill_s": prefill.decode_s + prefill.sample_s,
         "decode_steps": len(decode),
         "decode_tokens": tokens,
-        "tok_s": tokens / (sum(step_ms) / 1000),
-        "step_ms": statistics.median(step_ms),
+        "tok_s": tokens / (sum(step_ms) / 1000) if decode else None,
+        "step_ms": statistics.median(step_ms) if decode else None,
         "step_ms_p95": stats.percentile(step_ms, 95),
-        "sample_ms": statistics.median(s.sample_s * 1000 for s in decode),
+        "sample_ms": statistics.median(s.sample_s * 1000 for s in decode) if decode else None,
         "step_ms_all": [round(ms, 3) for ms in step_ms],
     }
 
@@ -169,7 +171,8 @@ RUN_COLUMNS = [
 
 
 def table(columns: list[tuple[str, str, str]], rows: list[dict]) -> tuple[list[str], list[list[str]]]:
-    return [label for _, label, _ in columns], [[fmt.format(row[key]) for key, _, fmt in columns] for row in rows]
+    cells = [["n/a" if row[key] is None else fmt.format(row[key]) for key, _, fmt in columns] for row in rows]
+    return [label for _, label, _ in columns], cells
 
 
 def chart_svg(meta: dict, rows: list[dict]) -> str:
@@ -303,9 +306,10 @@ def main() -> int:
                     record = {"round": round_number, **measure(llm, prompts, args.max_new, size)}
                     records.append(record)
                     write_json(targets[1], raw)
+                    tok_s, step_ms = ("n/a" if record[key] is None else f"{record[key]:.1f}" for key in ("tok_s", "step_ms"))
                     print(
-                        f"round {round_number}  batch {size:>3}  {record['tok_s']:7.1f} tok/s  "
-                        f"step {record['step_ms']:6.1f} ms{'' if record['valid'] else '  INVALID: a sequence ended early'}",
+                        f"round {round_number}  batch {size:>3}  {tok_s:>7} tok/s  "
+                        f"step {step_ms:>6} ms{'' if record['valid'] else '  INVALID: a sequence ended early'}",
                         flush=True,
                     )
         except BaseException as exc:
