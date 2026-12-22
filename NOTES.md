@@ -1099,3 +1099,7 @@ The extra rows against the model (which said 38.0 tok/s and 50.8 s with 8 client
 - PLAN.md gets one line under the TODO pointing here. README gets the `SLM_KV_UNIFIED` paragraph and a Phase 6 paragraph. GUIDE.md untouched.
 
 State at the end: see the last commit on `kv-unified`; nothing pushed or merged; `main` untouched; server/scheduler.py, bench/loadgen.py, bench/stats.py, bench/compare.py and bench/batch_sweep.py not edited.
+
+## 2026-12-21 — Decision: chunked prefill is closed
+
+Gate failed (Michael, 2026-12-21), as set before measuring, and it is not replaced. No further work on chunked prefill: the best configuration measured gains 1.2% throughput with 8 clients and loses 4.0% with 16. The code stays, `SLM_PREFILL_CHUNK` and `SLM_KV_UNIFIED` stay off by default. What chunking does deliver, a longest pause of 1.2 to 1.4 s instead of 12.7 to 26.5 s, is there for whoever turns it on. Phase 6 goes on with the prefix cache.
