@@ -15,7 +15,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import aclosing, asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -25,6 +25,7 @@ from jinja2 import TemplateError
 
 from .config import Config
 from .engine import BatchedEngine, EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
+from .json_schema import SchemaError
 from .metrics import Metrics, server_info
 from .schemas import (
     ChatCompletionRequest,
@@ -37,6 +38,7 @@ from .schemas import (
     chunk_body,
     error_body,
 )
+from .tools import PHI, ReplyPlan, ToolsNotSupported, format_of_model, plan
 
 log = logging.getLogger("slm.api")
 
@@ -51,6 +53,34 @@ def usage_of(result: GenResult) -> Usage:
         completion_tokens=result.completion_tokens,
         total_tokens=result.prompt_tokens + result.completion_tokens,
     )
+
+
+async def read_reply(events: AsyncIterator[Event], asked: ReplyPlan) -> AsyncIterator[Event]:
+    """The engine's events with the tool calls taken out of the text: ("delta", str), ("call", dict) for each call
+    as the response has it, and at the end ("done", (GenResult, finish_reason))."""
+    parser = asked.parser()
+
+    def parsed(found) -> Iterator[Event]:
+        for kind, payload in found:
+            if kind == "text":
+                yield "delta", payload
+            else:
+                name, arguments = payload
+                call = {"name": name, "arguments": arguments}
+                yield "call", {"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function", "function": call}
+
+    async for kind, payload in events:
+        if kind != "done":
+            for event in parsed(parser.feed(payload)) if parser else [(kind, payload)]:
+                yield event
+            continue
+        reason = payload.finish_reason
+        if parser:
+            for event in parsed(parser.finish()):
+                yield event
+            if parser.calls and reason == "stop":
+                reason = "tool_calls"
+        yield "done", (payload, reason)
 
 
 async def cancel_on_disconnect(request: Request, task: asyncio.Task) -> None:
@@ -102,14 +132,18 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
         if err["type"] == "json_invalid":
             return JSONResponse(error_body("Request body is not valid JSON."), status_code=400)
         param = ".".join(str(p) for p in err["loc"] if p != "body") or None
-        message = f"{param}: {err['msg']}" if param else err["msg"]
+        problem = err["msg"].removeprefix("Value error, ")
+        message = f"{param}: {problem}" if param else problem
         return JSONResponse(error_body(message, param=param), status_code=400)
 
     @app.exception_handler(Exception)
     async def server_error(request, exc: Exception):
         return JSONResponse(error_body("Internal server error.", type="server_error"), status_code=500)
 
-    def gen_params(req: ChatCompletionRequest, prompt_tokens: int) -> GenParams:
+    def tool_format():
+        return PHI if config.engine == "mock" else format_of_model(config.model_path)
+
+    def gen_params(req: ChatCompletionRequest, prompt_tokens: int, asked: ReplyPlan) -> GenParams:
         room = engine.n_ctx - prompt_tokens
         requested = req.max_tokens or req.max_completion_tokens
         if room < 1 or (requested or 0) > room:
@@ -132,6 +166,7 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
             top_p=1.0 if req.top_p is None else req.top_p,
             stop=tuple(req.stop),
             seed=req.seed,
+            constraint=asked.constraint,
         )
 
     async def serve(
@@ -224,7 +259,7 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
     def stream_response(
         request: Request,
         request_id: str,
-        messages: list[Message],
+        asked: ReplyPlan,
         params: GenParams,
         received: float,
         include_usage: bool,
@@ -240,15 +275,20 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
 
         async def produce() -> None:
             try:
-                emit(delta={"role": "assistant", "content": ""})
-                async with aclosing(serve(request_id, messages, params, received)) as events:
-                    async for kind, payload in events:
+                emit(delta={"role": "assistant", "content": None if asked.only_calls else ""})
+                calls = 0
+                async with aclosing(serve(request_id, asked.messages, params, received)) as events:
+                    async for kind, payload in read_reply(events, asked):
                         if kind == "delta":
                             emit(delta={"content": payload})
+                        elif kind == "call":
+                            emit(delta={"tool_calls": [{"index": calls, **payload}]})
+                            calls += 1
                         else:
-                            emit(delta={}, finish_reason=payload.finish_reason)
+                            result, reason = payload
+                            emit(delta={}, finish_reason=reason)
                             if include_usage:
-                                emit(usage=usage_of(payload))
+                                emit(usage=usage_of(result))
                 out.put_nowait("data: [DONE]\n\n")
             except Exception:
                 log.exception("%s failed mid-stream", request_id)
@@ -286,37 +326,55 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
                 param=unsupported,
                 code="unsupported_parameter",
             )
+        if req.tool_choice is not None and not req.tools and req.tool_choice not in ("none", "auto"):
+            raise APIError(400, "'tool_choice' is only allowed when 'tools' are specified.", param="tool_choice")
+        if (name := req.chosen_function) and name not in [tool.function.name for tool in req.tools]:
+            raise APIError(400, f"'tool_choice' names {name!r}, which is not in 'tools'.", param="tool_choice")
         received = time.monotonic()
+        try:
+            asked = await asyncio.to_thread(plan, req, tool_format)
+        except SchemaError as exc:
+            param = str(exc).partition(":")[0]
+            raise APIError(400, f"Invalid schema for {exc}", param=param, code="invalid_schema") from exc
+        except ToolsNotSupported as exc:
+            raise APIError(400, str(exc), param="tools" if req.tools else "messages") from exc
+        if req.stop and asked.whole:
+            raise APIError(
+                400,
+                "'stop' cannot be combined with a JSON response_format or a forced tool call: a reply cut at a stop "
+                "sequence would not be valid.",
+                param="stop",
+            )
         request_id = f"chatcmpl-{uuid.uuid4().hex}"
         metrics.requests_total += 1
-        messages = [m.model_dump() for m in req.messages]
         try:
-            prompt_tokens = await asyncio.to_thread(engine.count_tokens, messages)
+            prompt_tokens = await asyncio.to_thread(engine.count_tokens, asked.messages)
         except (ValueError, TemplateError) as exc:
             # The chat template refuses these messages (a role order it does
             # not allow, a system message it cannot place): the client's doing.
             log.warning("%s chat template rejected the messages: %s", request_id, exc)
             raise APIError(400, f"The model's chat template rejected the messages: {exc}", param="messages") from exc
-        params = gen_params(req, prompt_tokens)
+        params = gen_params(req, prompt_tokens, asked)
         if req.stream:
             include_usage = req.stream_options is not None and req.stream_options.include_usage
-            return stream_response(request, request_id, messages, params, received, include_usage)
+            return stream_response(request, request_id, asked, params, received, include_usage)
 
-        async def complete() -> tuple[str, GenResult]:
-            text = []
-            result: GenResult | None = None
-            async with aclosing(serve(request_id, messages, params, received)) as events:
-                async for kind, payload in events:
+        async def complete() -> tuple[str, list[dict], GenResult, str]:
+            text, calls, done = [], [], None
+            async with aclosing(serve(request_id, asked.messages, params, received)) as events:
+                async for kind, payload in read_reply(events, asked):
                     if kind == "delta":
                         text.append(payload)
+                    elif kind == "call":
+                        calls.append(payload)
                     else:
-                        result = payload
-            return "".join(text), result
+                        done = payload
+            return "".join(text), calls, *done
 
         completion = asyncio.create_task(complete())
         watcher = asyncio.create_task(cancel_on_disconnect(request, completion))
         try:
-            text, result = await completion
+            text, calls, result, reason = await completion
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
@@ -329,8 +387,8 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
             model=engine.model_id,
             choices=[
                 Choice(
-                    message=ResponseMessage(content=text),
-                    finish_reason=result.finish_reason,
+                    message=ResponseMessage(content=text or (None if calls else ""), tool_calls=calls or None),
+                    finish_reason=reason,
                 )
             ],
             usage=usage_of(result),
