@@ -1,3 +1,4 @@
+import math
 import os
 import shutil
 import subprocess
@@ -6,7 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from server import metrics as metrics_module
-from server.metrics import Metrics, read_git_state
+from server.kv import KVBudget
+from server.metrics import Metrics, engine_snapshot, read_git_state
+from server.prefix_cache import PrefixCache
+from server.scheduler import Seq
 
 
 @pytest.fixture
@@ -122,3 +126,57 @@ def test_git_state_without_git_is_unknown_and_dirty(monkeypatch, tmp_path):
 
     monkeypatch.setattr(metrics_module.subprocess, "run", no_git)
     assert read_git_state(tmp_path) == ("unknown", True)
+
+
+NULLS = dict.fromkeys(
+    ["running", "max_seqs", "batch_occupancy", "waiting", "rejected", "kv", "kv_usage", "cache_hit_rate"]
+)
+
+
+def engine_with(**stats):
+    return SimpleNamespace(stats=lambda: stats)
+
+
+def test_engine_without_stats_reports_null():
+    assert engine_snapshot(SimpleNamespace()) == NULLS
+
+
+def test_engine_stats_without_a_kv_budget():
+    snapshot = engine_snapshot(engine_with(running=2, max_seqs=8, waiting=3, rejected=1, kv=None))
+    assert snapshot == {**NULLS, "running": 2, "max_seqs": 8, "batch_occupancy": 0.25, "waiting": 3, "rejected": 1}
+
+
+def test_idle_engine_is_zero_not_null():
+    snapshot = engine_snapshot(engine_with(running=0, max_seqs=8, waiting=0, rejected=0, kv=None))
+    assert (snapshot["batch_occupancy"], snapshot["waiting"], snapshot["rejected"]) == (0, 0, 0)
+
+
+def test_kv_usage_is_what_is_reserved_over_the_capacity():
+    budget = KVBudget(200)
+    budget.admit(Seq("a", prompt_tokens=30, max_new_tokens=20))
+    kv = budget.stats()
+    snapshot = engine_snapshot(engine_with(running=1, max_seqs=8, waiting=0, rejected=0, kv=kv))
+    assert snapshot["kv"] == kv
+    assert snapshot["kv_usage"] == 0.25
+    assert snapshot["cache_hit_rate"] is None  # no prefix cache
+
+
+def test_a_budget_without_a_limit_has_no_usage():
+    assert engine_snapshot(engine_with(kv=KVBudget(math.inf).stats()))["kv_usage"] is None
+
+
+def test_cache_hit_rate_is_hits_among_lookups():
+    budget = KVBudget(1000, cache=PrefixCache(block_tokens=4))
+
+    def rate():
+        return engine_snapshot(engine_with(kv=budget.stats()))["cache_hit_rate"]
+
+    assert rate() is None  # nothing looked up yet
+    first = Seq("a", prompt_tokens=9, max_new_tokens=4, block_keys=[1, 2])
+    budget.admit(first)
+    assert rate() == 0
+    first.prefilled = 9
+    budget.charge(first)  # publishes its two blocks
+    budget.release(first, retain=True)
+    budget.admit(Seq("b", prompt_tokens=9, max_new_tokens=4, block_keys=[1, 2]))
+    assert rate() == 0.5

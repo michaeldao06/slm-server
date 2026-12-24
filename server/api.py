@@ -17,16 +17,17 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import aclosing, asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from jinja2 import TemplateError
 
 from .config import Config
 from .engine import BatchedEngine, EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
 from .json_schema import SchemaError
-from .metrics import Metrics, server_info
+from .metrics import Metrics, engine_snapshot, server_info
 from .scheduler import QueueFull
 from .schemas import (
     ChatCompletionRequest,
@@ -43,6 +44,8 @@ from .schemas import (
 from .tools import PHI, ReplyPlan, ToolsNotSupported, format_of_model, plan
 
 log = logging.getLogger("slm.api")
+
+DASHBOARD = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
 
 # What a client refused for a full queue is told to wait, in seconds: about a decode step or two under load.
 RETRY_AFTER_S = 1
@@ -426,12 +429,16 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
     async def models():
         return ModelList(data=[ModelCard(id=engine.model_id, created=started)])
 
+    @app.get("/dashboard")
+    async def dashboard():
+        return FileResponse(DASHBOARD, headers={"Cache-Control": "no-cache"})
+
     @app.get("/healthz")
     async def healthz():
         return {"status": "ok"}
 
     @app.get("/metrics")
     async def get_metrics():
-        return {**metrics.snapshot(), "server": info}
+        return {**metrics.snapshot(), **engine_snapshot(engine), "server": info}
 
     return app

@@ -185,6 +185,14 @@ async def test_metrics_after_requests(client):
         "tokens_generated_total",
         "tok_s_10s",
         "ttft_ms_last",
+        "running",
+        "max_seqs",
+        "batch_occupancy",
+        "waiting",
+        "rejected",
+        "kv",
+        "kv_usage",
+        "cache_hit_rate",
         "server",
     }
     assert metrics["engine"] == "mock"
