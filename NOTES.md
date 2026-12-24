@@ -1202,3 +1202,26 @@ Claude's:
 - `shared_prompt_c8`: 2.1x the throughput (gate: at least 1.5x). Per request, 2 s of prefill plus 1.4 s of decode becomes 0.2 plus 1.4: 80 tokens on average at about 17.6 ms each in a full batch. Reading gets ten times cheaper and writing does not change.
 - `baseline_mix`: about 1% lower throughput (gate: at most 2%). Nothing hits, and keeping and moving finished requests costs a few 12 ms stream copies per request.
 - `overload`: passes.
+
+## 2026-12-24 — GPU night: results, scorecard, and a new default
+
+Measured 06:57 to 08:35 on f63c1b6, display asleep. Tables, chart and raw data: `bench/results/prefix_cache.md`. The queue's first pass at 05:04 skipped both shared-prompt jobs because Spotlight's `spotlightknowledged` held a full core for most of two hours; a loop that ran the queue again (Claude's, run by Michael) got them in the second. Seven runs, three of them before 06:57, were disturbed by a macOS process, kept as `.disturbed.json` and measured again.
+
+**The gate.** PLAN.md has asked since September for "a committed chart [that] shows warm-prefix TTFT at a fraction of cold TTFT, and the overload test passes with the tiny budget". The version with numbers, set before measuring, is in `docs/gpu-night.md`. Every clause of it passed: 19.8% (at most 25%), 1.949x (at least 1.5x), 1.007x (at least 0.98x), 0.998x (at most 1.10x), and an overload with 77 replies, 307 clean 503s and nothing else. Replies were checked on Phi-4-mini before the night (above). The chart is `bench/results/prefix_cache.svg`.
+
+**Scorecard.**
+
+| who | prediction | measured | |
+|---|---|---|---|
+| Michael | about 2 s without the cache | 2.01 s | right |
+| Michael | about 0.2 s with it, 10% | 0.40 s, 19.8% | too low; right for the short questions |
+| Claude | 13 to 16% | 19.8% | too low |
+| Claude | 2.1x with 8 clients | 1.95x | 8% too high |
+| Claude | baseline_mix about 1% slower | 0.7% faster | wrong direction, small either way |
+| Claude | overload passes | it did | right |
+
+Why 0.40 s: the scenario has questions of about 50 and about 200 words. The short ones leave 87 tokens to read and start after 0.24 s, the long ones leave 247 and start after 0.53 s, and the median of the two groups falls between them. Both predictions took one size, 150 tokens.
+
+Not asked by the gate: when nothing is shared, median TTFT is 1.31 s with the cache against 1.25 s, 5% later. With a shared opening the longest pause of a running request falls from 14.0 to 2.3 s, because a joiner's prompt is mostly not read.
+
+**The default** (Michael, 2026-12-24, on Claude's recommendation): `continuous`, with the prefix cache. `SLM_PREFIX_CACHE` left unset is on under `continuous` and off under the other two, which have none, so `SLM_SCHEDULER=sequential` still works alone. The runners and checkers written for the old default (`bench/kv_unified.py`, `bench/chunked_prefill.py`, `quant_sweep`, `continuous_check`, `chunked_check`, `kv_unified_check`) now turn the cache off themselves; without that the three checkers would have been refused at startup when they reach the sequential engine.

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 774 374" width="774" height="374" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Prefix cache off and on">
+<rect width="774" height="374" fill="#ffffff"/>
+<text x="16" y="26" font-size="14" font-weight="600" fill="#191919">Prefix cache off and on</text>
+<text x="16" y="44" font-size="12" fill="#666666">Phi-4-mini Q4_K_M on an M3 Pro, continuous batching, median of 3 runs. Same opening: about 1,000 shared tokens</text>
+<text x="148" y="72" font-size="12" font-weight="600" fill="#191919">Wait for the first word</text>
+<text x="148" y="88" font-size="11" fill="#666666">median, seconds; lower is better</text>
+<text x="354" y="72" font-size="12" font-weight="600" fill="#191919">Total speed</text>
+<text x="354" y="88" font-size="11" fill="#666666">tokens per second; higher is better</text>
+<text x="560" y="72" font-size="12" font-weight="600" fill="#191919">Slowest short request</text>
+<text x="560" y="88" font-size="11" fill="#666666">seconds; lower is better</text>
+<text x="16" y="112" font-size="12" font-weight="600" fill="#191919">Same opening, 1 client</text>
+<line x1="148" y1="122" x2="148" y2="178" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="354" y1="122" x2="354" y2="178" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="560" y1="122" x2="560" y2="178" stroke="#e3e3e3" stroke-width="1"/>
+<text x="28" y="141.0" font-size="12" fill="#191919">cache off</text>
+<path d="M148,129.0 h58.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-58.2 z" fill="#257de0"/>
+<text x="216.2" y="141.0" font-size="12" fill="#191919">2.01</text>
+<path d="M354,129.0 h56.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-56.3 z" fill="#257de0"/>
+<text x="420.3" y="141.0" font-size="12" fill="#191919">21.4</text>
+<path d="M560,129.0 h13.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-13.7 z" fill="#257de0"/>
+<text x="583.7" y="141.0" font-size="12" fill="#191919">2.83</text>
+<text x="28" y="167.0" font-size="12" fill="#191919">cache on</text>
+<path d="M148,155.0 h8.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-8.3 z" fill="#f47230"/>
+<text x="166.3" y="167.0" font-size="12" fill="#191919">0.40</text>
+<path d="M354,155.0 h103.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-103.4 z" fill="#f47230"/>
+<text x="467.4" y="167.0" font-size="12" fill="#191919">38.2</text>
+<path d="M560,155.0 h3.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-3.8 z" fill="#f47230"/>
+<text x="573.8" y="167.0" font-size="12" fill="#191919">1.24</text>
+<text x="16" y="202" font-size="12" font-weight="600" fill="#191919">Same opening, 8 clients</text>
+<line x1="148" y1="212" x2="148" y2="268" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="354" y1="212" x2="354" y2="268" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="560" y1="212" x2="560" y2="268" stroke="#e3e3e3" stroke-width="1"/>
+<text x="28" y="231.0" font-size="12" fill="#191919">cache off</text>
+<path d="M148,219.0 h124.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-124.0 z" fill="#257de0"/>
+<text x="282.0" y="231.0" font-size="12" fill="#191919">4.13</text>
+<path d="M354,219.0 h61.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-61.7 z" fill="#257de0"/>
+<text x="425.7" y="231.0" font-size="12" fill="#191919">23.3</text>
+<path d="M560,219.0 h124.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-124.0 z" fill="#257de0"/>
+<text x="694.0" y="231.0" font-size="12" fill="#191919">20.45</text>
+<text x="28" y="257.0" font-size="12" fill="#191919">cache on</text>
+<path d="M148,245.0 h17.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-17.9 z" fill="#f47230"/>
+<text x="175.9" y="257.0" font-size="12" fill="#191919">0.71</text>
+<path d="M354,245.0 h124.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-124.0 z" fill="#f47230"/>
+<text x="488.0" y="257.0" font-size="12" fill="#191919">45.5</text>
+<path d="M560,245.0 h40.6 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-40.6 z" fill="#f47230"/>
+<text x="610.6" y="257.0" font-size="12" fill="#191919">7.12</text>
+<text x="16" y="292" font-size="12" font-weight="600" fill="#191919">Nothing shared, 8 clients</text>
+<line x1="148" y1="302" x2="148" y2="358" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="354" y1="302" x2="354" y2="358" stroke="#e3e3e3" stroke-width="1"/>
+<line x1="560" y1="302" x2="560" y2="358" stroke="#e3e3e3" stroke-width="1"/>
+<text x="28" y="321.0" font-size="12" fill="#191919">cache off</text>
+<path d="M148,309.0 h34.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-34.8 z" fill="#257de0"/>
+<text x="192.8" y="321.0" font-size="12" fill="#191919">1.25</text>
+<path d="M354,309.0 h100.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-100.0 z" fill="#257de0"/>
+<text x="464.0" y="321.0" font-size="12" fill="#191919">37.0</text>
+<path d="M560,309.0 h102.5 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-102.5 z" fill="#257de0"/>
+<text x="672.5" y="321.0" font-size="12" fill="#191919">17.01</text>
+<text x="28" y="347.0" font-size="12" fill="#191919">cache on</text>
+<path d="M148,335.0 h36.7 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-36.7 z" fill="#f47230"/>
+<text x="194.7" y="347.0" font-size="12" fill="#191919">1.31</text>
+<path d="M354,335.0 h100.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-100.8 z" fill="#f47230"/>
+<text x="464.8" y="347.0" font-size="12" fill="#191919">37.2</text>
+<path d="M560,335.0 h102.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-102.3 z" fill="#f47230"/>
+<text x="672.3" y="347.0" font-size="12" fill="#191919">16.98</text>
+</svg>
