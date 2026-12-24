@@ -1,0 +1,551 @@
+{
+ "job": "overload",
+ "variant": "cache_off",
+ "rep": 2,
+ "settings": {
+  "SLM_SCHEDULER": "continuous",
+  "SLM_MAX_SEQS": "8",
+  "SLM_PREFIX_CACHE": "0",
+  "SLM_KV_BUDGET_MB": "1024",
+  "SLM_MAX_WAITING": "8"
+ },
+ "log": "cache_off-r2.20261224-072850-612036.log",
+ "meta": {
+  "date": "2026-12-24T07:30:42-05:00",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "python": "3.14.8",
+  "power": "AC Power",
+  "commit": "f63c1b6",
+  "dirty": false
+ },
+ "server": {
+  "engine": "llama-continuous",
+  "commit": "f63c1b6",
+  "dirty": false,
+  "config": {
+   "engine": "llama",
+   "model_path": "/Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q4km.gguf",
+   "model_id": "phi-4-mini-q4km",
+   "n_ctx": 4096,
+   "n_gpu_layers": -1,
+   "flash_attn": true,
+   "scheduler": "continuous",
+   "max_seqs": 8,
+   "prefill_chunk": 0,
+   "kv_unified": false,
+   "prefix_cache": false,
+   "prefix_cache_entries": 4,
+   "kv_budget_mb": 1024.0,
+   "max_waiting": 8,
+   "verbose": false,
+   "host": "127.0.0.1",
+   "port": 8005,
+   "mock_token_delay_s": 0.02
+  }
+ },
+ "model": "phi-4-mini-q4km",
+ "model_bytes": 2491874688,
+ "scenario": {
+  "name": "baseline_mix",
+  "num_requests": 64,
+  "warmup_requests": 2,
+  "seed": 42,
+  "prompt_words": [
+   50,
+   500,
+   1500
+  ],
+  "max_tokens": [
+   32,
+   128,
+   256
+  ],
+  "concurrency": 32,
+  "arrival_rate": null,
+  "system_prompt_words": 0,
+  "stream": true,
+  "temperature": 0.7,
+  "description": "Standard mixed workload: short, medium and long prompts crossed with short, medium and long outputs.",
+  "duration_s": null,
+  "ramp_up_s": 0.0,
+  "vary_order": false
+ },
+ "gpu_percent_before": [
+  0,
+  0,
+  0
+ ],
+ "memory": {
+  "before": {
+   "pressure": "normal",
+   "free_percent": 43,
+   "swap_used_mb": 943.81,
+   "swapouts_pages": 27719456
+  },
+  "after": {
+   "pressure": "normal",
+   "free_percent": 42,
+   "swap_used_mb": 943.81,
+   "swapouts_pages": 27719456
+  }
+ },
+ "disturbed": [],
+ "run": {
+  "requests": [
+   {
+    "index": 0,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.608426750055514
+   },
+   {
+    "index": 1,
+    "stream": false,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 33.24651000008453
+   },
+   {
+    "index": 2,
+    "stream": true,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 43.06114612496458
+   },
+   {
+    "index": 3,
+    "stream": false,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 33.246034666895866
+   },
+   {
+    "index": 4,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.780636542011052
+   },
+   {
+    "index": 5,
+    "stream": false,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 61.496993292006664
+   },
+   {
+    "index": 6,
+    "stream": true,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 43.06007983291056
+   },
+   {
+    "index": 7,
+    "stream": false,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 50.58674170903396
+   },
+   {
+    "index": 8,
+    "stream": true,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 50.58622358296998
+   },
+   {
+    "index": 9,
+    "stream": false,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 59.47428854194004
+   },
+   {
+    "index": 10,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.585060291108675
+   },
+   {
+    "index": 11,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.684440875076689
+   },
+   {
+    "index": 12,
+    "stream": true,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 43.060346707934514
+   },
+   {
+    "index": 13,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.585316292010248
+   },
+   {
+    "index": 14,
+    "stream": true,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 59.39079020905774
+   },
+   {
+    "index": 15,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.585580791928805
+   },
+   {
+    "index": 16,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.586299333022907
+   },
+   {
+    "index": 17,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.586845832993276
+   },
+   {
+    "index": 18,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.588876917026937
+   },
+   {
+    "index": 19,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.590003417106345
+   },
+   {
+    "index": 20,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.589368249988183
+   },
+   {
+    "index": 21,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.590296625043266
+   },
+   {
+    "index": 22,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.695730540901423
+   },
+   {
+    "index": 23,
+    "stream": false,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 24.006888916017488
+   },
+   {
+    "index": 24,
+    "stream": true,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 50.58521062496584
+   },
+   {
+    "index": 25,
+    "stream": false,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 24.007463666959666
+   },
+   {
+    "index": 26,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.6853129590163
+   },
+   {
+    "index": 27,
+    "stream": false,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 59.468503750045784
+   },
+   {
+    "index": 28,
+    "stream": true,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 61.49049820797518
+   },
+   {
+    "index": 29,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.774716124986298
+   },
+   {
+    "index": 30,
+    "stream": true,
+    "outcome": "completed",
+    "detail": "",
+    "latency_s": 24.003069124999456
+   },
+   {
+    "index": 31,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 11.586232249974273
+   },
+   {
+    "index": 32,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.011157457949593663
+   },
+   {
+    "index": 33,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.008962790947407484
+   },
+   {
+    "index": 34,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.014967999886721373
+   },
+   {
+    "index": 35,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.015904290950857103
+   },
+   {
+    "index": 36,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.020315125002525747
+   },
+   {
+    "index": 37,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.014605083968490362
+   },
+   {
+    "index": 38,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.015992625034414232
+   },
+   {
+    "index": 39,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.016358416061848402
+   },
+   {
+    "index": 40,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.019408666994422674
+   },
+   {
+    "index": 41,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.016367499949410558
+   },
+   {
+    "index": 42,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.015642083017155528
+   },
+   {
+    "index": 43,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.018359625013545156
+   },
+   {
+    "index": 44,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.0139316669665277
+   },
+   {
+    "index": 45,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.009047958999872208
+   },
+   {
+    "index": 46,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.014107082970440388
+   },
+   {
+    "index": 47,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.015225165989249945
+   },
+   {
+    "index": 48,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.011000833008438349
+   },
+   {
+    "index": 49,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.011332125053741038
+   },
+   {
+    "index": 50,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.011306708096526563
+   },
+   {
+    "index": 51,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.017164792050607502
+   },
+   {
+    "index": 52,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.01573083398398012
+   },
+   {
+    "index": 53,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.011287291999906301
+   },
+   {
+    "index": 54,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.01067666697781533
+   },
+   {
+    "index": 55,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.012233917019329965
+   },
+   {
+    "index": 56,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.011217250023037195
+   },
+   {
+    "index": 57,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.011942124925553799
+   },
+   {
+    "index": 58,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.009740207926370203
+   },
+   {
+    "index": 59,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.008471333072520792
+   },
+   {
+    "index": 60,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.00832799996715039
+   },
+   {
+    "index": 61,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.009610084001906216
+   },
+   {
+    "index": 62,
+    "stream": true,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.008523083059117198
+   },
+   {
+    "index": 63,
+    "stream": false,
+    "outcome": "rejected",
+    "detail": "",
+    "latency_s": 0.011995541979558766
+   }
+  ],
+  "completed": 16,
+  "rejected": 48,
+  "unclean": 0,
+  "survived": true,
+  "why_not": null
+ },
+ "status": "complete"
+}

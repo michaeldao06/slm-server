@@ -1,0 +1,286 @@
+2026-12-24 04:21:23 shared_prompt_c1: off, result 1 of 3
+2026-12-24 04:21:28 waiting: 389 WindowServer is using 41% of a core; 602 Skydive is using 31% of a core
+2026-12-24 04:22:31 waiting: 389 WindowServer is using 44% of a core; 731 Spotlight is using 85% of a core
+2026-12-24 04:23:32 waiting: 389 WindowServer is using 46% of a core
+2026-12-24 04:25:19 before the run: memory pressure normal, 43% free, swap used 1015.81 MB, 27719456 pages swapped out since boot
+2026-12-24 04:25:49 during the run: 28356 PerfPowerServicesSignpostReader is using 44% of a core
+2026-12-24 04:25:54 during the run: 433 syspolicyd is using 31% of a core
+2026-12-24 04:25:54 during the run: 27400 photolibraryd is using 49% of a core
+2026-12-24 04:28:24 after the run: memory pressure normal, 42% free, swap used 999.81 MB, 27719456 pages swapped out since boot
+2026-12-24 04:28:24 shared_prompt_c1: off, result 1 of 3
+2026-12-24 04:29:06 waiting: 80441 milod is using 39% of a core
+2026-12-24 04:30:18 waiting: 574 cfprefsd is using 31% of a core; 77685 spotlightknowledged.updater is using 117% of a core
+2026-12-24 04:31:12 before the run: memory pressure normal, 41% free, swap used 999.81 MB, 27719456 pages swapped out since boot
+2026-12-24 04:31:22 during the run: 689 corespotlightd is using 165% of a core
+2026-12-24 04:31:22 during the run: 27396 IMDPersistenceAgent is using 77% of a core
+2026-12-24 04:31:22 during the run: 27400 photolibraryd is using 92% of a core
+2026-12-24 04:31:22 during the run: 87794 suggestd is using 36% of a core
+2026-12-24 04:31:48 during the run: 21197 duetexpertd is using 60% of a core
+2026-12-24 05:04:24 shared_prompt_c1: off, result 1 of 3
+2026-12-24 05:04:29 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:05:31 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:06:32 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:07:33 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:08:35 waiting: 29027 spotlightknowledged is using 96% of a core
+2026-12-24 05:09:36 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:10:37 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:11:38 waiting: 29027 spotlightknowledged is using 97% of a core
+2026-12-24 05:12:40 waiting: 29027 spotlightknowledged is using 97% of a core
+2026-12-24 05:13:41 waiting: 29027 spotlightknowledged is using 97% of a core
+2026-12-24 05:14:42 waiting: 29027 spotlightknowledged is using 99% of a core
+2026-12-24 05:15:44 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:16:45 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:17:46 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:18:48 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:19:49 waiting: 29027 spotlightknowledged is using 99% of a core
+2026-12-24 05:20:50 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:21:52 waiting: 27419 transparencyd is using 37% of a core; 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:22:53 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:23:54 waiting: 29027 spotlightknowledged is using 99% of a core
+2026-12-24 05:24:55 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:25:57 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:26:58 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:27:59 waiting: 29027 spotlightknowledged is using 99% of a core
+2026-12-24 05:29:01 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:30:02 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:31:03 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:32:05 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:33:06 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:34:07 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:34:38 shared_prompt_c1: skipped: the machine was not quiet within 30 minutes: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:34:38 shared_prompt_c8: off, result 1 of 3
+2026-12-24 05:34:43 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:35:44 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:36:46 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:37:47 waiting: 27403 mediaanalysisd is using 66% of a core; 29027 spotlightknowledged is using 99% of a core
+2026-12-24 05:38:49 waiting: 689 corespotlightd is using 48% of a core; 29027 spotlightknowledged is using 99% of a core
+2026-12-24 05:39:50 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:40:51 waiting: 27403 mediaanalysisd is using 97% of a core; 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:41:53 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:42:54 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:43:55 waiting: 29027 spotlightknowledged is using 100% of a core
+2026-12-24 05:44:57 waiting: 27400 photolibraryd is using 35% of a core; 28680 com.apple.photos.ImageConversionService is using 76% of a core; 29027 spotlightknowledged is using 97% of a core
+2026-12-24 05:45:58 waiting: 27400 photolibraryd is using 32% of a core; 28680 com.apple.photos.ImageConversionService is using 78% of a core; 29027 spotlightknowledged is using 98% of a core
+2026-12-24 05:46:59 waiting: 27400 photolibraryd is using 107% of a core
+2026-12-24 05:48:01 waiting: 27400 photolibraryd is using 37% of a core
+2026-12-24 05:49:24 waiting: 28965 XProtectPluginService is using 27% of a core
+2026-12-24 05:49:48 before the run: memory pressure normal, 43% free, swap used 967.81 MB, 27719456 pages swapped out since boot
+2026-12-24 05:52:00 during the run: 30906 spotlightknowledged is using 65% of a core
+2026-12-24 05:52:38 after the run: memory pressure normal, 43% free, swap used 967.81 MB, 27719456 pages swapped out since boot
+2026-12-24 05:52:38 shared_prompt_c8: off, result 1 of 3
+2026-12-24 05:52:44 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 05:53:45 waiting: 689 corespotlightd is using 33% of a core; 30906 spotlightknowledged is using 99% of a core
+2026-12-24 05:54:46 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 05:55:48 waiting: 30906 spotlightknowledged is using 99% of a core
+2026-12-24 05:56:49 waiting: 30906 spotlightknowledged is using 99% of a core
+2026-12-24 05:57:50 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 05:58:51 waiting: 30906 spotlightknowledged is using 98% of a core
+2026-12-24 05:59:53 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:00:54 waiting: 30906 spotlightknowledged is using 99% of a core
+2026-12-24 06:01:55 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:02:57 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:03:58 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:04:59 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:06:01 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:07:02 waiting: 30906 spotlightknowledged is using 99% of a core
+2026-12-24 06:08:03 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:09:05 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:10:06 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:11:07 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:12:09 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:13:10 waiting: 30906 spotlightknowledged is using 96% of a core
+2026-12-24 06:14:11 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:15:12 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:16:14 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:17:15 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:18:16 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:19:18 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:20:19 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:21:20 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:22:22 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:22:52 shared_prompt_c8: skipped: the machine was not quiet within 30 minutes: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:22:52 baseline_mix: off, result 1 of 3
+2026-12-24 06:22:58 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:23:59 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:25:00 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:26:01 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:27:03 waiting: 30906 spotlightknowledged is using 99% of a core
+2026-12-24 06:28:04 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:29:05 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:30:07 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:31:08 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:32:09 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:33:11 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:34:12 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:35:13 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:36:14 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:37:16 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:38:17 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:39:19 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:40:20 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:41:21 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:42:23 waiting: 30906 spotlightknowledged is using 99% of a core; 93034 PerfPowerServices is using 28% of a core
+2026-12-24 06:43:24 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:44:25 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:45:27 waiting: 27403 mediaanalysisd is using 92% of a core; 30906 spotlightknowledged is using 99% of a core
+2026-12-24 06:46:28 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:47:29 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:48:31 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:49:32 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:50:33 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:51:35 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:52:36 waiting: 30906 spotlightknowledged is using 100% of a core
+2026-12-24 06:53:36 before the run: memory pressure normal, 44% free, swap used 951.81 MB, 27719456 pages swapped out since boot
+2026-12-24 06:54:21 during the run: 689 corespotlightd is using 69% of a core
+2026-12-24 06:55:07 during the run: 27403 mediaanalysisd is using 94% of a core
+2026-12-24 06:56:44 after the run: memory pressure normal, 44% free, swap used 951.81 MB, 27719456 pages swapped out since boot
+2026-12-24 06:56:44 baseline_mix: off, result 1 of 3
+2026-12-24 06:57:34 before the run: memory pressure normal, 44% free, swap used 951.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:00:42 after the run: memory pressure normal, 44% free, swap used 951.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:00:42 baseline_mix: on, result 1 of 3
+2026-12-24 07:01:32 before the run: memory pressure normal, 29% free, swap used 951.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:04:39 after the run: memory pressure normal, 29% free, swap used 951.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:04:39 baseline_mix: off, result 2 of 3
+2026-12-24 07:04:55 waiting: 689 corespotlightd is using 62% of a core
+2026-12-24 07:05:55 before the run: memory pressure normal, 44% free, swap used 951.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:09:03 after the run: memory pressure normal, 43% free, swap used 951.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:09:03 baseline_mix: on, result 2 of 3
+2026-12-24 07:09:53 before the run: memory pressure normal, 29% free, swap used 951.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:10:28 during the run: 689 corespotlightd is using 83% of a core
+2026-12-24 07:13:00 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:13:00 baseline_mix: on, result 2 of 3
+2026-12-24 07:13:50 before the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:16:56 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:16:57 baseline_mix: off, result 3 of 3
+2026-12-24 07:17:46 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:20:54 after the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:20:55 baseline_mix: on, result 3 of 3
+2026-12-24 07:21:00 waiting: 689 corespotlightd is using 32% of a core
+2026-12-24 07:22:00 before the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:25:06 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:25:07 baseline_mix: done
+2026-12-24 07:25:07 overload: cache_off, result 1 of 3
+2026-12-24 07:25:56 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:26:45 after the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:26:46 overload: cache_on, result 1 of 3
+2026-12-24 07:27:36 before the run: memory pressure normal, 29% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:28:50 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:28:50 overload: cache_off, result 2 of 3
+2026-12-24 07:29:40 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:30:42 after the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:30:42 overload: cache_on, result 2 of 3
+2026-12-24 07:31:32 before the run: memory pressure normal, 29% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:32:46 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:32:47 overload: cache_off, result 3 of 3
+2026-12-24 07:33:37 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:34:22 after the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:34:22 overload: cache_on, result 3 of 3
+2026-12-24 07:35:12 before the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:35:58 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:35:58 overload: done
+2026-12-24 07:35:58 quant_sweep: skipped: model files missing: /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q6k.gguf, /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q8.gguf
+2026-12-24 07:35:58 ollama: skipped: ollama is not installed
+2026-12-24 07:35:58 llama_server: skipped: llama-server is not installed
+2026-12-24 07:45:58 shared_prompt_c1: off, result 1 of 3
+2026-12-24 07:46:04 waiting: 689 corespotlightd is using 112% of a core
+2026-12-24 07:47:03 before the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:50:08 after the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:50:08 shared_prompt_c1: on, result 1 of 3
+2026-12-24 07:50:58 before the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:52:43 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:52:43 shared_prompt_c1: off, result 2 of 3
+2026-12-24 07:53:04 waiting: 93034 PerfPowerServices is using 27% of a core
+2026-12-24 07:54:04 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:57:09 after the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:57:09 shared_prompt_c1: on, result 2 of 3
+2026-12-24 07:57:59 before the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:58:35 during the run: 21197 duetexpertd is using 96% of a core
+2026-12-24 07:59:44 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 07:59:44 shared_prompt_c1: on, result 2 of 3
+2026-12-24 08:00:34 before the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:02:19 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:02:19 shared_prompt_c1: off, result 3 of 3
+2026-12-24 08:02:24 waiting: 689 corespotlightd is using 105% of a core
+2026-12-24 08:03:24 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:06:29 after the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:06:29 shared_prompt_c1: on, result 3 of 3
+2026-12-24 08:07:19 before the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:09:03 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:09:04 shared_prompt_c1: done
+2026-12-24 08:09:04 shared_prompt_c8: off, result 1 of 3
+2026-12-24 08:09:54 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:12:44 after the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:12:44 shared_prompt_c8: on, result 1 of 3
+2026-12-24 08:13:16 waiting: 689 corespotlightd is using 111% of a core
+2026-12-24 08:14:15 before the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:15:44 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:15:44 shared_prompt_c8: off, result 2 of 3
+2026-12-24 08:16:34 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:19:24 after the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:19:24 shared_prompt_c8: on, result 2 of 3
+2026-12-24 08:20:14 before the run: memory pressure normal, 29% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:21:42 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:21:43 shared_prompt_c8: off, result 3 of 3
+2026-12-24 08:22:32 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:24:14 during the run: 689 corespotlightd is using 51% of a core
+2026-12-24 08:25:22 after the run: memory pressure normal, 42% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:25:23 shared_prompt_c8: off, result 3 of 3
+2026-12-24 08:26:12 before the run: memory pressure normal, 43% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:29:02 after the run: memory pressure normal, 41% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:29:03 shared_prompt_c8: on, result 3 of 3
+2026-12-24 08:29:35 waiting: 689 corespotlightd is using 98% of a core
+2026-12-24 08:30:34 before the run: memory pressure normal, 29% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:31:55 during the run: 27403 mediaanalysisd is using 34% of a core
+2026-12-24 08:32:03 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:32:03 shared_prompt_c8: on, result 3 of 3
+2026-12-24 08:32:14 waiting: 27403 mediaanalysisd is using 62% of a core
+2026-12-24 08:33:29 before the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:34:57 after the run: memory pressure normal, 28% free, swap used 943.81 MB, 27719456 pages swapped out since boot
+2026-12-24 08:34:57 shared_prompt_c8: done
+2026-12-24 08:34:57 baseline_mix: done
+2026-12-24 08:34:57 overload: done
+2026-12-24 08:34:57 quant_sweep: skipped: model files missing: /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q6k.gguf, /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q8.gguf
+2026-12-24 08:34:57 ollama: skipped: ollama is not installed
+2026-12-24 08:34:57 llama_server: skipped: llama-server is not installed
+2026-12-24 08:44:58 shared_prompt_c1: done
+2026-12-24 08:44:58 shared_prompt_c8: done
+2026-12-24 08:44:58 baseline_mix: done
+2026-12-24 08:44:58 overload: done
+2026-12-24 08:44:58 quant_sweep: skipped: model files missing: /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q6k.gguf, /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q8.gguf
+2026-12-24 08:44:58 ollama: skipped: ollama is not installed
+2026-12-24 08:44:58 llama_server: skipped: llama-server is not installed
+2026-12-24 08:54:58 shared_prompt_c1: done
+2026-12-24 08:54:58 shared_prompt_c8: done
+2026-12-24 08:54:58 baseline_mix: done
+2026-12-24 08:54:58 overload: done
+2026-12-24 08:54:58 quant_sweep: skipped: model files missing: /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q6k.gguf, /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q8.gguf
+2026-12-24 08:54:58 ollama: skipped: ollama is not installed
+2026-12-24 08:54:58 llama_server: skipped: llama-server is not installed
+2026-12-24 09:04:58 shared_prompt_c1: done
+2026-12-24 09:04:58 shared_prompt_c8: done
+2026-12-24 09:04:58 baseline_mix: done
+2026-12-24 09:04:58 overload: done
+2026-12-24 09:04:58 quant_sweep: skipped: model files missing: /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q6k.gguf, /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q8.gguf
+2026-12-24 09:04:58 ollama: skipped: ollama is not installed
+2026-12-24 09:04:58 llama_server: skipped: llama-server is not installed
+2026-12-24 09:14:58 shared_prompt_c1: done
+2026-12-24 09:14:58 shared_prompt_c8: done
+2026-12-24 09:14:58 baseline_mix: done
+2026-12-24 09:14:58 overload: done
+2026-12-24 09:14:58 quant_sweep: skipped: model files missing: /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q6k.gguf, /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q8.gguf
+2026-12-24 09:14:58 ollama: skipped: ollama is not installed
+2026-12-24 09:14:58 llama_server: skipped: llama-server is not installed
+2026-12-24 09:24:58 shared_prompt_c1: done
+2026-12-24 09:24:58 shared_prompt_c8: done
+2026-12-24 09:24:58 baseline_mix: done
+2026-12-24 09:24:58 overload: done
+2026-12-24 09:24:58 quant_sweep: skipped: model files missing: /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q6k.gguf, /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q8.gguf
+2026-12-24 09:24:58 ollama: skipped: ollama is not installed
+2026-12-24 09:24:58 llama_server: skipped: llama-server is not installed
+2026-12-24 09:34:59 shared_prompt_c1: done
+2026-12-24 09:34:59 shared_prompt_c8: done
+2026-12-24 09:34:59 baseline_mix: done
+2026-12-24 09:34:59 overload: done
+2026-12-24 09:34:59 quant_sweep: skipped: model files missing: /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q6k.gguf, /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q8.gguf
+2026-12-24 09:34:59 ollama: skipped: ollama is not installed
+2026-12-24 09:34:59 llama_server: skipped: llama-server is not installed

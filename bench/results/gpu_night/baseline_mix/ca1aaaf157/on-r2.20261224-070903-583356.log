@@ -1,0 +1,155 @@
+INFO:     Started server process [34080]
+INFO:     Waiting for application startup.
+2026-12-24 07:09:38,802 slm.api loading engine=llama-continuous model=phi-4-mini-q4km
+load_arch_hparams: Phi SWA is currently disabled - results might be suboptimal for some models (see https://github.com/ggml-org/llama.cpp/pull/13676)
+2026-12-24 07:09:39,474 slm.engine prefix cache: blocks of 32 tokens, 8 seq ids for requests, 4 for retained prefixes, 1 kept free (streams)
+2026-12-24 07:09:39,474 slm.api engine ready n_ctx=4096
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8005 (Press CTRL+C to quit)
+INFO:     127.0.0.1:54947 - "GET /healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54948 - "GET /v1/models HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54949 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54950 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-24 07:09:53,582 slm.engine step 1: admitted 1, 1 running, 0 waiting
+INFO:     127.0.0.1:54950 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54951 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:09:54,547 slm.engine step 2: admitted 1, 2 running, 0 waiting
+2026-12-24 07:09:58,408 slm.api chatcmpl-f8b4ac0eaa974d0587361601405de834 done finish=length prompt_tokens=532 completion_tokens=32 queued_ms=195 ttft_ms=1153 total_ms=5013
+2026-12-24 07:09:58,455 slm.api chatcmpl-e9a76b4c768c459d8de356b7c9696d94 done finish=length prompt_tokens=1596 completion_tokens=32 queued_ms=1150 ttft_ms=4022 total_ms=5058
+2026-12-24 07:09:58,455 slm.engine idle after 2 requests: longest pause between two tokens of a request 2894 ms
+INFO:     127.0.0.1:54950 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:09:58,466 slm.engine step 35: admitted 1, 1 running, 0 waiting
+INFO:     127.0.0.1:54951 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54957 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54953 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54954 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54952 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54956 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:09:59,448 slm.engine step 36: admitted 7, 8 running, 0 waiting
+2026-12-24 07:10:15,442 slm.api chatcmpl-0b13af34a6914caaac0ea952073b07cf done finish=length prompt_tokens=63 completion_tokens=32 queued_ms=980 ttft_ms=4030 total_ms=16974
+2026-12-24 07:10:15,443 slm.api chatcmpl-90ccdf9e8471483e8af774cbebecc28b done finish=length prompt_tokens=545 completion_tokens=32 queued_ms=979 ttft_ms=5030 total_ms=16974
+INFO:     127.0.0.1:54957 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:10:15,598 slm.engine step 69: admitted 2, 8 running, 0 waiting
+2026-12-24 07:10:34,543 slm.api chatcmpl-2c8bd139f1484b2196529d7a7d79736c done finish=length prompt_tokens=542 completion_tokens=128 queued_ms=5 ttft_ms=986 total_ms=36070
+INFO:     127.0.0.1:54950 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:10:34,698 slm.api chatcmpl-fb79292ee41743a1b814e89271b852a5 done finish=length prompt_tokens=1608 completion_tokens=128 queued_ms=986 ttft_ms=3915 total_ms=36224
+2026-12-24 07:10:34,698 slm.api chatcmpl-eae426d68d1d45809f34e1847f6cec9e done finish=length prompt_tokens=1583 completion_tokens=128 queued_ms=980 ttft_ms=8849 total_ms=36218
+INFO:     127.0.0.1:54954 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:10:34,702 slm.engine step 164: admitted 2, 7 running, 0 waiting
+INFO:     127.0.0.1:54951 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:10:35,908 slm.engine step 165: admitted 1, 8 running, 0 waiting
+2026-12-24 07:10:43,297 slm.api chatcmpl-dbe90eccb00e43c6b4d2eee7d16b7ea2 done finish=length prompt_tokens=1583 completion_tokens=128 queued_ms=154 ttft_ms=3023 total_ms=27835
+2026-12-24 07:10:43,297 slm.api chatcmpl-e2adccb86e664ec5995aa82f3dead868 done finish=length prompt_tokens=1588 completion_tokens=128 queued_ms=155 ttft_ms=5893 total_ms=27836
+2026-12-24 07:10:43,297 slm.api chatcmpl-02f868ce7d4c4501a9b708216cd66a53 done finish=length prompt_tokens=1608 completion_tokens=32 queued_ms=1209 ttft_ms=4147 total_ms=8593
+INFO:     127.0.0.1:54957 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54951 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:10:43,453 slm.engine step 198: admitted 3, 8 running, 0 waiting
+2026-12-24 07:10:51,816 slm.api chatcmpl-b1fd0433ec1542cda8c806131cddadc9 done finish=length prompt_tokens=1609 completion_tokens=32 queued_ms=154 ttft_ms=4176 total_ms=8514
+INFO:     127.0.0.1:54951 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:10:51,947 slm.engine step 231: admitted 1, 8 running, 0 waiting
+2026-12-24 07:11:03,192 slm.api chatcmpl-2fa734ab6b2a4205a125b90e0cad4945 done finish=length prompt_tokens=535 completion_tokens=128 queued_ms=155 ttft_ms=1143 total_ms=28634
+2026-12-24 07:11:03,192 slm.api chatcmpl-fa02c97c938f4e9fbe4158fcc69c4643 done finish=length prompt_tokens=64 completion_tokens=128 queued_ms=2 ttft_ms=1111 total_ms=28482
+2026-12-24 07:11:03,192 slm.api chatcmpl-d2254f9357e14b7fa8a791b50bf4b9ae done finish=length prompt_tokens=536 completion_tokens=256 queued_ms=980 ttft_ms=5980 total_ms=64702
+2026-12-24 07:11:03,193 slm.api chatcmpl-12796286f8424373919c7a650268e71a done finish=length prompt_tokens=540 completion_tokens=256 queued_ms=980 ttft_ms=9800 total_ms=64702
+2026-12-24 07:11:03,193 slm.api chatcmpl-9b169f1fb1d9487b9ecaedd4790abedf done finish=length prompt_tokens=1595 completion_tokens=256 queued_ms=979 ttft_ms=12671 total_ms=64701
+INFO:     127.0.0.1:54950 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54953 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54954 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54952 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54956 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:11:03,324 slm.engine step 293: admitted 5, 8 running, 0 waiting
+2026-12-24 07:11:14,642 slm.api chatcmpl-fde1937104ee46ae8e354304e80f4007 done finish=length prompt_tokens=64 completion_tokens=32 queued_ms=128 ttft_ms=405 total_ms=11445
+INFO:     127.0.0.1:54953 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:11:14,792 slm.api chatcmpl-9615ab68781644658ce9ad0ec606fd04 done finish=length prompt_tokens=534 completion_tokens=128 queued_ms=153 ttft_ms=1247 total_ms=31487
+INFO:     127.0.0.1:54955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:11:14,796 slm.engine step 326: admitted 2, 8 running, 0 waiting
+2026-12-24 07:11:28,883 slm.api chatcmpl-a3db84c5d00942ce96c0704ba82b7124 done finish=length prompt_tokens=1600 completion_tokens=128 queued_ms=129 ttft_ms=4228 total_ms=25685
+INFO:     127.0.0.1:54952 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:11:29,036 slm.engine step 422: admitted 1, 8 running, 0 waiting
+2026-12-24 07:11:36,304 slm.api chatcmpl-c57cd581c05d471db395935fa8bda021 done finish=length prompt_tokens=63 completion_tokens=256 queued_ms=154 ttft_ms=298 total_ms=52998
+2026-12-24 07:11:36,304 slm.api chatcmpl-e8d00fdfb59743898d46acb963621c0b done finish=length prompt_tokens=62 completion_tokens=128 queued_ms=2 ttft_ms=1106 total_ms=21509
+2026-12-24 07:11:36,304 slm.api chatcmpl-66642d1558164eca8784ac8371fb1c14 done finish=length prompt_tokens=1590 completion_tokens=32 queued_ms=152 ttft_ms=3022 total_ms=7420
+INFO:     127.0.0.1:54952 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54957 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:11:36,449 slm.engine step 455: admitted 3, 8 running, 0 waiting
+2026-12-24 07:11:42,829 slm.api chatcmpl-51951e206b824cddb17e2e3a0167cf6e done finish=length prompt_tokens=537 completion_tokens=32 queued_ms=143 ttft_ms=1237 total_ms=6524
+2026-12-24 07:11:42,830 slm.api chatcmpl-f58cf11ddbce4733b5e1870d74dc26fd done finish=length prompt_tokens=1590 completion_tokens=256 queued_ms=129 ttft_ms=3009 total_ms=51008
+2026-12-24 07:11:42,830 slm.api chatcmpl-1da7987ac1774105a2f36366821c738a done finish=length prompt_tokens=534 completion_tokens=32 queued_ms=143 ttft_ms=2186 total_ms=6524
+INFO:     127.0.0.1:54955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54957 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54951 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:11:42,955 slm.engine step 488: admitted 3, 8 running, 0 waiting
+2026-12-24 07:11:51,312 slm.api chatcmpl-699dcb5e99634be797cc5cc848ca7c0b done finish=length prompt_tokens=62 completion_tokens=32 queued_ms=123 ttft_ms=267 total_ms=8480
+INFO:     127.0.0.1:54955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:11:51,463 slm.engine step 521: admitted 1, 8 running, 0 waiting
+2026-12-24 07:11:55,451 slm.api chatcmpl-37b53ab9eff341e2b49c17abaa480c4e done finish=length prompt_tokens=64 completion_tokens=256 queued_ms=130 ttft_ms=286 total_ms=52255
+2026-12-24 07:11:55,452 slm.api chatcmpl-14cc9a5fdca444deaa7080426d227da3 done finish=length prompt_tokens=542 completion_tokens=256 queued_ms=128 ttft_ms=1358 total_ms=52254
+2026-12-24 07:11:55,452 slm.api chatcmpl-08c29ad62b724e12828c0db78de27a98 done finish=length prompt_tokens=1605 completion_tokens=256 queued_ms=128 ttft_ms=7152 total_ms=52254
+INFO:     127.0.0.1:54950 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54956 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54954 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:11:55,627 slm.engine step 550: admitted 3, 8 running, 0 waiting
+2026-12-24 07:12:00,014 slm.api chatcmpl-cc6159231ede4775b3f23aa484e8371f done finish=length prompt_tokens=66 completion_tokens=32 queued_ms=149 ttft_ms=324 total_ms=8700
+INFO:     127.0.0.1:54955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:00,170 slm.engine step 554: admitted 1, 8 running, 0 waiting
+2026-12-24 07:12:06,953 slm.api chatcmpl-b1f16490f12a48caba5c2d44ee06c627 done finish=length prompt_tokens=537 completion_tokens=256 queued_ms=152 ttft_ms=1134 total_ms=52308
+2026-12-24 07:12:06,954 slm.api chatcmpl-d40b2be7670846f8a3d0f6c751143971 done finish=length prompt_tokens=535 completion_tokens=32 queued_ms=172 ttft_ms=1267 total_ms=11500
+INFO:     127.0.0.1:54953 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54956 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:07,078 slm.engine step 583: admitted 2, 8 running, 0 waiting
+2026-12-24 07:12:09,364 slm.api chatcmpl-047510c94df84fc0b8caf8f82e21cca3 done finish=length prompt_tokens=1603 completion_tokens=32 queued_ms=155 ttft_ms=3082 total_ms=9349
+INFO:     127.0.0.1:54955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:09,515 slm.engine step 587: admitted 1, 8 running, 0 waiting
+2026-12-24 07:12:13,629 slm.api chatcmpl-0f6134cf7ae04fbf8bffd6bda8475f07 done finish=length prompt_tokens=530 completion_tokens=128 queued_ms=124 ttft_ms=1221 total_ms=30797
+INFO:     127.0.0.1:54957 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:13,782 slm.engine step 617: admitted 1, 8 running, 0 waiting
+2026-12-24 07:12:25,060 slm.api chatcmpl-8574313b11af470f9c14401ce4d3d817 done finish=length prompt_tokens=63 completion_tokens=128 queued_ms=173 ttft_ms=318 total_ms=29607
+INFO:     127.0.0.1:54950 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:25,212 slm.engine step 679: admitted 1, 8 running, 0 waiting
+2026-12-24 07:12:29,732 slm.api chatcmpl-778ff3e5fd8c4c90ac78111d494f5a5e done finish=length prompt_tokens=64 completion_tokens=256 queued_ms=142 ttft_ms=285 total_ms=53425
+INFO:     127.0.0.1:54952 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:29,883 slm.engine step 712: admitted 1, 8 running, 0 waiting
+2026-12-24 07:12:34,401 slm.api chatcmpl-14b45e8a2d7642c18f4837e5a88c6544 done finish=length prompt_tokens=64 completion_tokens=32 queued_ms=150 ttft_ms=271 total_ms=4668
+2026-12-24 07:12:34,402 slm.api chatcmpl-8caedc0fbaf74db4b3a3528561dad8ea done finish=length prompt_tokens=1602 completion_tokens=256 queued_ms=123 ttft_ms=4144 total_ms=51569
+INFO:     127.0.0.1:54952 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54951 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:34,523 slm.api chatcmpl-cbd74d6bc28642eaaab3d21a1149d6f1 done finish=length prompt_tokens=1588 completion_tokens=128 queued_ms=152 ttft_ms=3022 total_ms=20892
+INFO:     127.0.0.1:54957 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:34,526 slm.engine step 745: admitted 3, 8 running, 0 waiting
+2026-12-24 07:12:43,929 slm.api chatcmpl-a45890848234499d8cfcc6255d07a1d2 done finish=length prompt_tokens=1606 completion_tokens=256 queued_ms=173 ttft_ms=4193 total_ms=48475
+INFO:     127.0.0.1:54954 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:44,075 slm.api chatcmpl-81eb928666d44384be8dbc17ced1cd1f done finish=length prompt_tokens=62 completion_tokens=128 queued_ms=150 ttft_ms=273 total_ms=19012
+INFO:     127.0.0.1:54950 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:44,078 slm.engine step 807: admitted 1, 7 running, 0 waiting
+2026-12-24 07:12:45,145 slm.engine step 808: admitted 1, 8 running, 0 waiting
+2026-12-24 07:12:50,258 slm.api chatcmpl-6e8d98b83579482a8392167544dc7d4e done finish=length prompt_tokens=538 completion_tokens=32 queued_ms=147 ttft_ms=1121 total_ms=6327
+2026-12-24 07:12:50,258 slm.api chatcmpl-14640bb77a01482789acd054aa768cc3 done finish=length prompt_tokens=541 completion_tokens=256 queued_ms=123 ttft_ms=1086 total_ms=43303
+2026-12-24 07:12:50,258 slm.api chatcmpl-74b19bf664f642ab8ad7b9a3f43d4123 done finish=length prompt_tokens=537 completion_tokens=256 queued_ms=123 ttft_ms=2036 total_ms=43302
+INFO:     127.0.0.1:54954 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 07:12:50,401 slm.engine step 840: admitted 1, 6 running, 0 waiting
+2026-12-24 07:12:53,607 slm.api chatcmpl-204e6349f08a4a43a4e7c09c914ebeaf done finish=length prompt_tokens=65 completion_tokens=256 queued_ms=150 ttft_ms=325 total_ms=44241
+2026-12-24 07:12:56,336 slm.api chatcmpl-adbf9564a0f54ec9ac1fe21dbe3d311f done finish=length prompt_tokens=1603 completion_tokens=32 queued_ms=142 ttft_ms=3067 total_ms=6076
+2026-12-24 07:12:56,428 slm.api chatcmpl-049257cf12a74dd08d54df3c7abce017 done finish=length prompt_tokens=64 completion_tokens=128 queued_ms=123 ttft_ms=266 total_ms=22025
+2026-12-24 07:12:56,429 slm.api chatcmpl-a4659a8a8ff04153a1093d1bf51f8db7 done finish=length prompt_tokens=535 completion_tokens=128 queued_ms=123 ttft_ms=1216 total_ms=22025
+2026-12-24 07:12:58,405 slm.api chatcmpl-eaa3dfa1c62846b4b449168d42be4cb2 done finish=length prompt_tokens=535 completion_tokens=128 queued_ms=1070 ttft_ms=2031 total_ms=14329
+2026-12-24 07:12:59,757 slm.api chatcmpl-03f58f30359c4fe8972bd567f26a3fdb done finish=length prompt_tokens=63 completion_tokens=256 queued_ms=2 ttft_ms=1216 total_ms=25233
+2026-12-24 07:12:59,757 slm.engine idle after 48 requests: longest pause between two tokens of a request 11713 ms
+INFO:     127.0.0.1:54950 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54950 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+2026-12-24 07:13:00,179 slm.engine decode steps of 1 sequences: 68, mean 21.2 ms
+2026-12-24 07:13:00,180 slm.engine decode steps of 2 sequences: 93, mean 31.6 ms
+2026-12-24 07:13:00,180 slm.engine decode steps of 3 sequences: 2, mean 81.9 ms
+2026-12-24 07:13:00,180 slm.engine decode steps of 4 sequences: 1, mean 91.9 ms
+2026-12-24 07:13:00,180 slm.engine decode steps of 5 sequences: 41, mean 99.8 ms
+2026-12-24 07:13:00,180 slm.engine decode steps of 6 sequences: 9, mean 106.5 ms
+2026-12-24 07:13:00,180 slm.engine decode steps of 7 sequences: 21, mean 137.2 ms
+2026-12-24 07:13:00,180 slm.engine decode steps of 8 sequences: 762, mean 137.5 ms
+2026-12-24 07:13:00,180 slm.engine prefill: 37775 prompt tokens in 68.7 s
+INFO:     Application shutdown complete.
+INFO:     Finished server process [34080]
