@@ -258,12 +258,55 @@ class MockEngine(EngineBase):
 
 SCHEDULERS = ("sequential", "static", "continuous")
 
+# The most seq ids a llama.cpp context takes (LLAMA_MAX_SEQ). BatchedLlama.load() asks the library itself.
+MAX_SEQ_IDS = 256
 
-def build_engine(config: Config) -> "EngineBase | BatchedEngine":
+
+def check_config(config: Config) -> None:
+    """ValueError for settings that cannot work, alone or together.
+    build_engine() calls it, so the server refuses to start with them."""
     if config.engine not in ("llama", "mock"):
         raise ValueError(f"unknown engine {config.engine!r} (expected 'llama' or 'mock')")
     if config.scheduler not in SCHEDULERS:
         raise ValueError(f"unknown scheduler {config.scheduler!r} (expected one of {SCHEDULERS})")
+    sequential = config.scheduler == "sequential"
+    if config.prefix_cache:
+        if config.scheduler != "continuous":
+            raise ValueError(
+                f"SLM_PREFIX_CACHE needs SLM_SCHEDULER=continuous, not {config.scheduler!r}: "
+                "only continuous batching has the prefix cache"
+            )
+        if config.prefix_cache_entries < 1:
+            raise ValueError(
+                f"SLM_PREFIX_CACHE_ENTRIES must be >= 1 with SLM_PREFIX_CACHE on, got {config.prefix_cache_entries}: "
+                "the cache needs a seq id for each prefix it retains"
+            )
+        seq_ids = config.max_seqs + config.prefix_cache_entries + 1  # one is kept free: see BatchedEngine
+        if seq_ids > MAX_SEQ_IDS:
+            raise ValueError(
+                f"SLM_MAX_SEQS={config.max_seqs} and SLM_PREFIX_CACHE_ENTRIES={config.prefix_cache_entries} need "
+                f"{seq_ids} seq ids, but llama.cpp has {MAX_SEQ_IDS}"
+            )
+    if config.kv_budget_mb is not None:
+        if sequential:
+            raise ValueError("SLM_KV_BUDGET_MB needs SLM_SCHEDULER=static or continuous: the sequential engine has no KV budget")
+        if config.kv_budget_mb <= 0:
+            raise ValueError(f"SLM_KV_BUDGET_MB must be > 0, got {config.kv_budget_mb}")
+    if config.max_waiting < 0:
+        raise ValueError(f"SLM_MAX_WAITING must be >= 0, got {config.max_waiting}")
+    if config.max_waiting:
+        if sequential:
+            raise ValueError("SLM_MAX_WAITING needs SLM_SCHEDULER=static or continuous: the sequential engine has no bounded queue")
+        if config.max_waiting < config.max_seqs:
+            # Requests that arrive between two steps all wait for the next one, free slots or not.
+            raise ValueError(
+                f"SLM_MAX_WAITING={config.max_waiting} is less than SLM_MAX_SEQS={config.max_seqs}: "
+                "an idle server would refuse part of a burst it has slots for"
+            )
+
+
+def build_engine(config: Config) -> "EngineBase | BatchedEngine":
+    check_config(config)
     if config.scheduler == "sequential":
         if config.engine == "llama":
             return LlamaEngine(config)

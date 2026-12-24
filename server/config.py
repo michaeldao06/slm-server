@@ -23,6 +23,19 @@ class Config:
     # instead of holding a stream of n_ctx cells each. A request's limit stays n_ctx. A step that carries a
     # prefill chunk is then one pass over the model instead of two. Off by default: see NOTES.md, Phase 6.
     kv_unified: bool = False
+    # "continuous" only: a request whose prompt begins like an earlier one starts from that one's KV cells
+    # instead of decoding them again (server/prefix_cache.py). Off by default.
+    prefix_cache: bool = False
+    # With prefix_cache: seq ids beyond max_seqs for the prefixes the cache retains, each with room for
+    # n_ctx tokens. Without the shared buffer the context has one stream more than max_seqs plus these,
+    # kept free so that streams can be reordered (NOTES.md, 2026-12-24).
+    prefix_cache_entries: int = 4
+    # "static" and "continuous": the most KV cache the admitted requests and the prefix cache may hold
+    # between them, in MiB. A request is admitted only if its worst case fits. None = what the context has.
+    kv_budget_mb: float | None = None
+    # "static" and "continuous": the most requests that may wait for a slot. One more is refused with a
+    # 503. 0 = no bound.
+    max_waiting: int = 0
     verbose: bool = False  # llama.cpp load/perf logs on stderr
     host: str = "127.0.0.1"
     port: int = 8000
@@ -42,6 +55,8 @@ class Config:
                 continue
             if f.type is bool:
                 overrides[f.name] = raw.lower() in ("1", "true", "yes", "on")
+            elif f.type == (float | None):
+                overrides[f.name] = float(raw) if raw.strip() else None
             else:
                 overrides[f.name] = f.type(raw)
         return cls(**overrides)
