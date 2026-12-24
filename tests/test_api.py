@@ -583,9 +583,8 @@ TOOL = {"type": "function", "function": {"name": "lookup", "parameters": {"type"
 @pytest.mark.parametrize(
     "extra, param",
     [
-        ({"tools": [TOOL]}, "tools"),
-        ({"response_format": {"type": "json_object"}}, "response_format"),
-        ({"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {}}}}, "response_format"),
+        ({"functions": [TOOL["function"]]}, "functions"),
+        ({"function_call": "auto"}, "function_call"),
         ({"logit_bias": {"50256": -100}}, "logit_bias"),
         ({"frequency_penalty": 0.5}, "frequency_penalty"),
         ({"frequency_penalty": -0.5}, "frequency_penalty"),

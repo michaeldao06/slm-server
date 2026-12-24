@@ -35,8 +35,10 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 
 from .config import Config
+from .constraints import Constraint, Vocab
 from .kv import KVBudget, kv_bytes_per_token
 from .prefix_cache import BlockHasher, PrefixCache
+from .prompt import chat_tokens
 from .scheduler import QueueFull, Scheduler, Seq, StepResult
 
 log = logging.getLogger("slm.engine")
@@ -52,6 +54,7 @@ class GenParams:
     top_p: float = 1.0
     stop: tuple[str, ...] = ()
     seed: int | None = None
+    constraint: Constraint | None = None  # what the reply may look like; None = anything
 
 
 @dataclass(frozen=True)
@@ -166,6 +169,8 @@ class LlamaEngine(EngineBase):
         self.model_id = config.model_id
         self.n_ctx = config.n_ctx
         self._llm = None
+        self._constraint: Constraint | None = None  # of the request being generated
+        self._constraints: Vocab | None = None  # set up by the first request that has a constraint
 
     def load(self) -> None:
         import llama_cpp
@@ -198,13 +203,29 @@ class LlamaEngine(EngineBase):
         self.n_ctx = llm.n_ctx()
         self._llm = llm
 
+        self._vocab = vocab
+        # Llama.generate() has no parameter for a constraint, but it asks this method for the request's samplers.
+        self._init_sampler = llm._init_sampler
+        llm._init_sampler = self._constrained_sampler
+
+    def _constrained_sampler(self, **settings):
+        """The samplers llama-cpp-python would use, behind the request's constraint if it has one."""
+        theirs = self._init_sampler(**settings)
+        if self._constraint is None:
+            return theirs
+        import llama_cpp
+
+        self._constraints = self._constraints or Vocab(llama_cpp, self._vocab)
+        chain = type(theirs)()
+        llama_cpp.llama_sampler_chain_add(chain.sampler, self._constraints.sampler(self._constraint))
+        while llama_cpp.llama_sampler_chain_n(theirs.sampler):
+            llama_cpp.llama_sampler_chain_add(chain.sampler, llama_cpp.llama_sampler_chain_remove(theirs.sampler, 0))
+        return chain
+
     def _tokenize(self, messages: list[Message]) -> list[int]:
-        formatted = self._format(messages=messages)
-        return self._llm.tokenize(
-            formatted.prompt.encode("utf-8"),
-            add_bos=not formatted.added_special,
-            special=True,
-        )
+        import llama_cpp
+
+        return chat_tokens(llama_cpp, self._vocab, self._format, messages)
 
     def count_tokens(self, messages: list[Message]) -> int:
         return len(self._tokenize(messages))
@@ -216,6 +237,7 @@ class LlamaEngine(EngineBase):
     def _pieces(self, prompt: list[int], params: GenParams) -> Iterator[str]:
         llm = self._llm
         llm.set_seed(self._random_seed if params.seed is None else params.seed)
+        self._constraint = params.constraint
         # A token can end mid-way through a multi-byte character; the decoder
         # holds the partial bytes until the next token completes them.
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -612,15 +634,7 @@ class BatchedLlama:
 
     def tokenize(self, messages: list[Message]) -> list[int]:
         """The chat template applied to the messages, as token ids."""
-        formatted = self._format(messages=messages)
-        text = formatted.prompt.encode("utf-8")
-        tokens = (self._lib.llama_token * (len(text) + 2))()
-        n = self._lib.llama_tokenize(
-            self._vocab, text, len(text), tokens, len(tokens), not formatted.added_special, True
-        )
-        if n < 0:
-            raise RuntimeError(f"llama_tokenize failed ({n})")
-        return tokens[:n]
+        return chat_tokens(self._lib, self._vocab, self._format, messages)
 
     def piece(self, token: int, special: bool = False) -> bytes:
         return _token_piece(self._lib, self._vocab, token, special)
@@ -692,13 +706,23 @@ class BatchedLlama:
             if src in per_seq:
                 per_seq[dst] = per_seq.pop(src)
 
-    def set_sampler(self, seq: int, temperature: float, top_p: float, seed: int | None) -> None:
+    _constraints: Vocab | None = None  # set up by the first set_sampler() with a constraint
+
+    def set_sampler(
+        self, seq: int, temperature: float, top_p: float, seed: int | None, constraint: Constraint | None = None
+    ) -> None:
         """How sample() chooses this sequence's tokens until clear(). No seed means a random one."""
         self._check_seq(seq)
         lib = self._lib
         if seq in self._samplers:
             lib.llama_sampler_free(self._samplers.pop(seq))
+        first = None
+        if constraint is not None:
+            self._constraints = self._constraints or Vocab(lib, self._vocab)
+            first = self._constraints.sampler(constraint)
         chain = lib.llama_sampler_chain_init(lib.llama_sampler_chain_default_params())
+        if first is not None:
+            lib.llama_sampler_chain_add(chain, first)
         if temperature == 0:
             lib.llama_sampler_chain_add(chain, lib.llama_sampler_init_greedy())
         else:
@@ -809,7 +833,9 @@ class MockBatched:
         that prompts that begin alike have the same first tokens, as the prefix cache needs."""
         return [zlib.crc32(word.encode()) for m in messages for word in (m["role"], *m["content"].split())]
 
-    def set_sampler(self, seq: int, temperature: float, top_p: float, seed: int | None) -> None:
+    def set_sampler(
+        self, seq: int, temperature: float, top_p: float, seed: int | None, constraint: Constraint | None = None
+    ) -> None:
         pass
 
     def decode(self, feed: Mapping[int, Sequence[int]]) -> dict:
@@ -1340,7 +1366,13 @@ class BatchedEngine:
         whole = set()  # admitted with their prompt decoded on the spot: they have their token for this step
         for generation, _ in result.admitted:
             params = generation.params
-            self._llm.set_sampler(generation.seq_id, params.temperature, params.top_p, params.seed)
+            constraint = () if params.constraint is None else (params.constraint,)
+            try:
+                self._llm.set_sampler(generation.seq_id, params.temperature, params.top_p, params.seed, *constraint)
+            except Exception as exc:  # a grammar llama.cpp refuses costs its own request, not the others
+                log.exception("no sampler for seq id %d", generation.seq_id)
+                self._drop(generation, exc)
+                continue
             if not self._prefill_chunk:
                 self._prefill(generation)
                 whole.add(generation)
