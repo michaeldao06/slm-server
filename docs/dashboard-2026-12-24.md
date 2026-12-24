@@ -5,7 +5,7 @@ loaded and the real engine was never run under `demo.sh`. `server/engine.py`,
 `config.py`, `schemas.py` and `bench/` are unchanged. Nothing was pushed or
 merged.
 
-Full suite: 583 passed, 44 skipped (every skip is a missing model file).
+Full suite: 584 passed, 44 skipped (every skip is a missing model file).
 
 ## What there is
 
@@ -16,6 +16,7 @@ Full suite: 583 passed, 44 skipped (every skip is a missing model file).
 | eaff611 | `demo.sh`. |
 | ae4b4df | Page fixes from looking at it in a browser. |
 | f423af8 | Tests: `test_metrics.py`, `test_dashboard.py`, `test_demo.py`. |
+| 7e32001 | A first chart on the page, "Wait for the first word", added after the rest was reviewed. |
 
 ```bash
 SLM_ENGINE=mock ./demo.sh       # continuous; s switches, q or Ctrl-C stops
@@ -31,15 +32,26 @@ The mock makes the modes look far more different than they are. On it, writing
 speed goes from about 40 to 280 tokens a second, because a mock step costs the
 same for 1 request or 8. Phase 5 measured 31.5 against 36.7 tok/s with 8 clients
 on Phi-4-mini. On the real model expect the speed chart to move little. The
-difference will be in the Requests chart (1 being answered against 8) and in the
-answer times the terminal prints.
+difference will be in the first chart, Wait for the first word, and in the
+Requests chart (1 being answered against 8).
 
-The page does not show time to first word, where Phase 5 found the big gain
-(median 31.7 s to 1.7 s). It was not in the list for this phase. `ttft_ms_last`
-is already in `/metrics`, so it would be one more chart if you want it.
+On the mock the first chart read about 11 s one at a time and 0.5 to 0.8 s with
+several at once; the server log's `ttft_ms` agrees (10.6 to 12.1 s, and a median
+of 0.55 s). Phase 5 on Phi-4-mini, on its own scenario, measured medians of 31.7
+and 1.7 s with 8 clients, and 63.6 and 3.1 s with 16. The demo runs 12.
+
+Expect to give each mode about a minute on the real model. One at a time, the
+wait climbs until the line is full. Several at once starts high, because every
+request arrives together: in Phase 5 the last first word of that burst took
+12.7 s with 8 clients and 26.5 s with 16.
 
 ## Choices worth checking
 
+- **The first chart** is `ttft_ms_last`: the wait of the request that most
+  recently started answering, read once a second. It is one request, not an
+  average, so a spike is one slow request. When nothing is running it keeps the
+  last value, and the card says so. A median over recent requests would be
+  steadier and would need a new `/metrics` key.
 - **Running and waiting on the page** come from `requests_active` and
   `queue_depth`, which every mode has, not from `engine.stats()`. The sequential
   engine has no `stats()`, and those two numbers are the comparison.
@@ -68,15 +80,17 @@ is already in `/metrics`, so it would be one more chart if you want it.
   changelog paragraph:
 
   > **Phase 7 — dashboard.** `GET /dashboard` is one static page that polls
-  > `/metrics` once a second and charts writing speed, requests being answered
-  > and waiting, KV memory in use and the prefix cache's hit rate over the last
-  > 3 minutes. `./demo.sh` starts the server, opens the page and runs a load
+  > `/metrics` once a second and charts the wait for the first word, writing
+  > speed, requests being answered and waiting, KV memory in use and the prefix
+  > cache's hit rate over the last 3 minutes. `./demo.sh` starts the server, opens the page and runs a load
   > against it; `s` switches between sequential and continuous batching.
 
 ## How it was checked
 
 - In a browser at 720 and 360 px wide, light and dark: live data, server gone
   and back, mode switch, hover and arrow-key readout.
+- The first chart, at 1000 and 360 px: a mode switch, hover, and the card with
+  no request yet and with none running.
 - `demo.sh` in a pseudo-terminal: `s`, `q`, Ctrl-C (also during startup and
   mid-switch), SIGTERM, SIGHUP, its server stopping under it, and a taken port.
   After each, its server and load were gone.
