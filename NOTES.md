@@ -1103,3 +1103,79 @@ State at the end: see the last commit on `kv-unified`; nothing pushed or merged;
 ## 2026-12-21 — Decision: chunked prefill is closed
 
 Gate failed (Michael, 2026-12-21), as set before measuring, and it is not replaced. No further work on chunked prefill: the best configuration measured gains 1.2% throughput with 8 clients and loses 4.0% with 16. The code stays, `SLM_PREFILL_CHUNK` and `SLM_KV_UNIFIED` stay off by default. What chunking does deliver, a longest pause of 1.2 to 1.4 s instead of 12.7 to 26.5 s, is there for whoever turns it on. Phase 6 goes on with the prefix cache.
+
+## 2026-12-24 — Phase 6: the prefix cache, the KV budget and the bounded queue in the continuous engine
+
+Branch `prefix-cache`, unattended. The bookkeeping (`server/kv.py`, `server/prefix_cache.py`, `server/scheduler.py`) existed and was tested as pure logic; this is the engine's side of it. The design, the llama.cpp checks and the engine as built are in `docs/phase6-design.md` ("To verify on llama.cpp", "As built: the engine's side"). Nothing was timed: no benchmark ran, and whether the cache makes anything faster is not claimed here.
+
+**Step 1, the assumptions.** Items 1, 3, 4 and 6 of the design's list, on the tiny model with `n_gpu_layers=0`: all true, the design stands. The useful by-product is a yardstick. On that model a logits row moves by 0.23 to 0.39 whenever the batch shape or the cell layout changes with nothing shared, another continuation is 9.4 away, and with the same calls and layout rows are equal to the last bit. My first version of the probe compared shared cells with a prompt decoded whole and "failed" at 0.25; every check was then rewritten against a control that makes the same `llama_decode()` calls without the operation, and every one is exact. Item 6: `llama_max_parallel_sequences()` is 256. Since step 1 allowed it, `SLM_KV_UNIFIED` is supported with the cache and not refused.
+
+**What was built** (steps 2 to 5):
+
+- Settings `SLM_PREFIX_CACHE` (off), `SLM_PREFIX_CACHE_ENTRIES` (4), `SLM_KV_BUDGET_MB` (none), `SLM_MAX_WAITING` (0 = unbounded), and `check_config()`, which `build_engine()` calls first.
+- `BatchedLlama.share()` and `trim()`, `kv_bytes_per_token`; `BatchedEngine` applies the scheduler's cache operations to the context before each step's decode, in both KV layouts.
+- `QueueFull` is HTTP 503 with `Retry-After: 1`, type `server_error`, code `server_overloaded`. `usage.prompt_tokens_details.cached_tokens` is reported when the engine has a cache.
+- `BatchedEngine.stats()`: `{"running", "max_seqs", "waiting", "rejected", "kv"}`, read on the event loop from counters the loop owns and a copy of `KVBudget.stats()` the engine thread leaves after every step.
+
+**Calls made without asking:**
+
+1. **One seq id is always free.** The context gets `max_seqs + SLM_PREFIX_CACHE_ENTRIES + 1` seq ids and the cache is told one fewer. Running requests must hold ids 0..n-1 at every decode and kept requests stay where they are, so entries have to be moved out of the way, and with streams a move needs an empty stream to copy into. With streams that is one more stream of `SLM_N_CTX` cells than the setting's name suggests: 4 slots and 4 entries at 4096 are 9 streams, 4.5 GiB on Phi-4-mini. With the shared buffer the spare id costs nothing and the buffer is `n_ctx x (max_seqs + entries)` cells. `SLM_PREFIX_CACHE_ENTRIES` is still exactly "extra seq ids for retained prefixes"; an idle slot's id can hold an entry as well, so an idle server can keep `max_seqs + entries` prefixes.
+2. **The queue bound is enforced in `engine.start()`, on the event loop**, not by the scheduler on the engine thread, so that a streamed request is refused with a 503 before any of its response is sent. For that `engine.start()` moved from the response generator into the request handler in `server/api.py`. That is slightly more than "the QueueFull handling" I was given in that file, and the smallest change that gives a streamed request a status code. The scheduler's own bound is set to the same number as a backstop and cannot be reached.
+3. **`SLM_MAX_WAITING` below `SLM_MAX_SEQS` is refused at startup** (0 stays unbounded). Requests that arrive between two engine steps all count as waiting until the next step admits them, so a smaller bound would make an idle server refuse part of a burst it has slots for.
+4. Refused as well: the cache with any scheduler but `continuous`; fewer than 1 entry with the cache on; more than 256 seq ids; a budget or a queue bound with the sequential engine; a budget <= 0. Static batching takes the budget and the queue bound and not the cache.
+5. A budget smaller than one request's `SLM_N_CTX` lowers the request limit to the budget: such a request gets the usual 400 (`context_length_exceeded`) and does not wait for room that cannot come.
+6. `usage.prompt_tokens_details` is absent, not zero, when the cache is off, so that responses without the cache are byte for byte what they were. For that `usage_of()` in `server/api.py` got two lines; the `Usage` class leaves the key out when it is None.
+7. `Retry-After` is the constant 1 second. The server has no estimate of when a slot frees that is better than that.
+8. The block size is 32 tokens, a constructor argument and not a setting. `server/kv.py` still reads `SLM_KV_BUDGET_MB` itself when no budget is passed; the engine always passes one or relies on that, and I left it.
+9. The request object is still the cache's id for a sequence (the design calls a small id better). The cache keeps at most `max_seqs + entries` finished requests alive that way; their prompts are the only thing of size.
+10. The mock model's tokens now depend on the words (a CRC of each), with the same counts as before, so that the mock engine has prefixes to hit. Its replies are unchanged.
+11. README.md and PLAN.md are not on my list of files and other agents are editing them; I did not touch them. The settings are described here and in the design doc.
+12. For the tests the worktree needs the models: `models` here is a symlink to `../slm-server/models`, listed in the main repository's `.git/info/exclude` as Michael asked, and not committed.
+
+**Bugs the tests found in my own wiring**, each before it was committed:
+
+- Closing up the running ids, a request was taken out of the table before the id it was going to was emptied, so an entry in its way could be moved to the id the request still held. Found by the seq-id eviction test.
+- A request cancelled while a joiner's prompt is decoded never gets the token the step had planned for it. If that token completed a block, the cache counted a block that was one cell short, and the entry was kept. Now reported as lost. Found by thinking about what `lost` has to cover, then pinned by a test.
+- A first version gave newcomers the lowest free id, which left a gap among the running ids in the admission step's decode. Rewritten so that the requests that go on are closed up first.
+
+**Tests** (step 6), `tests/test_prefix_engine.py`, 81 tests, about a minute of the suite's two:
+
+- A toy model whose next token is a hash of every cell its sequence holds; `share`, `trim` and `move` assert that the cells exist and the target is empty; every decode asserts consecutive ids from 0 and one free id. Hand-stepped: a hit from an entry, a hit from a running request, the next turn of a conversation taking the entry's place, misses, two requests with one prompt in one step, eviction for a seq id, eviction for the budget, waiting for the budget, a client gone during a cached prefill (whole and chunked, and before any decode), a refused batch (the request's cells, an entry it had taken over, a whole step), a step that fails half-way, a full queue, `stats()`.
+- Seeded random workloads: 60 seeds x 150 steps for each of streams/unified x whole/chunked prefill, with shared system prompts, continued conversations, repeats, cancellations, refused batches, failing steps, small budgets and a bounded queue. Every reply equals the request's reply alone, and after every step the engine's table, the cache's books and the context agree. Per configuration about 900 to 1,800 hits, 350 refused batches, 130 to 170 failed steps, 1,300 cancellations.
+- Mutants: 27 hand-written wrong versions of the wiring (a `lost` not reported, a trim skipped, the source looked up before it moved, the free id given to the cache, keys from the wrong token, and so on), run against the file in a scratch copy. All 27 are caught.
+- Through the API on the mock: the 503 with `Retry-After` for streamed and unstreamed requests, `cached_tokens` in usage and its absence without the cache, the budget as a 400, a disconnect during a cached prefill, `stats()` read while the engine thread runs.
+- On the tiny model on the CPU: `share` and `trim` against matched controls in both layouts (largest difference under 0.01, in fact 0), a cell with two seq ids counted once, and the on-vs-off check below.
+
+The full suite before the work: 613 passed. After step 6: 694 passed.
+
+**Cache on against cache off** (step 7), `bench/prefix_cache_check.py`. Conversations of two user turns, some behind a shared system prompt, each giving three requests (first turn, second turn, the second turn again). The reference is every request alone on a server without the cache. A server with the cache gets them one at a time and then staggered, and every logits row is compared with the reference's; a request is suspect if it forks anywhere but at a near-tie or drifts by 1.0. A third server has block keys that ignore the tokens, which hands requests the cells of other prompts, and the check fails unless it flags that.
+
+On the tiny model (CPU, 2 slots, 2 entries, 5 conversations, prompts of 21 to 358 tokens, 24 new tokens):
+
+| layout | pass | from the cache | identical | forked | largest shift | margins at the forks | suspect |
+|---|---|---|---|---|---|---|---|
+| streams | alone | 10 of 15 | 14 | 1 | 0.48 | 0.14 | 0 |
+| streams | together | 12 of 15 | 14 | 1 | 0.62 | 0.14 | 0 |
+| unified | alone | 10 of 15 | 12 | 3 | 0.59 | 0.11 to 0.14 | 0 |
+| unified | together | 12 of 15 | 12 | 3 | 0.74 | 0.09 to 0.14 | 0 |
+
+The reference's top logit leads its runner-up by 4.65 at the median and the wrong request's reference is 16.5 away at the median, so shifts of 0.5 to 0.7 are the yardstick's drift and every fork picked the reference's runner-up. The control: 10 of 15 requests suspect with streams, 12 of 15 with the shared buffer.
+
+On Phi-4-mini (Metal, `python -m bench.prefix_cache_check --max-seqs 4 --entries 2 --n-ctx 2048`, and the same with `--kv-unified`; 4 slots, 2 entries, 7 seq ids; 8 conversations, 3 behind each system prompt of 300 and 700 words and 2 without one; prompts of 16 to 893 tokens, up to 120 new tokens; 16 reference runs, 948 logits rows; 24 requests per pass):
+
+| layout | pass | from the cache | prompt tokens not decoded | share/move/trim | identical | forked | shift: median | p99 | max | suspect |
+|---|---|---|---|---|---|---|---|---|---|---|
+| streams | alone | 16 of 24 | 8,448 of 11,407 | 10/27/30 | 24 | 0 | 0.0000 | 0.0150 | 0.0341 | 0 |
+| streams | together | 18 of 24 | 9,312 of 11,407 | 13/46/28 | 21 | 3 | 0.0286 | 0.1383 | 0.2629 | 0 |
+| unified | alone | 16 of 24 | 8,448 of 11,407 | 10/27/30 | 23 | 1 | 0.0048 | 0.0380 | 0.1245 | 0 |
+| unified | together | 18 of 24 | 9,312 of 11,407 | 13/46/27 | 21 | 3 | 0.0303 | 0.1293 | 0.2348 | 0 |
+
+For scale, from the reference itself: the top logit leads its runner-up by 1.88 at the median and by under 0.035 in 1% of the steps; a request measured against the reference of the request before it is 24.5 away at the median and never under 3.66. The largest shift with the cache is 0.26, the same size as Phase 5's batched-against-solo drift on this model (0.27).
+
+Every fork is at one of two steps of the reference, where the top two logits are 0.0024 and 0.0031 apart, and every one picked the reference's runner-up: token 13 of the second turn about the capital of France ("capital, just like how y" against "most famous city in Fran") and token 29 of a second turn about coffee. Two of the three forks in each together pass are requests that got nothing from the cache (0 cached tokens): they forked beside other requests, as in Phase 5. The streams alone pass, where the only difference from the reference is the cache, has no fork at all and a median shift of 0.0000: a stream copy changes nothing, and only a prompt split at the hit moves a row.
+
+The control, on both: with block keys that ignore the tokens, 20 of 24 requests are suspect, 18 fork, and the largest shift before a fork is 15.8. So the check sees a request that starts from another prompt's cells, and saw none.
+
+What this does not show: anything about time (nothing was timed), prompts beyond 893 tokens, more than 4 slots or 2 entries (the brief's memory limit for this run), a prefill chunk on Phi-4-mini (the tiny model ran with `--chunk 64` and a 160 MiB budget: 0 suspect, forks at margins of 0.09 to 0.22), or sampling at a temperature.
+
+**The GPU lock.** Phi-4-mini was loaded twice, once per layout, each time under `/tmp/slm-gpu.lock`. The first time my command line saved the exit code in a shell variable named `status`, which zsh does not allow, so the line stopped before its `rmdir` and the lock outlived the check by about two minutes (02:18:30 to 02:21). I confirmed it was mine (created in the same second as the check's output file, no Python process running) and removed it. Nobody was waiting as far as I can tell. The second run released it itself.
