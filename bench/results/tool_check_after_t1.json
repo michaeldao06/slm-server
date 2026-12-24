@@ -1,0 +1,1604 @@
+{
+ "settings": {
+  "model": "phi-4-mini-q4km",
+  "temperature": 1.0,
+  "runs": 3,
+  "note": "final version, sequential scheduler"
+ },
+ "records": [
+  {
+   "case": "weather",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Lisbon",
+      "unit": "celsius"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "weather-unit",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Chicago",
+      "unit": "fahrenheit"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "umbrella",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Seattle",
+      "unit": "celsius"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "email",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "send_email",
+     {
+      "to": "dana@example.com",
+      "subject": "Lunch",
+      "body": "Hey Dana, just a heads up that I'm running ten minutes late for lunch."
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "event",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": false,
+   "calls": [
+    [
+     "create_event",
+     {
+      "title": "Dentist appointment",
+      "date": "2027-01-14",
+      "start_time": "15:30",
+      "duration_minutes": 60,
+      "attendees": []
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "event-attendees",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "create_event",
+     {
+      "title": "Budget review",
+      "date": "2027-02-03",
+      "start_time": "09:00",
+      "duration_minutes": 45,
+      "attendees": [
+       "amy@example.com",
+       "raj@example.com"
+      ]
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "currency",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "convert_currency",
+     {
+      "amount": 250,
+      "from_currency": "USD",
+      "to_currency": "JPY"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "currency-decimal",
+   "kind": "one",
+   "seed": 1,
+   "tool": false,
+   "arguments": false,
+   "calls": [],
+   "content": "To convert the currency from euros to British pounds, I will use the \"convert_currency\" tool. Here is the function call:\n\n```python\nconvert_currency(amount=89.50, from_currency=\"EUR\", to_currency=\"GBP\")\n```\n\nPlease wait while I perform the conversion.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "stock",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_stock_price",
+     {
+      "ticker": "AAPL"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "news",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "search_web",
+     {
+      "query": "who won Boston vs Montreal hockey game last night"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "timer",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_timer",
+     {
+      "seconds": 720
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "timer-label",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_timer",
+     {
+      "seconds": 90,
+      "label": "eggs"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "light-off",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "living_room",
+      "on": false
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "light-dim",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "bedroom",
+      "on": true,
+      "brightness": 20
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "flight-direct",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "find_flights",
+     {
+      "origin": "SFO",
+      "destination": "JFK",
+      "date": "2027-03-05",
+      "max_stops": 0
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "ticket",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "create_ticket",
+     {
+      "title": "The login page crashes on Safari",
+      "priority": "high",
+      "labels": [
+       "frontend"
+      ]
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "contact-nested",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": false,
+   "calls": [
+    [
+     "add_contact",
+     {
+      "name": "Maria Lopez",
+      "address": {
+       "street": "12 Elm Street",
+       "city": "Austin",
+       "zip": "78701"
+      },
+      "phone": ""
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "no-arguments",
+   "kind": "one",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_current_time",
+     {}
+    ]
+   ],
+   "content": "I can help with that. Let me check the current date and time for you. Please wait a moment. \n\n",
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "two-cities",
+   "kind": "several",
+   "seed": 1,
+   "tool": false,
+   "arguments": false,
+   "calls": [],
+   "content": "I'm sorry, but I currently don't have the capability to directly compare weather data between two cities. I can provide the current weather for either Oslo or Madrid separately. Would you like me to do that?",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "three-stocks",
+   "kind": "several",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_stock_price",
+     {
+      "ticker": "MSFT"
+     }
+    ],
+    [
+     "get_stock_price",
+     {
+      "ticker": "NVDA"
+     }
+    ],
+    [
+     "get_stock_price",
+     {
+      "ticker": "TSLA"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "light-and-timer",
+   "kind": "several",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "kitchen",
+      "on": true
+     }
+    ],
+    [
+     "set_timer",
+     {
+      "seconds": 300
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "weather-and-money",
+   "kind": "several",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Zurich",
+      "unit": "celsius"
+     }
+    ],
+    [
+     "convert_currency",
+     {
+      "amount": 500,
+      "from_currency": "EUR",
+      "to_currency": "CHF"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "two-lights",
+   "kind": "several",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "office",
+      "on": false
+     }
+    ],
+    [
+     "set_light",
+     {
+      "room": "kitchen",
+      "on": false
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "fact",
+   "kind": "none",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry, but as an AI, I don't have the capability to perform real-time web searches. My functionality is limited to the tools provided to me. In this case, I don't have a tool to look up information such as the capital of Australia. The capital of Australia is Canberra, but I recommend verifying this information through a reliable source.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "sum",
+   "kind": "none",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "To answer your math question, 17 plus 25 equals 42.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "thanks",
+   "kind": "none",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "You're welcome! Don't hesitate to ask if you have any more questions. Have a great day!",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "write",
+   "kind": "none",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "The leaves turn gold, whispers of autumn chill,\nCrisp air sings tales of harvest thrill.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "translate",
+   "kind": "none",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry for any confusion, but as an AI, I don't have the capability to search the internet for real-time data. My responses are based on pre-existing knowledge up to my last update in 2023. If you need help with something else or need information, feel free to ask!",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "use-result",
+   "kind": "none",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "The current weather in Rome is 11 degrees Celsius with sunny skies.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "explain",
+   "kind": "none",
+   "seed": 1,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "A file system is a method and data structure that an operating system uses to manage files on a disk or partition.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "weather",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Lisbon",
+      "unit": "celsius"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "weather-unit",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Chicago",
+      "unit": "fahrenheit"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "umbrella",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Seattle",
+      "unit": "celsius"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "email",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "send_email",
+     {
+      "to": "dana@example.com",
+      "subject": "Lunch",
+      "body": "I'm running ten minutes late"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "event",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": false,
+   "calls": [
+    [
+     "create_event",
+     {
+      "title": "Dentist Appointment",
+      "date": "2027-01-14",
+      "start_time": "15:30",
+      "duration_minutes": 60,
+      "attendees": []
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "event-attendees",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "create_event",
+     {
+      "title": "Budget review",
+      "date": "2027-02-03",
+      "start_time": "09:00",
+      "duration_minutes": 45,
+      "attendees": [
+       "amy@example.com",
+       "raj@example.com"
+      ]
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "currency",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "convert_currency",
+     {
+      "amount": 250,
+      "from_currency": "USD",
+      "to_currency": "JPY"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "currency-decimal",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "convert_currency",
+     {
+      "amount": 89.5,
+      "from_currency": "EUR",
+      "to_currency": "GBP"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "stock",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_stock_price",
+     {
+      "ticker": "AAPL"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "news",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "search_web",
+     {
+      "query": "who won last night Boston vs Montreal hockey game"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "timer",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_timer",
+     {
+      "seconds": 720
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "timer-label",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_timer",
+     {
+      "seconds": 90,
+      "label": "eggs"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "light-off",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "living_room",
+      "on": false
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "light-dim",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "bedroom",
+      "on": true,
+      "brightness": 20
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "flight-direct",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "find_flights",
+     {
+      "origin": "SFO",
+      "destination": "JFK",
+      "date": "2027-03-05",
+      "max_stops": 0
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "ticket",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "create_ticket",
+     {
+      "title": "The login page crashes on Safari",
+      "priority": "high",
+      "labels": [
+       "frontend"
+      ]
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "contact-nested",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": false,
+   "calls": [
+    [
+     "add_contact",
+     {
+      "name": "Maria Lopez",
+      "address": {
+       "street": "12 Elm Street",
+       "city": "Austin",
+       "zip": "78701"
+      },
+      "phone": ""
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "no-arguments",
+   "kind": "one",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_current_time",
+     {}
+    ]
+   ],
+   "content": "I can get the current date and time for you. One moment, please.\n\n",
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "two-cities",
+   "kind": "several",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Oslo",
+      "unit": "celsius"
+     }
+    ],
+    [
+     "get_weather",
+     {
+      "city": "Madrid",
+      "unit": "celsius"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "three-stocks",
+   "kind": "several",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_stock_price",
+     {
+      "ticker": "MSFT"
+     }
+    ],
+    [
+     "get_stock_price",
+     {
+      "ticker": "NVDA"
+     }
+    ],
+    [
+     "get_stock_price",
+     {
+      "ticker": "TSLA"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "light-and-timer",
+   "kind": "several",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "kitchen",
+      "on": true
+     }
+    ],
+    [
+     "set_timer",
+     {
+      "seconds": 300
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "weather-and-money",
+   "kind": "several",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Zurich",
+      "unit": "celsius"
+     }
+    ],
+    [
+     "convert_currency",
+     {
+      "amount": 500,
+      "from_currency": "EUR",
+      "to_currency": "CHF"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "two-lights",
+   "kind": "several",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "office",
+      "on": false
+     }
+    ],
+    [
+     "set_light",
+     {
+      "room": "kitchen",
+      "on": false
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "fact",
+   "kind": "none",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry, but as an AI, I don't have the capability to directly answer questions that are outside the scope of my functions. My main purpose is to assist with tasks such as finding flights, converting currencies, retrieving weather information, and creating events in a user's calendar. If you have any requests related to these functions or need assistance with a task, feel free to ask!",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "sum",
+   "kind": "none",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry, but as an AI, I don't have the capability to perform mathematical operations directly. You can simply add 17 and 25 together to get the result. The sum is 42.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "thanks",
+   "kind": "none",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "You're welcome! If you have any more questions in the future, don't hesitate to ask. Have a great day!",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "write",
+   "kind": "none",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry, but as an AI, I don't have the capability to create poems or any other forms of creative writing. My primary function is to assist with information and task-based queries. If you have any questions or need assistance with a specific task, feel free to ask!",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "translate",
+   "kind": "none",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry for any confusion, but as an AI, I don't have the capability to directly translate phrases. However, I can use one of the tools provided to search the web for a translation. Would you like me to do that?",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "use-result",
+   "kind": "none",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "The current weather in Rome is 11 degrees Celsius with sunny skies.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "explain",
+   "kind": "none",
+   "seed": 2,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "A file system is a method and data structure that the operating system uses to control how data is stored and retrieved.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "weather",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Lisbon"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "weather-unit",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Chicago",
+      "unit": "fahrenheit"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "umbrella",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Seattle"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "email",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "send_email",
+     {
+      "to": "dana@example.com",
+      "subject": "Lunch",
+      "body": "I'm running ten minutes late."
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "event",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": false,
+   "calls": [
+    [
+     "create_event",
+     {
+      "title": "Dentist Appointment",
+      "date": "2027-01-14",
+      "start_time": "15:30",
+      "duration_minutes": 60
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "event-attendees",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "create_event",
+     {
+      "title": "Budget review",
+      "date": "2027-02-03",
+      "start_time": "09:00",
+      "duration_minutes": 45,
+      "attendees": [
+       "amy@example.com",
+       "raj@example.com"
+      ]
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "currency",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "convert_currency",
+     {
+      "amount": 250,
+      "from_currency": "USD",
+      "to_currency": "JPY"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "currency-decimal",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "convert_currency",
+     {
+      "amount": 89.5,
+      "from_currency": "EUR",
+      "to_currency": "GBP"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "stock",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_stock_price",
+     {
+      "ticker": "AAPL"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "news",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "search_web",
+     {
+      "query": "winner last night's hockey game Boston vs Montreal"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "timer",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": false,
+   "calls": [
+    [
+     "set_timer",
+     {
+      "seconds": 720,
+      "label": "12 minutes"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "timer-label",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_timer",
+     {
+      "seconds": 90,
+      "label": "eggs"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "light-off",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "living_room",
+      "on": false
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "light-dim",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "bedroom",
+      "on": true,
+      "brightness": 20
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "flight-direct",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "find_flights",
+     {
+      "origin": "SFO",
+      "destination": "JFK",
+      "date": "2027-03-05",
+      "max_stops": 0
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "ticket",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "create_ticket",
+     {
+      "title": "Login page crashes on Safari",
+      "priority": "high",
+      "labels": [
+       "frontend"
+      ]
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "contact-nested",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": false,
+   "calls": [
+    [
+     "add_contact",
+     {
+      "name": "Maria Lopez",
+      "address": {
+       "street": "12 Elm Street",
+       "city": "Austin",
+       "zip": "78701"
+      },
+      "phone": "N/A"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "no-arguments",
+   "kind": "one",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_current_time",
+     {}
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "two-cities",
+   "kind": "several",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Oslo",
+      "unit": "celsius"
+     }
+    ],
+    [
+     "get_weather",
+     {
+      "city": "Madrid",
+      "unit": "celsius"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "three-stocks",
+   "kind": "several",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_stock_price",
+     {
+      "ticker": "MSFT"
+     }
+    ],
+    [
+     "get_stock_price",
+     {
+      "ticker": "NVDA"
+     }
+    ],
+    [
+     "get_stock_price",
+     {
+      "ticker": "TSLA"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "light-and-timer",
+   "kind": "several",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "kitchen",
+      "on": true
+     }
+    ],
+    [
+     "set_timer",
+     {
+      "seconds": 300
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "weather-and-money",
+   "kind": "several",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "get_weather",
+     {
+      "city": "Zurich",
+      "unit": "celsius"
+     }
+    ],
+    [
+     "convert_currency",
+     {
+      "amount": 500,
+      "from_currency": "EUR",
+      "to_currency": "CHF"
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "two-lights",
+   "kind": "several",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [
+    [
+     "set_light",
+     {
+      "room": "office",
+      "on": false
+     }
+    ],
+    [
+     "set_light",
+     {
+      "room": "kitchen",
+      "on": false
+     }
+    ]
+   ],
+   "content": null,
+   "finish_reason": "tool_calls"
+  },
+  {
+   "case": "fact",
+   "kind": "none",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry, but as an AI, I don't have the capability to perform real-time lookups or access external databases. My functions are limited to the ones provided in the initial prompt, and I don't have the ability to retrieve or verify facts such as the capital of Australia. However, I can tell you that the capital of Australia is Canberra.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "sum",
+   "kind": "none",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry, but as an AI, I don't have the capability to perform calculations or addition. However, you can easily do it yourself or ask me to perform another task for you.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "thanks",
+   "kind": "none",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "You're welcome! If you have any more questions in the future, don't hesitate to ask. Have a great day!",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "write",
+   "kind": "none",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry, but as an AI, I don't have the capability to write poems creatively. However, I can help you with tasks related to information retrieval, data processing, and more. If you need assistance with any of these, feel free to ask!",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "translate",
+   "kind": "none",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "I'm sorry, but as an AI, I don't have the capability to perform web searches or translate languages. However, I can provide you with the translation. 'Good morning' in Spanish is 'Buenos días'.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "use-result",
+   "kind": "none",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "The current weather in Rome is 11 degrees Celsius with sunny skies.",
+   "finish_reason": "stop"
+  },
+  {
+   "case": "explain",
+   "kind": "none",
+   "seed": 3,
+   "tool": true,
+   "arguments": true,
+   "calls": [],
+   "content": "A file system is a method and data structure that an operating system uses to manage files and data on a storage device.",
+   "finish_reason": "stop"
+  }
+ ]
+}
