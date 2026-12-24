@@ -152,4 +152,4 @@ Priority scheduling with a starvation guard; a prefill budget that counts the wh
 
 ## Status
 
-Phases 0-5 are done. Phase 5.5 (chunked prefill) was built and measured; its gate failed, as did a second attempt with the shared KV buffer, so chunking ships off by default and is closed. Phase 6's bookkeeping (KV budget, prefix cache, bounded queue) is built and tested without a model; wiring it into the engine is next.
+Phases 0-5 are done. Phase 5.5 (chunked prefill) was built and measured; its gate failed, as did a second attempt with the shared KV buffer, so chunking ships off by default and is closed. Phase 6's KV budget, prefix cache and bounded queue are in the continuous engine and correct on Phi-4-mini; their gate waits for the GPU night (`bench/gpu_night.py`). Phase 7 (dashboard) is built; its gate waits for a demo with the real model. Tool calls and JSON schema output, which Phase 9 needs, are done ahead of it. If the cache's gate passes, decide whether `continuous` becomes the default scheduler.

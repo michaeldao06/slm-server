@@ -1189,3 +1189,16 @@ What this does not show: anything about time (nothing was timed), prompts beyond
 The details are under "Cold review of the engine" in the design doc. The review loaded no model; what llama.cpp does rests on the tiny-model tests and the Phi-4-mini check above.
 
 **State at the end.** The full suite: 704 passed (613 before the work), nothing skipped. It now takes two and a half to four minutes on this laptop against one before, depending on what else is running: about 80 s of that is the tiny model on the CPU (the on-vs-off check in both layouts, and the share, trim and queued-copy checks), which starves badly when another agent runs a CPU model at the same time; one of my runs hung for ten minutes that way and I stopped it and ran it again. Commits `d4c45a3` to the last one on `prefix-cache`, one or two per step; nothing pushed or merged; no server and no model process left running; `/tmp/slm-gpu.lock` released. Not edited: GenParams, LlamaEngine, the set_sampler functions, README.md, PLAN.md.
+
+## 2026-12-24 — GPU night: predictions
+
+Written before any timed run with the prefix cache. The gate was set the same day, also before measuring, and is in `docs/gpu-night.md`.
+
+Michael's, for `shared_prompt_c1` (1 client): median TTFT about 2 s without the cache and about 0.2 s with it, so about 10% (gate: at most 25%). Worked out as prompt tokens over about 530 tok/s: 1,150 tokens, against 150 when the shared 1,000 are cached. The formula and the token counts came from Claude; the two estimates are his.
+
+Claude's:
+
+- `shared_prompt_c1`: 13 to 16%, since short prompts prefill at nearer 400 tok/s than 530.
+- `shared_prompt_c8`: 2.1x the throughput (gate: at least 1.5x). Per request, 2 s of prefill plus 1.4 s of decode becomes 0.2 plus 1.4: 80 tokens on average at about 17.6 ms each in a full batch. Reading gets ten times cheaper and writing does not change.
+- `baseline_mix`: about 1% lower throughput (gate: at most 2%). Nothing hits, and keeping and moving finished requests costs a few 12 ms stream copies per request.
+- `overload`: passes.
