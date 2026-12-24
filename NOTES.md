@@ -1225,3 +1225,7 @@ Why 0.40 s: the scenario has questions of about 50 and about 200 words. The shor
 Not asked by the gate: when nothing is shared, median TTFT is 1.31 s with the cache against 1.25 s, 5% later. With a shared opening the longest pause of a running request falls from 14.0 to 2.3 s, because a joiner's prompt is mostly not read.
 
 **The default** (Michael, 2026-12-24, on Claude's recommendation): `continuous`, with the prefix cache. `SLM_PREFIX_CACHE` left unset is on under `continuous` and off under the other two, which have none, so `SLM_SCHEDULER=sequential` still works alone. The runners and checkers written for the old default (`bench/kv_unified.py`, `bench/chunked_prefill.py`, `quant_sweep`, `continuous_check`, `chunked_check`, `kv_unified_check`) now turn the cache off themselves; without that the three checkers would have been refused at startup when they reach the sequential engine.
+
+## 2026-12-24 — Decision: Phase 6 gate closed
+
+Gate closed (Michael, 2026-12-24): every clause passed as set before measuring, and the chart PLAN.md asks for is committed. The one cost it did not ask about, 0.06 s on the first token when nothing is shared, is accepted.
