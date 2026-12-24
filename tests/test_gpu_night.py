@@ -113,13 +113,38 @@ def test_a_result_is_not_reused_once_what_it_depends_on_changes(bench):
     assert night.fingerprint(job("baseline_mix")) != other
 
 
+def test_the_fingerprint_covers_the_code_and_for_the_other_servers_their_program_and_this_runner(bench, monkeypatch):
+    repo = bench / "repo"
+    for name in ("server/engine.py", "bench/loadgen.py", "bench/stats.py", "bench/gpu_night.py", "bin/llama-server"):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("1")
+    monkeypatch.setattr(night, "REPO", repo)
+    monkeypatch.setattr(night.shutil, "which", lambda command: str(repo / "bin" / "llama-server"))
+    watched = [job("baseline_mix"), job("overload"), job("llama_server")]
+
+    def changed_by(name):
+        before = [night.fingerprint(j) for j in watched]
+        (repo / name).write_text((repo / name).read_text() + "1")
+        return [night.fingerprint(j) != b for j, b in zip(watched, before)]
+
+    assert changed_by("server/engine.py") == [True, True, True]
+    assert changed_by("bench/loadgen.py") == [True, True, True]
+    assert changed_by("bench/stats.py") == [True, True, True]
+    assert changed_by("bench/gpu_night.py") == [False, True, True]
+    assert changed_by("bin/llama-server") == [False, False, True]
+
+
 def test_settings_left_in_the_shell_do_not_reach_the_server(monkeypatch):
     monkeypatch.setenv("SLM_FLASH_ATTN", "0")
     monkeypatch.setenv("LLAMA_ARG_CTX_SIZE", "512")
+    monkeypatch.setenv("OLLAMA_KV_CACHE_TYPE", "q4_0")
+    monkeypatch.setenv("OLLAMA_MODELS", "/elsewhere")
     monkeypatch.setattr(night, "SERVER_ENV", {})
     _, env, _ = night.command_of(job("baseline_mix").variants[0])
     assert "SLM_FLASH_ATTN" not in env and "LLAMA_ARG_CTX_SIZE" not in env and "SLM_ENGINE" not in env
     assert env["SLM_PORT"] == str(night.PORT) and env["SLM_MODEL_PATH"].endswith("models/phi-4-mini-q4km.gguf")
+    _, env, _ = night.command_of(job("ollama").variants[1])
+    assert "OLLAMA_KV_CACHE_TYPE" not in env and env["OLLAMA_MODELS"] == "/elsewhere"
 
 
 # --- the queue: resume, failures, disturbances ---
@@ -198,6 +223,31 @@ def test_a_failing_job_does_not_stop_the_rest_and_is_tried_again(queue, bench):
     mended = Measurements()
     assert queue(mended) == (0, {"shared_prompt_c1": "done", "baseline_mix": "done"})
     assert [name for measured, name in mended.asked] == ["on", "off", "on", "off", "on"]
+
+
+@pytest.mark.parametrize("what", ["scenarios/baseline_mix.json", "models/phi-4-mini-q4km.gguf"])
+def test_nothing_is_filed_under_old_code_once_something_changes_mid_queue(queue, bench, what):
+    def edit_during_the_third(job, variant):
+        if len(measurements.asked) == 3:
+            (bench / what).write_text((bench / what).read_text() + " ")
+
+    measurements = Measurements(fail=edit_during_the_third)
+    code, outcomes = queue(measurements)
+    changed = "skipped: the code, a scenario or a model changed while the queue was running: run it again"
+    # A new scenario or code stops everything; a new model only the job under way, which the later ones are filed after.
+    later = changed if what.startswith("scenarios") else "done"
+    assert code == 0 and outcomes == {"shared_prompt_c1": changed, "baseline_mix": later}
+    assert len(results("shared_prompt_c1")["off"]) + len(results("shared_prompt_c1")["on"]) <= 2
+    assert len(list((bench / "results" / "shared_prompt_c1").rglob("*-r?.json"))) == 2
+    assert len(files(bench, "*.failed.json")) == 1
+
+
+def test_a_terminal_that_went_away_does_not_end_the_queue(queue, monkeypatch):
+    def gone(*args, **kwargs):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(night, "print", gone, raising=False)
+    assert queue(Measurements()) == (0, {"shared_prompt_c1": "done", "baseline_mix": "done"})
 
 
 def test_a_disturbed_run_is_kept_aside_and_made_again(queue, bench):
@@ -319,6 +369,32 @@ def test_one_failed_clause_fails_the_gate_and_all_passed_pass_it():
     assert night.verdict(night.gate(measured(c1=({}, {})))) == "fail"
 
 
+def test_the_summary_shows_how_much_of_the_prompts_came_from_the_cache():
+    def result(cached):
+        requests = [{"max_tokens": 4, "latency_s": 1.0, "prompt_tokens": 100, "cached_tokens": cached}]
+        memory = {"before": {"swapouts_pages": 1}, "after": {"swapouts_pages": 1}}
+        run = {"summary": {"throughput_tok_s": 1.0}, "requests": requests}
+        return {"meta": {"date": "2026-12-24T01:02:03"}, "model_bytes": 2e9, "memory": memory, "run": run}
+
+    table = night.job_table(job("shared_prompt_c1"), {"off": [result(None)], "on": [result(96)]})
+    off, on = table.splitlines()[2:]
+    assert "| 100 | n/a | 2.00 |" in off and "| 100 | 96 | 2.00 |" in on
+
+
+def test_the_load_generator_records_the_cached_tokens_a_server_reports():
+    usage = {"prompt_tokens": 100, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 96}}
+    chunks = [{"choices": [{"delta": {"content": "a"}, "finish_reason": "length"}]}, {"choices": [], "usage": usage}]
+    body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+    scenario = Scenario(name="t", concurrency=1, num_requests=1, warmup_requests=0, seed=1, prompt_words=[30], max_tokens=[1])
+
+    async def run():
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await night.run_external(client, "m", scenario)
+
+    assert [r["cached_tokens"] for r in asyncio.run(run())["requests"]] == [96]
+
+
 # --- overload ---
 
 
@@ -343,8 +419,11 @@ def test_classifying_a_response(status, text, stream, expected):
     assert night.classify(status, text, stream)[0] == expected
 
 
-@pytest.mark.parametrize("refusal_status, survived", [(503, True), (500, True), (503, False)])
-def test_the_burst_counts_what_the_server_did_with_it(refusal_status, survived):
+@pytest.mark.parametrize(
+    "refusal_status, survived, metrics_status",
+    [(503, True, 200), (500, True, 200), (503, False, 200), (503, True, 500)],
+)
+def test_the_burst_counts_what_the_server_did_with_it(refusal_status, survived, metrics_status):
     app = FastAPI()
     state = {"running": 0, "asked": 0}
 
@@ -369,6 +448,8 @@ def test_the_burst_counts_what_the_server_did_with_it(refusal_status, survived):
 
     @app.get("/metrics")
     async def metrics():
+        if metrics_status != 200:
+            return JSONResponse({"error": "broken"}, status_code=metrics_status)
         return {"requests_active": state["running"]}
 
     scenario = Scenario(name="t", concurrency=8, num_requests=16, warmup_requests=0, seed=1, prompt_words=[30], max_tokens=[4])
@@ -381,7 +462,7 @@ def test_the_burst_counts_what_the_server_did_with_it(refusal_status, survived):
     found = asyncio.run(run())
     assert found["completed"] >= 2 and found["completed"] + found["rejected"] + found["unclean"] == 16
     assert (found["rejected"] > 0, found["unclean"] > 0) == (refusal_status == 503, refusal_status != 503)
-    assert found["survived"] == survived
+    assert found["survived"] == (survived and metrics_status == 200)
     assert {r["stream"] for r in found["requests"]} == {True, False}
 
 

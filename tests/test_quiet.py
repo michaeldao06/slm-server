@@ -185,6 +185,49 @@ def test_cpu_use_during_a_run_counts_only_once_it_lasts(monkeypatch, hot, distur
     assert disturbances == (["7 hog is using 100% of a core"] if disturbed else [])
 
 
+def drawing(machine):
+    """The fake machine's hog under the window server's name."""
+
+    class Drawing(machine):
+        def processes(self):
+            return {**super().processes(), 7: Proc(1, self.cpu, "/x/WindowServer", "/x/WindowServer -daemon")}
+
+    return Drawing
+
+
+def test_the_window_servers_cpu_counts_before_a_run_but_not_during_one(monkeypatch):
+    with pytest.raises(NotQuiet, match="WindowServer is using 100%"):
+        wait_until_quiet(drawing(FakeMachine)(hog_until=1e9), OWN, 60, 5, lambda text: None)
+    monkeypatch.setattr(quiet, "WINDOW_S", 0.001)
+    machine = drawing(Scripted)(looks=6, hot={3, 4, 5})
+    with watching(machine, OWN, lambda text: None) as disturbances:
+        assert machine.seen_enough.wait(5)
+    assert disturbances == []
+
+
+def test_a_large_python_process_that_appeared_during_a_run_is_found_after_it():
+    class Loaded(FakeMachine):
+        def processes(self):
+            return {**super().processes(), 8: Proc(1, 0.0, "/x/python3", "python3 train.py")}
+
+        def footprints(self):
+            return {8: 2 * 2**30}
+
+    with watching(Loaded(), OWN, lambda text: None) as disturbances:
+        pass
+    assert disturbances == ["8 python3 holds 2.0 GiB: python3 train.py"]
+
+
+def test_a_watch_that_fails_leaves_the_run_disturbed():
+    class Broken(FakeMachine):
+        def power(self):
+            raise BlockingIOError("no more processes")
+
+    with watching(Broken(), OWN, lambda text: None) as disturbances:
+        pass
+    assert disturbances == ["the watch over the run failed: BlockingIOError: no more processes"]
+
+
 def test_losing_ac_during_a_run_counts_at_once(monkeypatch):
     monkeypatch.setattr(quiet, "WINDOW_S", 0.001)
     machine, said = Scripted(looks=6, hot=set(), ac_lost_at=3), []

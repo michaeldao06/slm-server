@@ -9,9 +9,9 @@ docs/gpu-night.md says what each job answers, how long the queue takes and what 
 A job is a scenario and the server configurations to compare on it. Each configuration is measured
 REPS times, alternating (off, on, off, on, ...), each time against a server started for that one
 measurement. A result is saved when it finishes, in bench/results/gpu_night/<job>/<fingerprint>/.
-The fingerprint covers the server's code, the load generator, the scenario, the job's settings and
-the model files, so a result is only reused while all of those are as they were. Running the command
-again measures what is not there.
+The fingerprint covers what the numbers come from (see fingerprint()), so a result is only reused
+while all of that is as it was. Running the command again measures what is not there. If the code or
+a scenario changes while the queue runs, nothing further is measured.
 
 Before a measurement the machine has to be on AC power with Low Power Mode off and quiet
 (bench.quiet). If it does not get there within WAIT_MINUTES, the rest of the job is skipped. A timed
@@ -25,6 +25,7 @@ been measured. Its limits are not to be adjusted.
 import argparse
 import asyncio
 import hashlib
+import importlib.metadata
 import json
 import os
 import shutil
@@ -168,15 +169,44 @@ def scenario_of(job: Job) -> Scenario:
     return replace(Scenario.load(SCENARIOS / job.scenario), **{k: v for k, v in changes.items() if v is not None})
 
 
-def fingerprint(job: Job) -> str:
-    variants = [(v.name, v.server, v.model, sorted(v.env.items())) for v in job.variants]
-    digest = hashlib.sha256(repr((job.scenario, job.clients, job.requests, job.overload, variants)).encode())
-    for path in [*sorted((REPO / "server").glob("*.py")), REPO / "bench" / "loadgen.py", SCENARIOS / job.scenario]:
+def _hash(digest, paths) -> None:
+    for path in paths:
         digest.update(path.name.encode() + path.read_bytes())
+
+
+def _stamp(path: str | Path | None) -> str:
+    """Which file this is, without reading it: a model is gigabytes."""
+    if path is None or not os.path.isfile(path):
+        return "absent"
+    found = os.stat(path)
+    return f"{os.path.realpath(path)}:{found.st_size}:{found.st_mtime_ns}"
+
+
+def fingerprint(job: Job) -> str:
+    """Of what a job's numbers come from: the server's code and llama-cpp-python, the load generator and
+    the summaries, the scenario, the job's settings and the model files. The overload burst and the other
+    servers are driven from this file, so for those this file and the other program count too."""
+    variants = [(v.name, v.server, v.model, sorted(v.env.items())) for v in job.variants]
+    others = [v for v in job.variants if v.server != "slm"]
+    digest = hashlib.sha256(repr((job.scenario, job.clients, job.requests, job.overload, variants)).encode())
+    bench = ["loadgen", "stats", *(["gpu_night"] if job.overload or others else [])]
+    _hash(digest, sorted((REPO / "server").glob("*.py")))
+    _hash(digest, [*(REPO / "bench" / f"{name}.py" for name in bench), SCENARIOS / job.scenario])
+    digest.update(importlib.metadata.version("llama-cpp-python").encode())
     for v in job.variants:
-        model = MODELS / v.model
-        digest.update(f"{v.model}:{model.stat().st_size if model.is_file() else 0}".encode())
+        digest.update(_stamp(MODELS / v.model).encode())
+    for v in others:
+        digest.update(_stamp(shutil.which(COMMANDS[v.server])).encode())
     return digest.hexdigest()[:10]
+
+
+def code_state() -> str:
+    """Of every file a run of the queue depends on, as it is on disk now."""
+    digest = hashlib.sha256()
+    bench = ["gpu_night", "quiet", "loadgen", "stats", "chunked_prefill"]
+    _hash(digest, sorted((REPO / "server").glob("*.py")))
+    _hash(digest, [*(REPO / "bench" / f"{name}.py" for name in bench), *sorted(SCENARIOS.glob("*.json"))])
+    return digest.hexdigest()
 
 
 def folder_of(job: Job) -> Path:
@@ -276,8 +306,8 @@ def stop(process: subprocess.Popen) -> None:
 
 def command_of(variant: Variant) -> tuple[list[str], dict[str, str], str]:
     """(command, environment, path that answers 200 once it is ready)"""
-    # Settings left in the shell would change what is measured.
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("SLM_", "LLAMA_ARG_"))}
+    # Settings left in the shell would change what is measured. OLLAMA_MODELS only says where the models are.
+    env = {k: v for k, v in os.environ.items() if k == "OLLAMA_MODELS" or not k.startswith(("SLM_", "LLAMA_ARG_", "OLLAMA_"))}
     model = str(MODELS / variant.model)
     if variant.server == "slm":
         env |= SERVER_ENV | variant.env | {"SLM_HOST": "127.0.0.1", "SLM_PORT": str(PORT), "SLM_MODEL_PATH": model}
@@ -396,14 +426,15 @@ async def why_lost(client: httpx.AsyncClient, server: Server) -> str | None:
         if outcome != "completed":
             return f"a request sent afterwards was not completed: {outcome} {detail}"
         for _ in range(60):
-            if not (active := (await client.get("/metrics", timeout=30)).json()["requests_active"]):
+            metrics = (await client.get("/metrics", timeout=30)).raise_for_status()
+            if not (active := metrics.json()["requests_active"]):
                 break
             await asyncio.sleep(0.5)
         else:
             return f"{active} requests were still active 30 s after the burst"
         if (await client.get("/healthz", timeout=30)).status_code != 200:
             return "/healthz no longer answers 200"
-    except httpx.HTTPError as exc:
+    except Exception as exc:  # whatever goes wrong here, the server did not come through whole
         return f"{type(exc).__name__}: {exc}"
     return None if server.process.poll() is None else "the server exited after the burst"
 
@@ -485,8 +516,10 @@ def measure(job: Job, variant: Variant, machine: quiet.Machine, say, log: Path) 
 # --- the runner ---
 
 
-def run_job(job: Job, machine: quiet.Machine, say) -> str:
-    """Measure what is missing of a job. Returns "done", "skipped: why" or "failed: why"."""
+def run_job(job: Job, machine: quiet.Machine, say, started_with: str) -> str:
+    """Measure what is missing of a job. Returns "done", "skipped: why" or "failed: why". `started_with`
+    is code_state() as the queue started: what runs must be what the results are filed under."""
+    changed = "skipped: the code, a scenario or a model changed while the queue was running: run it again"
     folder = folder_of(job)
     todo = [
         (rep, variant)
@@ -505,6 +538,8 @@ def run_job(job: Job, machine: quiet.Machine, say) -> str:
             say(f"{job.name}: {variant.name}, result {rep} of {REPS}")
             attempt = f"{name}.{datetime.now():%Y%m%d-%H%M%S-%f}"
             record = {"job": job.name, "variant": variant.name, "rep": rep, "settings": variant.env, "log": f"{attempt}.log"}
+            if code_state() != started_with or fingerprint(job) != folder.name:
+                return changed
             try:
                 record |= measure(job, variant, machine, say, folder / record["log"])
             except quiet.NotQuiet as why:
@@ -515,6 +550,9 @@ def run_job(job: Job, machine: quiet.Machine, say) -> str:
                 why = f"{type(exc).__name__}: {exc}"
                 write_json(folder / f"{attempt}.failed.json", {**record, "status": "failed", "why": why})
                 return f"failed: {name}: {why}"
+            if code_state() != started_with or fingerprint(job) != folder.name:
+                write_json(folder / f"{attempt}.failed.json", {**record, "status": "failed", "why": changed})
+                return changed
             if not record["disturbed"]:
                 write_json(folder / f"{name}.json", {**record, "status": "complete"})
                 break
@@ -635,7 +673,9 @@ def job_table(job: Job, results: dict[str, list[dict]]) -> str:
         numbers = stats.median_summary([record["run"]["summary"] for record in records])
         median = lambda key, fmt: fmt.format(numbers[key]) if key in numbers else "n/a"
         started = sorted(record["meta"]["date"][5:16].replace("T", " ") for record in records)
-        tokens = statistics.mean(r["prompt_tokens"] for record in records for r in record["run"]["requests"])
+        requests = [r for record in records for r in record["run"]["requests"]]
+        tokens = statistics.mean(r["prompt_tokens"] for r in requests)
+        cached = [r["cached_tokens"] for r in requests if r.get("cached_tokens") is not None]
         size = records[0]["model_bytes"] / 1e9
         row = [
             name,
@@ -645,6 +685,7 @@ def job_table(job: Job, results: dict[str, list[dict]]) -> str:
             f"{statistics.median(map(slowest_short, records)):.2f}",
             median("decode_tok_s_p50", "{:.1f}"),
             f"{tokens:.0f}",
+            f"{statistics.mean(cached):.0f}" if cached else "n/a",
             f"{size:.2f}",
             f"{sum(map(_swapped_mb, records)):.0f}",
             f"{started[0]} to {started[-1]}",
@@ -656,7 +697,7 @@ def job_table(job: Job, results: dict[str, list[dict]]) -> str:
     if job.overload:
         header = ["variant", "results", "completed", "refused (503)", "unclean", "runs survived"]
     else:
-        header = ["variant", "results", "tok/s", "TTFT p50 (s)", "slowest short (s)", "decode tok/s", "prompt tokens"]
+        header = ["variant", "results", "tok/s", "TTFT p50 (s)", "slowest short (s)", "decode tok/s", "prompt tokens", "cached tokens"]
         header += ["model GB", "swapped out (MB)", "started"]
         header += ["decode tok/s x model GB"] if job.name == "quant_sweep" else []
     return stats.markdown_table(header, rows)
@@ -702,21 +743,25 @@ def run_queue(jobs, machine: quiet.Machine) -> int:
 
     def say(text: str) -> None:
         line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {text}"
-        print(line, flush=True)
-        with (RESULTS / "runs.log").open("a") as out:
+        # A terminal that went away or a full disk must not end the queue.
+        with suppress(OSError):
+            print(line, flush=True)
+        with suppress(OSError), (RESULTS / "runs.log").open("a") as out:
             out.write(line + "\n")
 
+    started_with = code_state()
     outcomes = {}
     for job in jobs:
         try:
-            outcomes[job.name] = run_job(job, machine, say)
+            outcomes[job.name] = run_job(job, machine, say, started_with)
         except Exception as exc:  # a fault of the runner's own: the other jobs still run
             outcomes[job.name] = f"failed: {type(exc).__name__}: {exc}"
         say(f"{job.name}: {outcomes[job.name]}")
     text = report(outcomes)
     summary = RESULTS / f"summary-{datetime.now():%Y%m%d-%H%M%S-%f}.md"
     summary.write_text(text)
-    print(f"\n{text}\nwrote {summary}")
+    with suppress(OSError):
+        print(f"\n{text}\nwrote {summary}")
     return 1 if any(outcome.startswith("failed") for outcome in outcomes.values()) else 0
 
 

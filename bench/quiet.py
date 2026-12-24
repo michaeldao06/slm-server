@@ -173,7 +173,9 @@ def wait_until_quiet(machine: Machine, own: int, limit_s: float, hold_s: float, 
 def watching(machine: Machine, own: int, say):
     """Yields a list that fills with what disturbs the block while it runs. CPU use counts once a
     process has been over the limit for two windows in a row, so that a short spike of a system
-    process does not throw a run away."""
+    process does not throw a run away, and the window server's not at all: the run's own GPU work
+    may be what keeps it busy. Memory footprints are read once, after the block, because reading
+    them takes a second of CPU."""
     seen: dict = {}
     done = threading.Event()
     disturbances: list[str] = []
@@ -191,7 +193,8 @@ def watching(machine: Machine, own: int, say):
         while not last:
             last = done.wait(WINDOW_S)
             after, now = machine.processes(), machine.clock()
-            found = busy(before, after, now - start, own)
+            found = busy(before, after, now - start, own, machine.footprints() if last else None)
+            found = [f for f in found if f[0] != "cpu" or os.path.basename(after[f[1]].executable) != "WindowServer"]
             for what in machine.power():
                 note(what, what)
             for kind, pid, what in found:
@@ -201,7 +204,13 @@ def watching(machine: Machine, own: int, say):
             hot = {pid for kind, pid, _ in found if kind == "cpu"}
             before, start = after, now
 
-    thread = threading.Thread(target=watch, daemon=True)
+    def watch_or_say_why_not() -> None:
+        try:
+            watch()
+        except Exception as exc:  # a run nobody watched is not known to be undisturbed
+            note("watch", f"the watch over the run failed: {type(exc).__name__}: {exc}")
+
+    thread = threading.Thread(target=watch_or_say_why_not, daemon=True)
     thread.start()
     try:
         yield disturbances

@@ -283,6 +283,7 @@ async def send(
         "max_gap_s": None,
         "prompt_tokens": None,
         "completion_tokens": None,
+        "cached_tokens": None,  # of the prompt, as the server reports it (OpenAI's prompt_tokens_details)
         "decode_tok_s": None,
         "finish_reason": None,
         "error": None,
@@ -330,6 +331,7 @@ async def send(
         record["window_share"] = sum(window[0] <= t < window[1] for t in arrived) / len(arrived)
     record["prompt_tokens"] = usage["prompt_tokens"]
     record["completion_tokens"] = usage["completion_tokens"]
+    record["cached_tokens"] = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
     if deltas:
         record["ttft_s"] = deltas[0] - t0
         if usage["completion_tokens"] > 1 and deltas[-1] > deltas[0]:
