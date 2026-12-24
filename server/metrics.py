@@ -85,3 +85,25 @@ class Metrics:
             "tok_s_10s": round(len(self._recent) / self.WINDOW_S, 2),
             "ttft_ms_last": self.ttft_ms_last,
         }
+
+
+def engine_snapshot(engine) -> dict:
+    """The /metrics keys that come from engine.stats(). All null for an engine
+    without stats(), and the cache's without a prefix cache."""
+    read = getattr(engine, "stats", None)
+    stats = read() if read else {}
+    running, max_seqs = stats.get("running"), stats.get("max_seqs")
+    kv = stats.get("kv")
+    capacity = kv.get("capacity_tokens") if kv else None  # None for a budget without a limit
+    cache = kv.get("cache") if kv else None
+    lookups = cache["hits"] + cache["misses"] if cache else 0
+    return {
+        "running": running,
+        "max_seqs": max_seqs,
+        "batch_occupancy": round(running / max_seqs, 4) if running is not None and max_seqs else None,
+        "waiting": stats.get("waiting"),
+        "rejected": stats.get("rejected"),
+        "kv": kv,
+        "kv_usage": round(kv["used_tokens"] / capacity, 4) if capacity else None,
+        "cache_hit_rate": round(cache["hits"] / lookups, 4) if lookups else None,
+    }

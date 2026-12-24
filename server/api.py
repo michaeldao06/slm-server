@@ -25,7 +25,7 @@ from jinja2 import TemplateError
 
 from .config import Config
 from .engine import BatchedEngine, EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
-from .metrics import Metrics, server_info
+from .metrics import Metrics, engine_snapshot, server_info
 from .schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -346,6 +346,6 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
 
     @app.get("/metrics")
     async def get_metrics():
-        return {**metrics.snapshot(), "server": info}
+        return {**metrics.snapshot(), **engine_snapshot(engine), "server": info}
 
     return app
