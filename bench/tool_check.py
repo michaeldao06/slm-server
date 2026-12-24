@@ -26,12 +26,12 @@ import openai
 RESULTS = Path(__file__).parent / "results"
 
 
-def _tool(name: str, description: str, required: list[str], **properties) -> dict:
+def _tool(name: str, description: str, required: list[str], /, **properties) -> dict:
     parameters = {"type": "object", "properties": properties, "required": required}
     return {"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}
 
 
-def _s(description: str, **more) -> dict:
+def _s(description: str, /, **more) -> dict:
     return {"type": "string", "description": description, **more}
 
 
