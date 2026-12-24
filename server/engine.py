@@ -35,6 +35,7 @@ from dataclasses import dataclass, replace
 
 from .config import Config
 from .constraints import Constraint, Vocab
+from .prompt import chat_tokens
 from .scheduler import KVBudget, Scheduler, Seq, StepResult
 
 log = logging.getLogger("slm.engine")
@@ -218,12 +219,9 @@ class LlamaEngine(EngineBase):
         return chain
 
     def _tokenize(self, messages: list[Message]) -> list[int]:
-        formatted = self._format(messages=messages)
-        return self._llm.tokenize(
-            formatted.prompt.encode("utf-8"),
-            add_bos=not formatted.added_special,
-            special=True,
-        )
+        import llama_cpp
+
+        return chat_tokens(llama_cpp, self._vocab, self._format, messages)
 
     def count_tokens(self, messages: list[Message]) -> int:
         return len(self._tokenize(messages))
@@ -547,15 +545,7 @@ class BatchedLlama:
 
     def tokenize(self, messages: list[Message]) -> list[int]:
         """The chat template applied to the messages, as token ids."""
-        formatted = self._format(messages=messages)
-        text = formatted.prompt.encode("utf-8")
-        tokens = (self._lib.llama_token * (len(text) + 2))()
-        n = self._lib.llama_tokenize(
-            self._vocab, text, len(text), tokens, len(tokens), not formatted.added_special, True
-        )
-        if n < 0:
-            raise RuntimeError(f"llama_tokenize failed ({n})")
-        return tokens[:n]
+        return chat_tokens(self._lib, self._vocab, self._format, messages)
 
     def piece(self, token: int, special: bool = False) -> bytes:
         return _token_piece(self._lib, self._vocab, token, special)

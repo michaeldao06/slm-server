@@ -435,6 +435,14 @@ def test_a_tool_that_is_not_strict_may_have_parameters_we_cannot_enforce(scripte
     assert called(ask(client, tools=[tool(PATTERN)]).choices[0].message) == [("f", {"x": "b"})]
 
 
+def test_a_schema_may_contain_the_text_of_a_marker(scripted):
+    engine, client = scripted
+    engine.reply = ["Hi."]
+    parameters = {"type": "object", "properties": {"<|tool_call|>": {"enum": ["<|/tool_call|>"]}}}
+    for choice in ("auto", "required"):
+        assert ask(client, tools=[tool(parameters, strict=True)], tool_choice=choice).choices[0].message.content == "Hi."
+
+
 # --- disconnects, and several requests at once ---
 
 

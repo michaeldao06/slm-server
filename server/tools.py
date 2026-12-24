@@ -23,6 +23,7 @@ from functools import lru_cache
 
 from .constraints import Constraint, check_grammar
 from .json_schema import MAX_GRAMMAR_CHARS, Compiler, SchemaError, literal
+from .prompt import Marked, Marker
 from .schemas import ChatCompletionRequest, ChatMessage, FunctionDef
 
 log = logging.getLogger("slm.tools")
@@ -153,7 +154,12 @@ def plan(req: ChatCompletionRequest, tool_format) -> ReplyPlan:
     if root is not None or banned:
         grammar = None if root is None else compiler.text(root)
         if grammar is not None:
-            _check(grammar, markers, "response_format" if reply is not None else "tools")
+            checked = root
+            for marker in markers:  # they name tokens, which cannot be looked up without a model
+                checked = checked.replace(marker, literal("x"))
+            if len(grammar) > MAX_GRAMMAR_CHARS or not check_grammar(compiler.text(checked)):
+                param = "response_format" if reply is not None else "tools"
+                raise SchemaError(param, "the schema is too large for llama.cpp's grammars")
         constraint = Constraint(grammar, trigger, markers, banned)
     return ReplyPlan(
         messages=_messages(req, offered, fmt, reply),
@@ -171,13 +177,6 @@ def _compile(compiler: Compiler, schema, param: str, lenient: bool = False) -> s
         return compiler.compile(schema, lenient)
     except SchemaError as exc:
         raise SchemaError(param, str(exc)) from exc
-
-
-def _check(grammar: str, markers: tuple[str, ...], param: str) -> None:
-    for marker in markers:  # token names, which cannot be looked up without a model
-        grammar = grammar.replace(marker, literal("x"))
-    if len(grammar) > MAX_GRAMMAR_CHARS or not check_grammar(grammar):
-        raise SchemaError(param, "the schema is too large for llama.cpp's grammars")
 
 
 def _calls(
@@ -215,7 +214,7 @@ def _messages(req: ChatCompletionRequest, functions: list[FunctionDef], fmt: Too
         if turn.tool_calls:
             calls = [{"name": c.function.name, "arguments": _arguments(c.function.arguments)} for c in turn.tool_calls]
             if fmt.listed:
-                message["content"] += fmt.open + _json(calls) + fmt.close
+                message["content"] = Marked([message["content"], Marker(fmt.open), _json(calls), Marker(fmt.close)])
             else:
                 message["tool_calls"] = [{"function": call} for call in calls]
         messages.append(message)
