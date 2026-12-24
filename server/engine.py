@@ -28,13 +28,16 @@ import os
 import queue
 import threading
 import time
+import zlib
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 
 from .config import Config
-from .scheduler import KVBudget, Scheduler, Seq, StepResult
+from .kv import KVBudget, kv_bytes_per_token
+from .prefix_cache import BlockHasher, PrefixCache
+from .scheduler import QueueFull, Scheduler, Seq, StepResult
 
 log = logging.getLogger("slm.engine")
 
@@ -56,6 +59,7 @@ class GenResult:
     prompt_tokens: int
     completion_tokens: int
     finish_reason: str  # "stop" | "length"
+    cached_tokens: int | None = None  # prompt tokens the prefix cache had already; None without a cache
 
 
 class EngineBase(abc.ABC):
@@ -315,19 +319,26 @@ def build_engine(config: Config) -> "EngineBase | BatchedEngine":
     prefill_chunk = 0 if static else config.prefill_chunk
     if prefill_chunk < 0:
         raise ValueError(f"prefill_chunk must be >= 0, got {prefill_chunk}")
+    # With a prefix cache the context has seq ids beyond the slots: one for each prefix it may retain,
+    # and one that is always free (BatchedEngine says why).
+    n_seq_max = config.max_seqs + (config.prefix_cache_entries + 1 if config.prefix_cache else 0)
     if config.engine == "llama":
         # n_ctx cells for every sequence: a KV stream each, or with kv_unified one buffer of that size
         # between them. A step with chunked prefill is one llama_decode() of a chunk and a token of
-        # every other sequence, which has to fit n_batch.
+        # every other sequence, which has to fit n_batch. The seq id that is kept free is a whole
+        # stream with a stream per sequence, and nothing in the shared buffer.
+        kv_unified = config.kv_unified and not static
+        streams = n_seq_max - (1 if kv_unified and config.prefix_cache else 0)
         llm = BatchedLlama(
-            replace(config, n_ctx=config.n_ctx * config.max_seqs),
-            config.max_seqs,
-            kv_unified=config.kv_unified and not static,
+            replace(config, n_ctx=config.n_ctx * streams),
+            n_seq_max,
+            kv_unified=kv_unified,
             n_batch=max(N_BATCH, prefill_chunk + config.max_seqs),
+            request_ctx=config.n_ctx,
         )
         model_id = config.model_id
     else:
-        llm = MockBatched(config.max_seqs, n_ctx_seq=config.n_ctx, token_delay_s=config.mock_token_delay_s)
+        llm = MockBatched(n_seq_max, n_ctx_seq=config.n_ctx, token_delay_s=config.mock_token_delay_s)
         model_id = "mock"
     return BatchedEngine(
         llm,
@@ -336,6 +347,10 @@ def build_engine(config: Config) -> "EngineBase | BatchedEngine":
         static=static,
         name=f"{config.engine}-{config.scheduler}",
         prefill_chunk=prefill_chunk,
+        max_seqs=config.max_seqs,
+        prefix_cache=config.prefix_cache,
+        kv_budget_mb=config.kv_budget_mb,
+        max_waiting=config.max_waiting,
     )
 
 
@@ -408,7 +423,9 @@ class BatchedLlama:
     A sequence lives under a llama.cpp seq id, 0..n_seq_max-1. decode()
     appends tokens to any number of sequences with one llama_decode(); clear()
     drops a sequence's KV cells so that its id can be reused; move() gives a
-    sequence another id.
+    sequence another id. For the prefix cache, share() starts an empty seq id
+    with the first cells of another and trim() cuts a sequence down to its
+    first cells.
 
     Sampling is per sequence: set_sampler() gives a seq id its own llama.cpp
     sampler chain and random stream, and sample() draws the sequence's next
@@ -435,13 +452,25 @@ class BatchedLlama:
     object gives the sequential engine. Not thread-safe: one thread owns it.
     """
 
-    def __init__(self, config: Config, n_seq_max: int, kv_unified: bool = False, n_batch: int = N_BATCH) -> None:
+    def __init__(
+        self,
+        config: Config,
+        n_seq_max: int,
+        kv_unified: bool = False,
+        n_batch: int = N_BATCH,
+        request_ctx: int | None = None,
+    ) -> None:
         if n_seq_max < 1:
             raise ValueError(f"n_seq_max must be >= 1, got {n_seq_max}")
         if n_batch < N_BATCH:
             raise ValueError(f"n_batch must be >= {N_BATCH}, got {n_batch}")
         self._config = config
         self.n_seq_max = n_seq_max
+        # The most tokens one request may hold: n_ctx / n_seq_max unless the caller says otherwise, which
+        # it must when the shared buffer is not sized as n_seq_max requests (seq ids kept for a cache).
+        self._request_ctx = config.n_ctx // n_seq_max if request_ctx is None else request_ctx
+        self.kv_bytes_per_token = 0  # set by load()
+        self._shared = False  # shared buffer: some cells have more than one seq id, so _n_past counts them twice
         self.kv_unified = kv_unified
         self.n_batch = n_batch  # most tokens per llama_decode()
         self.n_ubatch = n_batch if kv_unified else N_BATCH  # most tokens per pass over the model
@@ -462,6 +491,10 @@ class BatchedLlama:
         from llama_cpp.llama_chat_format import Jinja2ChatFormatter
 
         cfg = self._config
+        if self.n_seq_max > llama_cpp.llama_max_parallel_sequences():
+            raise ValueError(
+                f"n_seq_max={self.n_seq_max} but llama.cpp takes {llama_cpp.llama_max_parallel_sequences()} seq ids"
+            )
         self._lib = llama_cpp
         self._as_array = np.ctypeslib.as_array
         logging.getLogger("llama-cpp-python").setLevel(logging.DEBUG if cfg.verbose else logging.ERROR)
@@ -470,7 +503,7 @@ class BatchedLlama:
         self._model = self._load_model()
         key = f"{self._meta('general.architecture')}.rope.scaling.original_context_length"
         original_ctx = int(self._meta(key) or 0)  # where the model's RoPE factors change, if its file says
-        if self.kv_unified and _ctx_cells(cfg.n_ctx // self.n_seq_max) <= original_ctx < _ctx_cells(cfg.n_ctx):
+        if self.kv_unified and _ctx_cells(self._request_ctx) <= original_ctx < _ctx_cells(cfg.n_ctx):
             llama_cpp.llama_model_free(self._model)
             self._model = self._load_model({key: _ctx_cells(cfg.n_ctx)})
             self.rope_original_ctx = original_ctx
@@ -500,6 +533,7 @@ class BatchedLlama:
         # llama.cpp rounds both up to multiples of 256.
         self.n_ctx = llama_cpp.llama_n_ctx(self._ctx)
         self.n_ctx_seq = llama_cpp.llama_n_ctx_seq(self._ctx)
+        self.kv_bytes_per_token = self._kv_bytes_per_token()
 
         template = llama_cpp.llama_model_chat_template(self._model, None)
         if template is None:
@@ -548,6 +582,18 @@ class BatchedLlama:
         found = self._lib.llama_model_meta_val_str(self._model, key.encode(), value, len(value)) >= 0
         return value.value.decode() if found else None
 
+    def _kv_bytes_per_token(self) -> int:
+        """Bytes of KV cache per cell, as llama.cpp allocates them: in every layer a key and a value
+        of head size x KV heads, in 16-bit floats. The head size is the file's if it names one (the
+        tiny model's is not n_embd / n_head)."""
+        lib, model = self._lib, self._model
+        arch = self._meta("general.architecture")
+        head = lib.llama_model_n_embd(model) // lib.llama_model_n_head(model)
+        key = int(self._meta(f"{arch}.attention.key_length") or head)
+        value = int(self._meta(f"{arch}.attention.value_length") or head)
+        heads = lib.llama_model_n_head_kv(model)
+        return kv_bytes_per_token(lib.llama_model_n_layer(model), key * heads, value * heads)
+
     def close(self) -> None:
         for sampler in self._samplers.values():
             self._lib.llama_sampler_free(sampler)
@@ -593,6 +639,42 @@ class BatchedLlama:
         self._rows.pop(seq, None)
         if seq in self._samplers:
             self._lib.llama_sampler_free(self._samplers.pop(seq))
+        if not any(self._n_past):
+            self._shared = False
+
+    def trim(self, seq: int, tokens: int) -> None:
+        """Keep the sequence's first `tokens` cells and nothing else of it: the rest of its cells,
+        its sampler and its logits go. What the prefix cache retains of a request that has ended."""
+        self._check_seq(seq)
+        if not 0 < tokens <= self._n_past[seq]:
+            raise ValueError(f"cannot cut seq id {seq} to {tokens} tokens: it holds {self._n_past[seq]}")
+        if not self._lib.llama_memory_seq_rm(self._memory, seq, tokens, -1):
+            raise RuntimeError(f"llama_memory_seq_rm refused to cut seq id {seq} to {tokens} tokens")
+        self._n_past[seq] = tokens
+        self._rows.pop(seq, None)
+        if seq in self._samplers:
+            self._lib.llama_sampler_free(self._samplers.pop(seq))
+
+    def share(self, src: int, dst: int, tokens: int) -> None:
+        """Start the empty seq id `dst` with the first `tokens` cells of `src`, which stays as it is.
+        In the shared buffer the cells get a second seq id and nothing is copied. With a stream per
+        sequence llama.cpp can only copy a whole stream, which it does inside the next llama_decode(),
+        so the copy is cut down to `tokens` afterwards. Both were checked against a sequence that
+        decodes the same tokens itself (docs/phase6-design.md, "To verify on llama.cpp")."""
+        self._check_seq(src)
+        self._check_seq(dst)
+        if src == dst or self._n_past[dst]:
+            raise ValueError(f"cannot share seq id {src} with {dst}: the target must be another, empty seq id")
+        if not 0 < tokens <= self._n_past[src]:
+            raise ValueError(f"cannot share {tokens} tokens of seq id {src}: it holds {self._n_past[src]}")
+        if self.kv_unified:
+            self._lib.llama_memory_seq_cp(self._memory, src, dst, 0, tokens)
+            self._shared = True
+        else:
+            self._lib.llama_memory_seq_cp(self._memory, src, dst, -1, -1)
+            if not self._lib.llama_memory_seq_rm(self._memory, dst, tokens, -1):
+                raise RuntimeError(f"llama_memory_seq_rm refused to cut seq id {dst} to {tokens} tokens")
+        self._n_past[dst] = tokens
 
     def move(self, src: int, dst: int) -> None:
         """Give the sequence under `src` the unused seq id `dst`: its KV
@@ -665,7 +747,9 @@ class BatchedLlama:
             if held > self.n_ctx_seq:
                 raise ValueError(f"seq id {seq} would hold {held} tokens but a sequence has {self.n_ctx_seq} cells")
         total = sum(self._n_past) + sum(len(tokens) for tokens in feed.values())
-        if self.kv_unified and total > self.n_ctx:
+        # Once cells are shared the sum counts them once per holder, so it proves nothing: llama.cpp
+        # refuses the batch itself when the buffer is full, and the KV budget keeps it from coming to that.
+        if self.kv_unified and not self._shared and total > self.n_ctx:
             raise ValueError(f"the sequences would hold {total} tokens between them but n_ctx is {self.n_ctx}")
 
         entries = _layout(feed, self._n_past)
@@ -709,6 +793,7 @@ class MockBatched:
         self.n_seq_max = n_seq_max
         self.n_ctx_seq = n_ctx_seq
         self.n_ctx = n_ctx_seq * n_seq_max
+        self.kv_bytes_per_token = 131072  # Phi-4-mini's, so that a KV budget in MiB means what it does there
         self.token_delay_s = token_delay_s
         self.reply_tokens = reply_tokens
         self._sampled = [0] * n_seq_max
@@ -720,7 +805,9 @@ class MockBatched:
         pass
 
     def tokenize(self, messages: list[Message]) -> list[int]:
-        return [0] * sum(1 + len(m["content"].split()) for m in messages)
+        """A token for each message's role and one for each word, the same for the same word, so
+        that prompts that begin alike have the same first tokens, as the prefix cache needs."""
+        return [zlib.crc32(word.encode()) for m in messages for word in (m["role"], *m["content"].split())]
 
     def set_sampler(self, seq: int, temperature: float, top_p: float, seed: int | None) -> None:
         pass
@@ -743,6 +830,12 @@ class MockBatched:
 
     def clear(self, seq: int) -> None:
         self._sampled[seq] = 0
+
+    def trim(self, seq: int, tokens: int) -> None:
+        self._sampled[seq] = 0
+
+    def share(self, src: int, dst: int, tokens: int) -> None:
+        pass
 
     def move(self, src: int, dst: int) -> None:
         self._sampled[dst], self._sampled[src] = self._sampled[src], 0
@@ -890,6 +983,7 @@ class BatchedGeneration:
         self.last_token = -1
         self.token_at = 0.0  # when its last token was chosen
         self.ended = False  # its last event is sent; all that is left is to retire it
+        self.hasher: BlockHasher | None = None  # with a prefix cache: the keys of its token blocks, as they fill
         self.matcher = _StopMatcher(params.stop)
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
@@ -945,10 +1039,42 @@ class BatchedEngine:
     consecutive, and with 16 running a gap makes a step up to three times as
     long; a move costs about 12 ms (bench/results/kv_layout.md).
 
+    Phase 6 (docs/phase6-design.md) puts three things behind the scheduler.
+    A KV budget (kv_budget_mb) admits a request only if its worst case,
+    prompt plus max_tokens, fits beside what the running ones have reserved.
+    A bounded queue (max_waiting) refuses a request when that many are
+    waiting already: start() raises QueueFull. And a prefix cache
+    (prefix_cache): the scheduler reports per step what the cache did, and
+    the engine does it to the context before the step's decode. A retired
+    request's cells are kept as an entry, cut down to whole blocks of
+    tokens; a request whose prompt begins with cached blocks starts from a
+    share of them, or takes an entry's place, and decodes only the rest of
+    its prompt. The cache then also takes the keys of the blocks that
+    generated tokens fill, so the next turn of a conversation can start
+    from the reply.
+
+    Seq ids with a prefix cache. Entries hold seq ids too, so the context
+    has more of them than max_seqs. Running requests still hold 0..n-1 at
+    every decode, entries the ids above. A retired request that is kept
+    stays under its seq id; when a running request needs that id, the entry
+    is moved to a free one. Moving needs an empty seq id to move to, and
+    when all slots are busy and the cache is full there would be none, so
+    the cache gets one id fewer than the context has: one is always free.
+    With a stream per sequence that is one more stream than max_seqs plus
+    the cache's entries, and a move is a copy of a stream.
+
+    Whenever a step leaves the context short of what the scheduler planned
+    for a request, the scheduler is told the request is lost, and nothing of
+    it is kept: a batch llama.cpp refused, a prompt whose decoding a
+    cancellation cut short, a token planned for a request that was cancelled
+    while a joiner's prompt was decoded. After a step that fails half-way
+    the whole context is emptied and the cache forgets its entries.
+
     Requests reach the engine thread through an inbox and their events go
     back with call_soon_threadsafe(); the two sides share nothing else,
     except that count_tokens() runs on the caller's thread, which is safe
-    because tokenizing only reads the vocabulary. A request cancelled during
+    because tokenizing only reads the vocabulary, and that the engine
+    thread leaves a copy of the KV budget's numbers for stats(). A request cancelled during
     its own prefill stops at the next llama_decode() boundary, so within
     N_BATCH prompt tokens, or within one step when prefill is chunked.
 
@@ -966,18 +1092,44 @@ class BatchedEngine:
         name: str = "batched",
         manual: bool = False,
         prefill_chunk: int = 0,
+        max_seqs: int | None = None,
+        prefix_cache: bool = False,
+        kv_budget_mb: float | None = None,
+        max_waiting: int = 0,
+        block_tokens: int = 32,
     ) -> None:
         self._llm = llm
         self.model_id = model_id
         self.n_ctx = n_ctx  # the most one request may hold, prompt and completion together
         self.name = name
+        self.max_seqs = llm.n_seq_max if max_seqs is None else max_seqs  # requests decoded together
+        if prefix_cache and static:
+            raise ValueError("static batching has no prefix cache")
+        if prefix_cache and llm.n_seq_max < self.max_seqs + 2:
+            raise ValueError(
+                f"a prefix cache needs a seq id for an entry and one that stays free beyond max_seqs={self.max_seqs}, "
+                f"but the context has {llm.n_seq_max}"
+            )
+        if max_waiting < 0:
+            raise ValueError(f"max_waiting must be >= 0, got {max_waiting}")
         self._static = static
         self._manual = manual
         self._prefill_chunk = prefill_chunk
+        self._prefix_cache = prefix_cache
+        self._block_tokens = block_tokens
+        self._kv_budget_mb = kv_budget_mb
+        self._max_waiting = max_waiting  # 0 = no bound
         self._inbox: queue.SimpleQueue = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
         self._stop = False
         self._seqs: list[BatchedGeneration] = []  # the running requests; the index is the seq id
+        self._cache: PrefixCache | None = None  # set by load()
+        self._kept: dict[BatchedGeneration, int] = {}  # the cache's entries, by the request that left them: seq id
+        # The event loop's side of stats(): requests not yet admitted, requests not yet retired, requests refused.
+        self._waiting: set[BatchedGeneration] = set()
+        self._live: set[BatchedGeneration] = set()
+        self._rejected = 0
+        self._kv_stats: dict | None = None  # the engine thread's copy of the budget's numbers, replaced after every step
         # For checks: called with (generation, logits row) before each token is chosen.
         self.on_logits: Callable | None = None
         # What the work cost, logged by close(): per number of sequences decoded together, [steps, seconds].
@@ -989,11 +1141,40 @@ class BatchedEngine:
         self._busy = [0, 0.0]
 
     def load(self) -> None:
-        self._llm.load()
-        self.n_ctx = min(self.n_ctx, self._llm.n_ctx_seq)
+        llm = self._llm
+        llm.load()
+        self.n_ctx = min(self.n_ctx, llm.n_ctx_seq)
+        cells = llm.n_ctx
+        if self._prefix_cache:
+            unified = getattr(llm, "kv_unified", False)
+            self._cache = PrefixCache(self._block_tokens, "unified" if unified else "streams", seq_ids=llm.n_seq_max - 1)
+            if not unified:
+                cells -= llm.n_ctx_seq  # the stream of the seq id that stays free
+        bytes_per_token = getattr(llm, "kv_bytes_per_token", None)
+        if bytes_per_token:
+            budget = KVBudget.for_context(cells, bytes_per_token, self._kv_budget_mb, cache=self._cache)
+        elif self._kv_budget_mb is None:
+            budget = KVBudget(cells, cache=self._cache)
+        else:
+            raise ValueError("a KV budget in MiB needs a model that says how many bytes a token takes")
+        # A request larger than the budget could never be admitted: the API refuses it as too long.
+        self.n_ctx = min(self.n_ctx, budget.capacity)
         self._scheduler = Scheduler(
-            self._llm.n_seq_max, KVBudget(self._llm.n_ctx), static=self._static, prefill_chunk=self._prefill_chunk
+            self.max_seqs,
+            budget,
+            static=self._static,
+            prefill_chunk=self._prefill_chunk,
+            max_waiting=self._max_waiting or None,
         )
+        self._kv_stats = budget.stats()
+        if self._cache is not None:
+            log.info(
+                "prefix cache: blocks of %d tokens, %d seq ids for requests, %d for retained prefixes, 1 kept free (%s)",
+                self._cache.block_tokens,
+                self.max_seqs,
+                llm.n_seq_max - self.max_seqs - 1,
+                self._cache.layout,
+            )
         if not self._manual:
             self._thread = threading.Thread(target=self._run, name="engine", daemon=True)
             self._thread.start()
@@ -1020,10 +1201,37 @@ class BatchedEngine:
         return len(self._llm.tokenize(messages))
 
     def start(self, messages: list[Message], params: GenParams) -> BatchedGeneration:
-        """Queue a request. Call from the event loop."""
+        """Queue a request. Call from the event loop.
+
+        Raises QueueFull when max_waiting requests are waiting for a slot
+        already. The count is the event loop's own, of requests started and
+        not yet admitted, so the refusal does not wait for the engine thread.
+        It is never under the scheduler's queue, whose own bound therefore
+        does not come into play."""
+        if self._max_waiting and len(self._waiting) >= self._max_waiting:
+            self._rejected += 1
+            raise QueueFull(f"{len(self._waiting)} requests are waiting already (max_waiting={self._max_waiting})")
         generation = BatchedGeneration(self, messages, params)
+        self._waiting.add(generation)
+        self._live.add(generation)
+        generation.admitted.add_done_callback(lambda _: self._waiting.discard(generation))
+        generation.finished.add_done_callback(lambda _: self._live.discard(generation))
         self._inbox.put(("submit", generation))
         return generation
+
+    def stats(self) -> dict:
+        """For /metrics. Call from the event loop.
+
+        running: requests that hold a slot. waiting: requests started and not
+        yet admitted. rejected: requests start() refused with QueueFull. kv:
+        KVBudget.stats() as of the engine's last step, None before load()."""
+        return {
+            "running": len(self._live) - len(self._waiting),
+            "max_seqs": self.max_seqs,
+            "waiting": len(self._waiting),
+            "rejected": self._rejected,
+            "kv": self._kv_stats,
+        }
 
     # Everything below runs on the engine thread (with manual=True, on the caller's).
 
@@ -1045,8 +1253,11 @@ class BatchedEngine:
                 generation._resolve(generation.admitted)
                 generation._resolve(generation.finished)
             self._seqs = []
+            self._kept = {}
             for seq_id in range(self._llm.n_seq_max):
                 self._llm.clear(seq_id)
+            self._scheduler.context_lost()  # nothing of these requests is kept, and the cache's entries are gone
+        self._kv_stats = self._scheduler.budget.stats()
         self._busy[0] += len(result.retired)
         if self._scheduler.idle:
             log.info("idle after %d requests: longest pause between two tokens of a request %.0f ms", self._busy[0], 1000 * self._busy[1])
@@ -1083,7 +1294,11 @@ class BatchedEngine:
             needed = len(generation.prompt) + generation.params.max_tokens
             if needed > self.n_ctx:
                 raise ValueError(f"the request needs {needed} tokens but a sequence has {self.n_ctx}")
-            generation.seq = self._scheduler.submit(Seq(generation, len(generation.prompt), generation.params.max_tokens))
+            seq = Seq(generation, len(generation.prompt), generation.params.max_tokens)
+            if self._cache is not None:
+                generation.hasher = BlockHasher(self._cache.block_tokens)
+                seq.block_keys = generation.hasher.feed(generation.prompt)
+            generation.seq = self._scheduler.submit(seq)
         except Exception as exc:
             self._drop(generation, exc)
 
@@ -1102,12 +1317,15 @@ class BatchedEngine:
             generation._resolve(generation.finished)
 
     def _step(self, result: StepResult) -> None:
-        for generation, _ in result.retired:
-            self._retire(generation)
-        for generation, _ in result.admitted:
-            generation.seq_id = len(self._seqs)
-            self._seqs.append(generation)
-            generation._resolve(generation.admitted)
+        if self._cache is not None:
+            self._place(result)
+        else:
+            for generation, _ in result.retired:
+                self._retire(generation)
+            for generation, _ in result.admitted:
+                generation.seq_id = len(self._seqs)
+                self._seqs.append(generation)
+                generation._resolve(generation.admitted)
         if result.admitted:
             log.info(
                 "step %d: admitted %d, %d running, %d waiting",
@@ -1124,11 +1342,16 @@ class BatchedEngine:
             if not self._prefill_chunk:
                 self._prefill(generation)
                 whole.add(generation)
-        feed = {
-            generation.seq_id: [generation.last_token]
-            for generation, _ in result.advanced
-            if generation not in whole and not generation.ended
-        }
+        feed = {}
+        for generation, _ in result.advanced:
+            if generation in whole:
+                continue
+            if generation.ended:
+                # Cancelled while a joiner's prompt was decoded, after the step was planned: the plan
+                # counts a token of this step that the context will not get.
+                self._scheduler.cancel(generation, lost=True)
+                continue
+            feed[generation.seq_id] = [generation.last_token]
         for generation, tokens in chunks.items():  # also for a request in `advanced`: its prompt ends in this step
             feed[generation.seq_id] = generation.prompt[generation.prefilled : generation.prefilled + tokens]
         started = time.perf_counter()
@@ -1149,6 +1372,77 @@ class BatchedEngine:
             cost[0] += 1
             cost[1] += seconds
 
+    def _place(self, result: StepResult) -> None:
+        """With a prefix cache, the part of a step before any decode: retire, do what the cache did
+        (StepResult.cache, in order) and give the admitted requests their seq ids. Afterwards the
+        requests that were running hold 0..m-1 and those admitted in this step the ids above them,
+        as without a cache. The class docstring has the rules."""
+        if not (result.retired or result.admitted or result.cache):
+            return
+        llm, kept = self._llm, self._kept
+        retained = {op[1]: op[2] for op in result.cache if op[0] == "retain"}
+        ids = dict(enumerate(self._seqs))  # seq id -> running request, while they are reordered
+        for generation, _ in result.retired:
+            if generation.seq_id is None:
+                continue  # it was failed by a step that went wrong, and its cells went with it
+            seq_id, generation.seq_id = generation.seq_id, None
+            del ids[seq_id]
+            if generation in retained:
+                llm.trim(seq_id, retained[generation])
+                kept[generation] = seq_id
+            else:
+                llm.clear(seq_id)
+            generation._resolve(generation.finished)
+
+        def spare() -> int:
+            """The highest seq id nothing holds. There always is one: the cache has one id fewer than the context."""
+            held = set(ids) | set(kept.values())
+            return max(seq_id for seq_id in range(llm.n_seq_max) if seq_id not in held)
+
+        def vacate(n: int) -> int:
+            """The lowest seq id under n that no running request holds, emptied if an entry was there."""
+            seq_id = next(seq_id for seq_id in range(n) if seq_id not in ids)
+            for entry, at in kept.items():
+                if at == seq_id:
+                    kept[entry] = spare()
+                    llm.move(seq_id, kept[entry])
+                    break
+            return seq_id
+
+        def close_up(n: int) -> None:
+            """Move the running requests above n-1 down, into the ids under n that no running request holds."""
+            for seq_id in sorted((seq_id for seq_id in ids if seq_id >= n), reverse=True):
+                to = vacate(n)  # while the request still counts as holding seq_id: an entry must not be moved there
+                llm.move(seq_id, to)
+                ids[to] = ids.pop(seq_id)
+                ids[to].seq_id = to
+
+        close_up(len(ids))  # first those that go on: one decode has them all, the newcomers' prompts apart
+        n = len(ids) + len(result.admitted)
+        for op in result.cache:
+            if op[0] == "trim":
+                llm.trim(kept[op[1]], op[2])
+            elif op[0] == "drop":
+                llm.clear(kept.pop(op[1]))
+            elif op[0] == "move":  # the request takes the entry's place: its seq id and its first cells
+                _, generation, entry, tokens = op
+                generation.seq_id = kept.pop(entry)
+                llm.trim(generation.seq_id, tokens)
+                ids[generation.seq_id] = generation
+            elif op[0] == "share":  # the request starts with a copy of the first cells of a running request or an entry
+                _, generation, source, tokens = op
+                generation.seq_id = vacate(n)  # which may move the source: look it up afterwards
+                llm.share(kept[source] if source in kept else source.seq_id, generation.seq_id, tokens)
+                ids[generation.seq_id] = generation
+        for generation, _ in result.admitted:
+            if generation.seq_id is None:  # nothing cached for it
+                generation.seq_id = vacate(n)
+                ids[generation.seq_id] = generation
+            generation.prefilled = generation.seq.cached_tokens
+            generation._resolve(generation.admitted)
+        close_up(n)  # a request that took an entry's place has the entry's seq id
+        self._seqs = [ids[seq_id] for seq_id in range(n)]
+
     def _retire(self, generation: BatchedGeneration) -> None:
         """Drop the request's KV cells and close the gap its seq id leaves."""
         if generation.seq_id is None:
@@ -1167,15 +1461,17 @@ class BatchedEngine:
         seq_id = generation.seq_id  # ids only change when a step retires
         started = time.perf_counter()
         logits = None
-        for start in range(0, len(generation.prompt), N_BATCH):
+        for start in range(generation.prefilled, len(generation.prompt), N_BATCH):  # from what the prefix cache had
             # Between the llama_decode()s of a long prompt, hear cancellations.
             if not self._drain() or generation.ended:
+                # The plan has the whole prompt in the context, and it is not there.
+                self._scheduler.cancel(generation, lost=True)
                 return
             logits = self._decode({seq_id: generation.prompt[start : start + N_BATCH]})
             if logits is None:
                 return
         self._next_token(generation, logits[seq_id])
-        self._prefill_cost[0] += len(generation.prompt)
+        self._prefill_cost[0] += len(generation.prompt) - generation.prefilled
         self._prefill_cost[1] += time.perf_counter() - started
 
     def _decode(self, feed: dict[int, list[int]]) -> dict | None:
@@ -1187,6 +1483,8 @@ class BatchedEngine:
             log.exception("decode failed for seq ids %s", sorted(feed))
             for seq_id in feed:
                 self._drop(self._seqs[seq_id], exc)
+                # Its cells are gone, or short of the plan: nothing of it may be kept, also if it had ended.
+                self._scheduler.cancel(self._seqs[seq_id], lost=True)
             return None
 
     def _next_token(self, generation: BatchedGeneration, row) -> None:
@@ -1209,11 +1507,14 @@ class BatchedEngine:
             self._finish(generation, "length")
         else:
             generation.last_token = token
+            if generation.hasher is not None:  # the token is decoded in the next step: the cache may keep the reply too
+                generation.seq.block_keys.extend(generation.hasher.feed([token]))
 
     def _finish(self, generation: BatchedGeneration, reason: str) -> None:
         if tail := generation.matcher.flush():  # text held back as a possible stop sequence; none after a real one
             generation._send(("delta", tail))
-        generation._send(("done", GenResult(len(generation.prompt), generation.completion_tokens, reason)))
+        cached = generation.seq.cached_tokens if self._cache is not None else None
+        generation._send(("done", GenResult(len(generation.prompt), generation.completion_tokens, reason, cached)))
         generation._send(None)
         generation.ended = True
         self._scheduler.finish(generation)  # False when max_tokens ended it: the scheduler counted that itself
