@@ -1,6 +1,6 @@
 # Phase 6 design: KV accounting, prefix cache, admission
 
-Written 2026-12-21 on branch `kv-budget`, before the code, and revised the same day after a cold review and mutation tests (the last two sections say what changed). This is the bookkeeping of Phase 6 as pure logic, the way `server/scheduler.py` was built before the Phase 5 engine: no llama.cpp, no clock, no randomness, so every decision is a deterministic function of the calls made and can be tested to the step. Nothing here has run against a model. What has to be verified on a real context is listed under "To verify on llama.cpp".
+Written 2026-12-21 on branch `kv-budget`, before the code, and revised the same day after a cold review and mutation tests (the last two sections say what changed). This is the bookkeeping of Phase 6 as pure logic, the way `server/scheduler.py` was built before the Phase 5 engine: no llama.cpp, no clock, no randomness, so every decision is a deterministic function of the calls made and can be tested to the step. It was written before anything ran against a model; what had to be verified on a real context is listed, with the results, under "To verify on llama.cpp".
 
 Code: `server/kv.py` (the budget), `server/prefix_cache.py` (hashing, the index of cached blocks, retention, eviction), `server/scheduler.py` (admission, the wait queue). Tests: `tests/test_kv.py`, `tests/test_prefix_cache.py`, `tests/test_scheduler.py`.
 
@@ -220,14 +220,29 @@ In the style of `tests/test_scheduler.py`:
 
 ## To verify on llama.cpp
 
-Nothing below was run; no model may be loaded from this branch while the benchmark runs.
+Written as a list of assumptions before any model was loaded. Checked on 2026-12-24 on branch `prefix-cache`, on the tiny model (qwen3-0.6b-q8) with `n_gpu_layers=0`, llama-cpp-python 0.3.35, before the engine was wired. Each check compares logits rows, and where it can, with a control that makes the same `llama_decode()` calls without the operation under test. **None of the assumptions was false, so the design stands.** `tests/test_prefix_engine.py` keeps the checks that the engine depends on.
 
-1. `seq_cp` over a position range inside the shared buffer adds the seq id and copies nothing, and the cells survive `seq_rm` of the source. This is my reading of llama.cpp, not a measurement.
-2. `kv_unified` gives the same replies on Phi-4-mini (`bench.batch_check --kv-unified`, open since Phase 5).
-3. The shared buffer can place a batch in free cells that are not adjacent. If it needs a run of adjacent cells, a budget equal to `n_ctx` is too optimistic and needs headroom.
-4. With streams: `seq_cp` of a whole stream, `seq_rm` of the tail on the copy, then decoding on both. The engine's `move()` covers copy-then-remove-source; the trimmed copy is new, and so is a copy from a stream that is itself the target of a copy queued in the same step.
-5. Replies after a hit are the replies without one up to float drift. The cells were computed in other company, so near-ties can flip as in Phase 4 and 5; the check has to compare logits, not text.
-6. The largest `n_seq_max` the library accepts (its `LLAMA_MAX_SEQ`).
+A yardstick first, because every number below is read against it. On this model and backend a logits row moves by 0.23 to 0.39 (largest absolute difference over the vocabulary) whenever the shape of the work changes with nothing shared at all: a prompt decoded in two `llama_decode()` calls instead of one (0.25 to 0.27), a token decoded beside another sequence's 44 tokens instead of alone (0.25), the same batch placed at another offset of the shared buffer (0.29). Two prompts that differ in their last 44 tokens are 9.4 apart. When the calls and the layout are the same, the rows are equal to the last bit (0.000000).
+
+1. **True.** `seq_cp` over a position range inside the shared buffer adds the seq id and copies nothing, and the cells survive `seq_rm` of the source.
+   - After `seq_cp(0, 1, 0, 288)` of a 300-token sequence, `seq_pos_max` is 287 for the copy and still 299 for the source; after `seq_rm(0, -1, -1)` the copy still has 287.
+   - Nothing is copied: with 300 cells held, 288 of them shared, 200 more tokens decode into a buffer of 512 cells (500 in use) and the next 13 are refused. A copy would have needed 788.
+   - The cells are the right ones: the rest of the prompt decoded on the copy, after the source is gone, gives the row of the same prompt decoded in two calls on one sequence, exactly (0.000000), and so does the step after it. Against the prompt decoded whole it is 0.27 away, which is the yardstick's split and not the sharing.
+   - The source is not disturbed: its next token decoded beside a sharer equals its next token beside an unrelated sequence of the same size, exactly.
+   - A holder cut in place (`seq_rm(id, 256, -1)`) after the other holder has gone, then given another continuation, is exact too. That is `retain` followed by `move`.
+   - Consequence for the engine: `BatchedLlama.decode()` checked the shared buffer by adding up every sequence's length, which counts a shared cell once per holder. With a cache it has to count cells instead.
+2. **True**, checked earlier and not repeated: `bench/kv_unified_check.py` on Phi-4-mini (NOTES.md, 2026-12-21, step 3) after the RoPE fix. Alone the shared buffer gives the reference's logits exactly; together 14 of 16 replies are identical and the two forks are near-ties.
+3. **True.** The shared buffer places a batch in free cells that are not adjacent: with 240 cells in use and the free ones in runs of 120, 120 and 32, one `llama_decode()` of 250 tokens is accepted, 21 more bring the buffer to 512 of 512, and the 513th is refused (`llama_decode` returns 1). So a budget equal to `n_ctx` needs no headroom. The scattered batch is 0.24 from the same batch in one free run, with the same top token; the same batch in one free run at another offset is 0.29 from it, so that is layout and not scattering. A neighbour whose own cells are in the same place gives exactly the same next token (0.000000) whether the batch beside it was scattered or in one run.
+4. **True**, all of it exact (0.000000) against a control in which every stream decodes its own prompt and is cut in place:
+   - `seq_cp` of a whole stream, `seq_rm` of the copy's tail before any decode has run (it returns true, `seq_pos_max` 255), then one `llama_decode()` with the source's next token and another continuation on the copy;
+   - a chain queued in one step, 0 to 1 and then 1 to 2, each cut to another length, with no decode in between: source, copy, and copy of the copy;
+   - the source dropped and its id given a new prompt in the same `llama_decode()` that performs the copy;
+   - a stream cut in place and continued with other tokens;
+   - a rotation through one free id, all queued before one decode: an entry moved from 1 to 3, a running sequence moved from 2 to 1, a copy of the entry (now at 3) to 2 and cut, and the moved entry used a step later.
+
+   llama.cpp records a stream copy's cells at once and copies the data at the start of the next `llama_decode()`, in the order the copies were asked for, before the batch is written. That is what makes the chain and the reused id work.
+5. **As expected, and the yardstick says what "up to float drift" means here.** A hit gives exactly the row of the same prompt decoded in two calls split at the hit, and that is 0.25 to 0.27 from the prompt decoded whole. So cache on against cache off is compared on logits, with flips allowed only at near-ties: `tests/test_prefix_engine.py` on the tiny model, `bench/prefix_cache_check.py` on Phi-4-mini (NOTES.md).
+6. `llama_max_parallel_sequences()` is **256**. `max_seqs` plus the cache's seq ids has to stay within it; the engine refuses more at startup.
 
 ## Not done, on purpose
 
