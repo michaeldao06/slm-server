@@ -967,11 +967,23 @@ def sequential_replies(engine, params):
 
 
 async def batched_replies(
-    params, max_seqs: int, static: bool = False, moved: list | None = None, prefill_chunk: int = 0, kv_unified: bool = False
+    params,
+    max_seqs: int,
+    static: bool = False,
+    moved: list | None = None,
+    prefill_chunk: int = 0,
+    kv_unified: bool = False,
+    prefix_cache: bool = False,
 ):
     """The replies to CONVERSATIONS, all sent at once. `moved` collects the (from, to) of every seq id move."""
-    scheduler = "static" if static else "continuous"
-    config = replace(TINY_CONFIG, scheduler=scheduler, max_seqs=max_seqs, prefill_chunk=prefill_chunk, kv_unified=kv_unified)
+    config = replace(
+        TINY_CONFIG,
+        scheduler="static" if static else "continuous",
+        max_seqs=max_seqs,
+        prefill_chunk=prefill_chunk,
+        kv_unified=kv_unified,
+        prefix_cache=prefix_cache,
+    )
     engine = build_engine(config)
     await asyncio.to_thread(engine.load)
     if moved is not None:
@@ -996,6 +1008,15 @@ async def test_greedy_replies_match_the_sequential_engine(sequential, static, ma
     # With 4 slots the 6-token reply ends first and the request on id 3 moves into its place. With 2
     # slots that only happens in continuous batching, where a request joins before the long one is done.
     assert bool(moved) == (max_seqs == 4 or (max_seqs == 2 and not static))
+
+
+@needs_tiny_model
+@pytest.mark.parametrize("max_seqs", [1, 2, 4])
+async def test_greedy_replies_with_the_prefix_cache_match_the_sequential_engine(sequential, max_seqs):
+    # The server's default. Only `cached_tokens` may tell the two apart: the sequential engine does not report any.
+    got = await batched_replies(GREEDY, max_seqs, prefix_cache=True)
+    assert all(result.cached_tokens is not None for _, result in got)
+    assert [(text, replace(result, cached_tokens=None)) for text, result in got] == sequential_replies(sequential, GREEDY)
 
 
 @needs_tiny_model
@@ -1032,7 +1053,7 @@ async def test_greedy_replies_with_the_shared_kv_buffer_match_the_sequential_eng
 
 @needs_tiny_model
 async def test_with_the_shared_kv_buffer_a_request_is_still_limited_to_n_ctx_tokens():
-    config = replace(TINY_CONFIG, scheduler="continuous", max_seqs=2, n_ctx=512, kv_unified=True)
+    config = replace(TINY_CONFIG, scheduler="continuous", max_seqs=2, n_ctx=512, kv_unified=True, prefix_cache=False)
     engine = build_engine(config)
     await asyncio.to_thread(engine.load)
     try:
