@@ -183,7 +183,8 @@ async def check(engine, client, model: str, questions: list[str], max_new: int, 
 
 
 async def run(args: argparse.Namespace) -> int:
-    base = replace(Config.from_env(), scheduler=args.scheduler)
+    # Without the prefix cache, or the replies "together" would start from cells the solo runs left.
+    base = replace(Config.from_env(), scheduler=args.scheduler, prefix_cache=False)
     questions = QUESTIONS
     summary, details = [], []
     solo_replies: dict[int, list] = {}

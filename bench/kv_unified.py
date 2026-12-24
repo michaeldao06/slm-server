@@ -132,6 +132,7 @@ async def measure(args: argparse.Namespace) -> int:
         "SLM_SCHEDULER": "continuous",
         "SLM_MAX_SEQS": str(args.clients),
         "SLM_PREFILL_CHUNK": str(args.chunk),
+        "SLM_PREFIX_CACHE": "0",  # off when these results were measured
         "SLM_KV_UNIFIED": "1" if args.layout == "unified" else "0",
     }
     log_path = Path(args.server_log)

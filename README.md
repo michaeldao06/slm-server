@@ -26,9 +26,9 @@ Configuration is by `SLM_*` environment variables (see `server/config.py`), e.g.
 
 `SLM_SCHEDULER` chooses how requests share the model:
 
-- `sequential` (the default): one request at a time, in arrival order. This is the Phase 1 engine and the baseline.
+- `sequential`: one request at a time, in arrival order. This is the Phase 1 engine and the baseline.
 - `static`: up to `SLM_MAX_SEQS` requests are decoded together, and the next batch is admitted only when every request of this one has finished.
-- `continuous`: requests join and leave the running batch at every decode step.
+- `continuous` (the default): requests join and leave the running batch at every decode step.
 
 `SLM_MAX_SEQS` (default 8) is the number of sequences decoded together under `static` and `continuous`. `SLM_N_CTX` stays the limit of one request, prompt and completion together, and every sequence gets that many cells of KV cache: 4 GiB for 8 sequences of 4096 tokens on Phi-4-mini, 8 GiB for 16.
 
@@ -36,7 +36,7 @@ Configuration is by `SLM_*` environment variables (see `server/config.py`), e.g.
 
 `SLM_KV_UNIFIED` (default 0, `continuous` only) gives all sequences one shared KV buffer of `SLM_N_CTX` x `SLM_MAX_SEQS` cells (llama.cpp's `kv_unified`) instead of a stream of `SLM_N_CTX` cells each. The memory is the same and one request is still limited to `SLM_N_CTX` tokens. What changes is how llama.cpp cuts a step into passes over the model: with the shared buffer a prompt chunk and the running requests' tokens are one pass, with a stream per sequence two. It is off by default; what it does to the benchmark is in NOTES.md (Phase 6) and [bench/results/kv_unified.md](bench/results/kv_unified.md).
 
-`SLM_PREFIX_CACHE` (default 0, `continuous` only) keeps the KV cells of finished requests, so a prompt that begins like an earlier one, behind the same system prompt or as the next turn of a chat, decodes only the part that is new. `usage.prompt_tokens_details.cached_tokens` says how much was reused. `SLM_PREFIX_CACHE_ENTRIES` (default 4) is how many finished requests can be kept. Without `SLM_KV_UNIFIED` each costs a stream of `SLM_N_CTX` cells (512 MiB on Phi-4-mini), plus one that stays free: 8 slots and 4 entries are 13 streams, 6.5 GiB. Not benchmarked yet.
+`SLM_PREFIX_CACHE` (on by default under `continuous`, the only mode that has it) keeps the KV cells of finished requests, so a prompt that begins like an earlier one, behind the same system prompt or as the next turn of a chat, decodes only the part that is new. `usage.prompt_tokens_details.cached_tokens` says how much was reused. `SLM_PREFIX_CACHE_ENTRIES` (default 4) is how many finished requests can be kept. Without `SLM_KV_UNIFIED` each costs a stream of `SLM_N_CTX` cells (512 MiB on Phi-4-mini), plus one that stays free: 8 slots and 4 entries are 13 streams, 6.5 GiB. `SLM_PREFIX_CACHE=0` brings that down to 4 GiB, and `SLM_SCHEDULER=sequential` to 0.5. With `SLM_MAX_SEQS=16` the cache would make it 10.5 GiB, so lower the entries or turn it off there.
 
 `SLM_KV_BUDGET_MB` (default none) admits a request only if its prompt plus `max_tokens` fits in that much KV memory beside the running ones. `SLM_MAX_WAITING` (default 0, unbounded) limits the queue: past it a request gets HTTP 503 with `Retry-After` and code `server_overloaded`. Both are for the batching modes.
 
@@ -56,7 +56,7 @@ reply = client.chat.completions.create(
 ## Benchmarking
 
 ```bash
-python -m bench.loadgen bench/scenarios/smoke.json                       # quick harness check
+python -m bench.loadgen bench/scenarios/smoke.json                       # quick harness check, against the running server
 python -m bench.loadgen bench/scenarios/baseline_mix.json --runs 3 --out <name> --note "<server settings>"
 python -m bench.prefill                                                  # prefill tok/s by prompt length
 python -m bench.batch_check                                              # batched vs. alone: the same tokens?
@@ -66,7 +66,7 @@ python -m bench.continuous_check                                         # the b
 python -m bench.compare --out <name> --group "<label>" <mode>=<result> ...  # results side by side, and the chart
 ```
 
-Scenarios are JSON files in `bench/scenarios/`. Each run writes a markdown report, the raw per-request JSON and chart SVGs to `bench/results/`, and never overwrites an existing result. The sequential baseline that later phases are compared against is the flash_attn-on run, [bench/results/flash_attn.md](bench/results/flash_attn.md): 31.5 tok/s aggregate, TTFT p50 31.7 s. [bench/results/baseline.md](bench/results/baseline.md) is the same workload with flash_attn off (28.9 tok/s, TTFT p50 34.6 s), kept as the historical record. Sequential, static and continuous batching are compared on that workload, and on `baseline_mix_c16.json` (the same requests from 16 clients), in [bench/results/phase5.md](bench/results/phase5.md).
+Scenarios are JSON files in `bench/scenarios/`. Each run writes a markdown report, the raw per-request JSON and chart SVGs to `bench/results/`, and never overwrites an existing result. The sequential baseline that later phases are compared against is the flash_attn-on run, [bench/results/flash_attn.md](bench/results/flash_attn.md): 31.5 tok/s aggregate, TTFT p50 31.7 s. [bench/results/baseline.md](bench/results/baseline.md) is the same workload with flash_attn off (28.9 tok/s, TTFT p50 34.6 s), kept as the historical record. Both were measured when `sequential` was the default: to repeat them, start the server with `SLM_SCHEDULER=sequential`. Sequential, static and continuous batching are compared on that workload, and on `baseline_mix_c16.json` (the same requests from 16 clients), in [bench/results/phase5.md](bench/results/phase5.md).
 
 ## Changelog
 

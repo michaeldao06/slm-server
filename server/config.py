@@ -13,7 +13,8 @@ class Config:
     n_ctx: int = 4096
     n_gpu_layers: int = -1
     flash_attn: bool = True
-    scheduler: str = "sequential"  # "sequential" | "static" | "continuous"
+    # "sequential" | "static" | "continuous". Continuous is the default since the GPU night of 2026-12-24.
+    scheduler: str = "continuous"
     max_seqs: int = 8  # sequences decoded together under "static" and "continuous"; each may hold n_ctx tokens
     # "continuous" only: prompt tokens of joining requests per decode step, beside the running requests' tokens.
     # 0 = a joiner's whole prompt at once while the running requests pause (the default: Phase 5.5's gate
@@ -24,8 +25,9 @@ class Config:
     # prefill chunk is then one pass over the model instead of two. Off by default: see NOTES.md, Phase 6.
     kv_unified: bool = False
     # "continuous" only: a request whose prompt begins like an earlier one starts from that one's KV cells
-    # instead of decoding them again (server/prefix_cache.py). Off by default.
-    prefix_cache: bool = False
+    # instead of decoding them again (server/prefix_cache.py). None = on under "continuous", off under the
+    # other two, which have no such cache; __post_init__ puts the answer here, so this reads as a bool.
+    prefix_cache: bool | None = None
     # With prefix_cache: seq ids beyond max_seqs for the prefixes the cache retains, each with room for
     # n_ctx tokens. Without the shared buffer the context has one stream more than max_seqs plus these,
     # kept free so that streams can be reordered (NOTES.md, 2026-12-24).
@@ -44,6 +46,8 @@ class Config:
     def __post_init__(self) -> None:
         if not self.model_id:
             object.__setattr__(self, "model_id", Path(self.model_path).stem)
+        if self.prefix_cache is None:
+            object.__setattr__(self, "prefix_cache", self.scheduler == "continuous")
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -53,10 +57,12 @@ class Config:
             raw = os.environ.get(f"SLM_{f.name.upper()}")
             if raw is None:
                 continue
-            if f.type is bool:
+            if f.type in (bool | None, float | None) and not raw.strip():
+                overrides[f.name] = None
+            elif f.type in (bool, bool | None):
                 overrides[f.name] = raw.lower() in ("1", "true", "yes", "on")
             elif f.type == (float | None):
-                overrides[f.name] = float(raw) if raw.strip() else None
+                overrides[f.name] = float(raw)
             else:
                 overrides[f.name] = f.type(raw)
         return cls(**overrides)

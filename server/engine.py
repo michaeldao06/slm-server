@@ -311,7 +311,7 @@ def check_config(config: Config) -> None:
         if seq_ids > MAX_SEQ_IDS:
             raise ValueError(
                 f"SLM_MAX_SEQS={config.max_seqs} and SLM_PREFIX_CACHE_ENTRIES={config.prefix_cache_entries} need "
-                f"{seq_ids} seq ids, but llama.cpp has {MAX_SEQ_IDS}"
+                f"{seq_ids} seq ids, but llama.cpp has {MAX_SEQ_IDS}. SLM_PREFIX_CACHE=0 turns the cache off"
             )
     if config.kv_budget_mb is not None:
         if sequential:

@@ -69,7 +69,7 @@ Every configuration is measured three times, alternating, each time on a server 
 | `ollama` | this server and Ollama, 8 clients, `baseline_mix` | How do they compare on the same weights and load? |
 | `llama_server` | this server and llama.cpp's `llama-server`, the same | How much does this server add or lose over llama.cpp's own? |
 
-All of this server's runs use the continuous scheduler with 8 slots (1 slot in `quant_sweep`). `SLM_*` variables set in your shell are removed, so every setting not named above is the server's default, `SLM_PREFIX_CACHE_ENTRIES` and `SLM_KV_UNIFIED` included. Each result records the whole config the server reported.
+All of this server's runs use the continuous scheduler with 8 slots (1 slot and no prefix cache in `quant_sweep`). Since 2026-12-24 the prefix cache is on by default, so the `ollama` and `llama_server` jobs measure this server with it. `SLM_*` variables set in your shell are removed, so every setting not named above is the server's default, `SLM_PREFIX_CACHE_ENTRIES` and `SLM_KV_UNIFIED` included. Each result records the whole config the server reported.
 
 ### The gate
 
@@ -152,7 +152,7 @@ In `bench/results/gpu_night/`:
 | `<job>/<fingerprint>/<variant>-r<n>.<time>.log` | the server's output in that attempt |
 | `….failed.json`, `….disturbed.json` | attempts that do not count, with the reason |
 
-A result is reused only while these are unchanged: the server's code, llama-cpp-python's version, `bench/loadgen.py`, `bench/stats.py`, the scenario, the job's settings and the model files (told apart by path, size and modification time, so touching or copying one counts). For `overload`, `ollama` and `llama_server` also `bench/gpu_night.py`, and for the last two the program installed. Otherwise the job starts over in a new `<fingerprint>` folder. A job finished on a later night mixes two sessions, which the `started` column of its table shows.
+A result is reused only while these are unchanged: the server's code, llama-cpp-python's version, `bench/loadgen.py`, `bench/stats.py`, the scenario, the job's settings and the model files (told apart by path, size and modification time, so touching or copying one counts). For `overload`, `ollama` and `llama_server` also `bench/gpu_night.py`, and for the last two the program installed. Otherwise the job starts over in a new `<fingerprint>` folder. The four jobs of 2026-12-24 were measured before the server's default changed, so running the whole queue now would measure them again: use `--only` for the jobs that are left. A job finished on a later night mixes two sessions, which the `started` column of its table shows.
 
 Do not merge, switch branches or edit code in this checkout while the queue runs: it notices, and skips what is left.
 

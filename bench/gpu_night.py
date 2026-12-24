@@ -146,7 +146,7 @@ JOBS = (
         "quant_sweep",
         "1 client, Q4, Q6 and Q8 of one model: how do tokens per second fall as the model gets larger?",
         "baseline_mix.json",
-        tuple(Variant(name, _slm(max_seqs=1), model=model) for name, model in QUANTS.items()),
+        tuple(Variant(name, _slm(max_seqs=1, prefix_cache=0), model=model) for name, model in QUANTS.items()),
         clients=1,
     ),
     Job(

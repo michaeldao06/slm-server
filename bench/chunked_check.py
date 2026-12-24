@@ -138,7 +138,8 @@ async def followed(engine, client, model: str, questions: list[str], ref: dict, 
 
 
 async def run(args: argparse.Namespace) -> int:
-    base = replace(Config.from_env(), scheduler="continuous")
+    # Without the prefix cache: every prompt has to be decoded whole, or in chunks, to be compared.
+    base = replace(Config.from_env(), scheduler="continuous", prefix_cache=False)
     questions = prompts(args.preamble)
     ref = await reference(replace(base, max_seqs=min(args.max_seqs)), questions, args.max_new)
     replies = ref["replies"]

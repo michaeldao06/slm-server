@@ -822,11 +822,14 @@ async def test_disconnect_while_queued_never_reaches_the_model(stream):
 
 
 def test_scheduler_and_max_seqs_come_from_the_environment_and_pick_the_engine(monkeypatch):
-    assert (Config().scheduler, Config().max_seqs) == ("sequential", 8)
-    assert type(build_engine(Config(engine="mock"))) is MockEngine
-    assert type(build_engine(Config())) is LlamaEngine
+    assert (Config().scheduler, Config().max_seqs) == ("continuous", 8)
+    assert build_engine(Config(engine="mock")).name == "mock-continuous"
+    assert build_engine(Config()).name == "llama-continuous"
+    assert type(build_engine(Config(engine="mock", scheduler="sequential"))) is MockEngine
+    assert type(build_engine(Config(scheduler="sequential"))) is LlamaEngine
 
     monkeypatch.setenv("SLM_SCHEDULER", "continuous")
+    monkeypatch.setenv("SLM_PREFIX_CACHE", "0")
     monkeypatch.setenv("SLM_MAX_SEQS", "16")
     monkeypatch.setenv("SLM_ENGINE", "mock")
     config = Config.from_env()
@@ -850,6 +853,7 @@ def test_prefill_chunk_comes_from_the_environment_and_only_continuous_batching_u
     assert build_engine(Config(engine="mock", scheduler="continuous"))._prefill_chunk == 0
 
     monkeypatch.setenv("SLM_SCHEDULER", "continuous")
+    monkeypatch.setenv("SLM_PREFIX_CACHE", "0")
     monkeypatch.setenv("SLM_ENGINE", "mock")
     monkeypatch.setenv("SLM_PREFILL_CHUNK", "512")
     assert build_engine(Config.from_env())._prefill_chunk == 512
@@ -879,6 +883,7 @@ def test_kv_unified_comes_from_the_environment_and_only_continuous_batching_uses
     assert build_engine(llama)._llm.kv_unified is False
 
     monkeypatch.setenv("SLM_SCHEDULER", "continuous")
+    monkeypatch.setenv("SLM_PREFIX_CACHE", "0")
     monkeypatch.setenv("SLM_MAX_SEQS", "16")
     monkeypatch.setenv("SLM_KV_UNIFIED", "1")
     config = Config.from_env()
@@ -925,7 +930,7 @@ async def test_the_engine_logs_the_longest_pause_between_two_tokens_of_a_request
 
 
 async def test_chunk_zero_prefills_every_prompt_whole_while_the_others_wait():
-    engine = build_engine(Config(engine="mock", scheduler="continuous", prefill_chunk=0, max_seqs=2))
+    engine = build_engine(Config(engine="mock", scheduler="continuous", prefill_chunk=0, max_seqs=2, prefix_cache=False))
     calls = []
     decode = engine._llm.decode
     engine._llm.decode = lambda feed: (calls.append({seq: len(tokens) for seq, tokens in feed.items()}), decode(feed))[1]

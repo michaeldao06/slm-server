@@ -7,10 +7,10 @@ slm-server speaks OpenAI's chat completions API for one small local model, Phi-4
 ```bash
 cd slm-server
 source .venv/bin/activate
-SLM_SCHEDULER=continuous python -m server      # http://127.0.0.1:8000, Ctrl-C stops it
+python -m server      # http://127.0.0.1:8000, Ctrl-C stops it
 ```
 
-The server is ready when `GET /healthz` answers. `SLM_SCHEDULER=continuous` lets up to 8 requests run at once (`SLM_MAX_SEQS`). Without it, requests are served one at a time in arrival order. `SLM_PORT` changes the port. The other settings are in `server/config.py`.
+The server is ready when `GET /healthz` answers. Up to 8 requests run at once (`SLM_MAX_SEQS`), and a prompt that begins like an earlier one is only read from where it differs. So put what stays the same first (instructions, tool definitions) and what changes last. The server reserves about 6.5 GiB for this; `SLM_PREFIX_CACHE=0` makes it 4 GiB. `SLM_PORT` changes the port. The other settings are in `server/config.py`.
 
 | | |
 |---|---|

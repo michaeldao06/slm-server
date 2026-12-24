@@ -22,7 +22,7 @@ from bench import batch_check, batch_sweep, compare, continuous_check, kv_layout
 from bench.loadgen import INSTRUCTION, WORDS, Scenario, plan, run_once
 from server.api import create_app
 from server.config import Config
-from server.engine import BatchedEngine, BatchRun, BatchStep, GenResult, MockEngine
+from server.engine import BatchedEngine, BatchRun, BatchStep, GenResult, MockEngine, check_config
 from server.metrics import Metrics
 from server.scheduler import StepResult
 
@@ -851,6 +851,7 @@ async def toy_serving(config):
     the toy model. The sequential engine is played by one slot of it. In the
     second pass the engine takes in its first request only once all 16 have
     arrived, so that what is decoded together does not depend on thread timing."""
+    check_config(config)  # as build_engine() would: the real server must accept what the check asks for
     sequential = config.scheduler == "sequential"
     llm = ToyServedLlama(1 if sequential else config.max_seqs)
     engine = BatchedEngine(llm, config.model_id, 256, static=config.scheduler == "static")

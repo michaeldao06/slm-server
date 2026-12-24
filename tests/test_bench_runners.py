@@ -51,6 +51,7 @@ async def test_a_result_is_written_whole_and_says_which_server_it_measured(runne
     raw = json.loads((tmp_path / "toy.json").read_text())
     assert raw["status"] == "complete" and len(raw["runs"]) == 2 and "median" in raw
     assert raw["meta"]["server"]["config"]["prefill_chunk"] == 16
+    assert raw["meta"]["server"]["config"]["prefix_cache"] is False  # as when the committed results were measured
     assert "prefill_chunk=16" in (tmp_path / "toy.md").read_text()
     assert "# the engine" in (tmp_path / "toy.server.log").read_text()
 

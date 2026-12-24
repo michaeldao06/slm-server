@@ -18,12 +18,37 @@ def anyio_backend():
 
 # --- settings ---
 
-CONTINUOUS = Config(engine="mock", scheduler="continuous")
+CONTINUOUS = Config(engine="mock", scheduler="continuous", prefix_cache=False)
 
 
-def test_the_phase_6_settings_are_off_by_default_and_come_from_the_environment(monkeypatch):
+def test_the_server_starts_with_continuous_batching_and_the_prefix_cache(monkeypatch):
+    for name in ("SLM_SCHEDULER", "SLM_MAX_SEQS", "SLM_PREFIX_CACHE", "SLM_PREFIX_CACHE_ENTRIES"):
+        monkeypatch.delenv(name, raising=False)
+    config = Config.from_env()
+    assert (config.scheduler, config.prefix_cache) == ("continuous", True)
+    engine = build_engine(config)
+    # 8 slots, 4 entries and the stream that stays free: 6.5 GiB on Phi-4-mini, as README says.
+    assert (engine.name, engine._llm.n_seq_max, engine._llm.n_ctx) == ("llama-continuous", 13, 13 * 4096)
+
+
+@pytest.mark.parametrize("scheduler, cache", [("continuous", True), ("static", False), ("sequential", False)])
+def test_unless_it_is_set_the_prefix_cache_is_on_where_there_is_one(monkeypatch, scheduler, cache):
+    monkeypatch.delenv("SLM_PREFIX_CACHE", raising=False)
+    monkeypatch.setenv("SLM_SCHEDULER", scheduler)
+    assert Config.from_env().prefix_cache is cache is Config(scheduler=scheduler).prefix_cache
+    build_engine(Config(engine="mock", scheduler=scheduler))  # SLM_SCHEDULER alone is enough to pick a mode
+
+    monkeypatch.setenv("SLM_PREFIX_CACHE", "")
+    assert Config.from_env().prefix_cache is cache  # empty is unset
+    monkeypatch.setenv("SLM_PREFIX_CACHE", "0")
+    assert Config.from_env().prefix_cache is False
+    monkeypatch.setenv("SLM_PREFIX_CACHE", "1")
+    assert Config.from_env().prefix_cache is True  # asked for: check_config() refuses it if there is none
+
+
+def test_the_phase_6_settings_come_from_the_environment(monkeypatch):
     config = Config()
-    assert (config.prefix_cache, config.prefix_cache_entries, config.kv_budget_mb, config.max_waiting) == (False, 4, None, 0)
+    assert (config.prefix_cache, config.prefix_cache_entries, config.kv_budget_mb, config.max_waiting) == (True, 4, None, 0)
     for name in ("SLM_PREFIX_CACHE", "SLM_PREFIX_CACHE_ENTRIES", "SLM_KV_BUDGET_MB", "SLM_MAX_WAITING"):
         monkeypatch.delenv(name, raising=False)
     assert Config.from_env() == config

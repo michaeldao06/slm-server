@@ -126,6 +126,7 @@ async def measure(args: argparse.Namespace) -> int:
         "SLM_SCHEDULER": "continuous",
         "SLM_MAX_SEQS": str(args.clients),
         "SLM_PREFILL_CHUNK": str(args.chunk),
+        "SLM_PREFIX_CACHE": "0",  # off when these results were measured
     }
     log_path = Path(args.server_log)
     with log_path.open("w") as log:
