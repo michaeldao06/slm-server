@@ -5,6 +5,7 @@ not `own` or descended from it, one of
   - CPU_BUSY_PERCENT of one core or more,
   - a Python process with a memory footprint of PYTHON_BIG_BYTES or more,
   - a test run, a server or a llama.cpp process, whatever it is using.
+The shells and wrappers that started `own` are waiting for it, so their command lines do not count.
 """
 
 import os
@@ -102,12 +103,19 @@ def family(processes: dict[int, Proc], root: int) -> set[int]:
     return found
 
 
+def ancestors(processes: dict[int, Proc], pid: int) -> set[int]:
+    found: set[int] = set()
+    while pid in processes and (pid := processes[pid].ppid) not in found:
+        found.add(pid)
+    return found
+
+
 def busy(
     before: dict[int, Proc], after: dict[int, Proc], seconds: float, own: int, footprints: dict[int, int] | None = None
 ) -> list[tuple[str, int, str]]:
     """(kind, pid, what) for each process outside own's family that disturbs a measurement, given
     two looks at the processes `seconds` apart."""
-    mine = family(after, own)
+    mine, waiting = family(after, own), ancestors(after, own)
     found = []
     for pid, p in after.items():
         if pid in mine:
@@ -115,8 +123,10 @@ def busy(
         name = os.path.basename(p.executable)
         percent = 100 * (p.cpu_s - (before[pid].cpu_s if pid in before else 0.0)) / max(seconds, 1e-9)
         size = (footprints or {}).get(pid, 0)
-        if BUSY.search(p.command) or name in LLAMA or (name == "ollama" and p.command.split()[1:2] == ["runner"]):
-            found.append(("process", pid, f"{pid} is running: {p.command[:100]}"))
+        test_or_server = None if pid in waiting else BUSY.search(p.command)
+        if test_or_server or name in LLAMA or (name == "ollama" and p.command.split()[1:2] == ["runner"]):
+            start = max(0, test_or_server.start() - 60) if test_or_server else 0  # a shell's command line can be long
+            found.append(("process", pid, f"{pid} is running: {p.command[start : start + 100]}"))
         elif percent >= CPU_BUSY_PERCENT:
             found.append(("cpu", pid, f"{pid} {name} is using {percent:.0f}% of a core"))
         elif name.lower().startswith("python") and size >= PYTHON_BIG_BYTES:

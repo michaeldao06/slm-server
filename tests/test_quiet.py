@@ -71,6 +71,19 @@ def test_the_runner_and_what_it_started_are_not_counted():
     assert kinds({}, after, {101: 4 * 2**30}) == []
 
 
+def test_the_shell_that_started_the_runner_is_not_taken_for_a_test_run_but_its_cpu_counts():
+    command = "zsh -c 'pytest -q && python -m bench.gpu_night'"
+    after = {OWN: proc("python -m bench.gpu_night", ppid=50), 50: proc(command, 9.0, ppid=40), 40: proc("caffeinate -is x")}
+    assert kinds({50: proc(command, 9.0)}, after) == []
+    assert kinds({50: proc(command, 0.0)}, after) == [("cpu", 50)]
+
+
+def test_the_reason_shows_the_part_of_a_long_command_that_matched():
+    command = "zsh -c " + "cd /somewhere; " * 20 + "python -m pytest -q"
+    [(_, _, what)] = busy({1: proc(command)}, {1: proc(command)}, 10.0, OWN)
+    assert "python -m pytest -q" in what and len(what) < 130
+
+
 def test_another_projects_python_counts_by_its_memory_and_other_programs_do_not():
     after = {
         1: proc("/usr/bin/Python train.py", executable="/opt/Python.app/Contents/MacOS/Python"),
