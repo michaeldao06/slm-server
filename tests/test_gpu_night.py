@@ -76,7 +76,7 @@ def test_the_queue_is_the_jobs_asked_for():
     assert (job("shared_prompt_c1").clients, job("shared_prompt_c8").clients) == (1, 8)
     assert all(v.env["SLM_SCHEDULER"] == "continuous" for j in night.JOBS for v in j.variants if v.server == "slm")
     for v in job("overload").variants:
-        assert v.env["SLM_KV_BUDGET_MB"] == "1024" and v.env["SLM_MAX_WAITING"] == "4"
+        assert v.env["SLM_KV_BUDGET_MB"] == "1024" and v.env["SLM_MAX_WAITING"] == v.env["SLM_MAX_SEQS"] == "8"
 
 
 def test_a_setting_this_code_does_not_have_skips_the_job():

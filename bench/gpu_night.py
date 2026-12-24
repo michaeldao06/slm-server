@@ -111,7 +111,8 @@ def _slm(**settings) -> dict[str, str]:
 
 
 CACHE = (Variant("off", _slm(prefix_cache=0)), Variant("on", _slm(prefix_cache=1)))
-SMALL = {"kv_budget_mb": 1024, "max_waiting": 4}
+# max_waiting is max_seqs: below that a burst into an idle server is refused while slots are free (docs/phase6-design.md).
+SMALL = {"kv_budget_mb": 1024, "max_waiting": 8}
 QUANTS = {"q4": "phi-4-mini-q4km.gguf", "q6": "phi-4-mini-q6k.gguf", "q8": "phi-4-mini-q8.gguf"}
 
 JOBS = (
