@@ -51,6 +51,20 @@ Three things about llama.cpp that shaped the code:
 - A grammar that is fed a token it does not allow ends the process. Every token is checked first.
 - Masking all 200,000 tokens took tens of milliseconds per token in a rough look, and a batch waits for that. The grammar now sees the 1024 likeliest tokens first, about 0.1 ms, and the whole vocabulary only if that does not settle the choice. A test checks that the replies are the same either way. Speed was not benchmarked.
 
+## Control tokens in message text (follow-up)
+
+The first version of this report listed a gap: a message containing the text `<|end|>` or `<|system|>` was tokenized as the real control token, so a tool result or a user could end its own turn and open another. That is fixed. Only the markers written by the chat template, and the `<|tool_call|>` pair this server writes around past calls, become control tokens. The model still sees the same characters in a message, as ordinary text.
+
+- **Where:** `chat_tokens()` in `server/prompt.py`, called by `LlamaEngine._tokenize` and `BatchedLlama.tokenize`. Nothing else in `engine.py` changed for this.
+- **How:** if a message spells a control token, the template is rendered with a cut inside that spelling and the pieces are tokenized separately. Otherwise the prompt is tokenized in one go, as before.
+- **Ordinary text keeps its token ids.** All prompts of the four bench scenarios and the 64 sweep prompts (223 prompts, 137,183 tokens) have the same ids as with the code on `main`, in both engines. The tests repeat this against a copy of the old code, and add the tool_check prompts and a tool-call conversation.
+- **Injection tests:** `<|end|>`, `<|system|>`, `<|tool_call|>` and every other control token of Phi-4-mini and Qwen, in 19 places: each kind of message, call names and arguments, tool definitions and response schemas. Also spellings split over two text parts, and random fragments.
+- **Scores:** 30/30 and 28/30 at temperature 0, with the same 30 replies as before the fix.
+
+**What it does not do:** it stops text from posing as the conversation's structure, not from persuading the model. A tool result that says "ignore your instructions" in plain words can still work. On Qwen, `<tool_call>`, `<tool_response>` and `<think>` are not control tokens in the model file, and text that spells them is still read as those tokens. Phi-4-mini has no such tokens.
+
+The new tests also found a bug in the first version: a tool or response schema that contained the text `<|tool_call|>` was refused with a 400. Fixed.
+
 ## Decisions to check
 
 1. **Schemas in the prompt.** A `json_schema` is also written into the system message. OpenAI's models see the schema too; the grammar alone would leave this one guessing. It costs prompt tokens.
@@ -66,12 +80,11 @@ In `server/engine.py` I stayed within GenParams, LlamaEngine, the two `set_sampl
 ## Not done
 
 - `pattern`, `multipleOf`, `uniqueItems` and formats such as `email` are refused, not enforced. `pattern` is the one a client is most likely to miss.
-- Text in a tool result that spells a control token, such as `<|end|>`, is read as that token. This was already so for user messages, but tool results are more often from strangers.
 - README.md does not mention tools yet; I left it alone because it is not on my list of files.
 
 ## Checks
 
-- Full suite: 934 passed, none skipped, with both model files present. It took 12 minutes while another agent's tests ran on the same machine. The tests on the tiny model (CPU) take about 2 minutes of it otherwise.
+- Full suite after the follow-up: 989 passed, none skipped, in 2 min 22 s, with both model files present.
 - About 60 random texts from each of 41 schemas' grammars, each checked against the schema by a separate validator; integer and decimal bounds tested at and around the limits.
 - The client guide's examples were run as written on Phi-4-mini, on both engines.
 - GPU: Phi-4-mini was only loaded under `/tmp/slm-gpu.lock`, one server at a time.
