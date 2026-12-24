@@ -26,12 +26,14 @@ from jinja2 import TemplateError
 from .config import Config
 from .engine import BatchedEngine, EngineBase, Event, Generation, GenParams, GenResult, Message, build_engine
 from .metrics import Metrics, server_info
+from .scheduler import QueueFull
 from .schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     Choice,
     ModelCard,
     ModelList,
+    PromptTokensDetails,
     ResponseMessage,
     Usage,
     chunk_body,
@@ -39,6 +41,9 @@ from .schemas import (
 )
 
 log = logging.getLogger("slm.api")
+
+# What a client refused for a full queue is told to wait, in seconds: about a decode step or two under load.
+RETRY_AFTER_S = 1
 
 
 def sse(body: dict) -> str:
@@ -50,6 +55,9 @@ def usage_of(result: GenResult) -> Usage:
         prompt_tokens=result.prompt_tokens,
         completion_tokens=result.completion_tokens,
         total_tokens=result.prompt_tokens + result.completion_tokens,
+        prompt_tokens_details=None
+        if result.cached_tokens is None
+        else PromptTokensDetails(cached_tokens=result.cached_tokens),
     )
 
 
@@ -105,6 +113,19 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
         message = f"{param}: {err['msg']}" if param else err["msg"]
         return JSONResponse(error_body(message, param=param), status_code=400)
 
+    @app.exception_handler(QueueFull)
+    async def queue_full(request, exc: QueueFull):
+        # The engine's queue is at SLM_MAX_WAITING: shed the request instead of letting the queue grow.
+        return JSONResponse(
+            error_body(
+                "The server is overloaded: too many requests are waiting. Try again shortly.",
+                type="server_error",
+                code="server_overloaded",
+            ),
+            status_code=503,
+            headers={"Retry-After": str(RETRY_AFTER_S)},
+        )
+
     @app.exception_handler(Exception)
     async def server_error(request, exc: Exception):
         return JSONResponse(error_body("Internal server error.", type="server_error"), status_code=500)
@@ -135,9 +156,10 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
         )
 
     async def serve(
-        request_id: str, messages: list[Message], params: GenParams, received: float
+        request_id: str, messages: list[Message], params: GenParams, received: float, generation=None
     ) -> AsyncIterator[Event]:
         """Wait for the engine, then yield its events, keeping metrics current.
+        `generation` is the request as a batched engine has taken it already.
 
         Sequential engine: the lock is released when the worker thread exits,
         not when this coroutine does, so a cancelled request can never hand
@@ -147,7 +169,6 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
         admit the request, and `finished` is its slot being free again.
         """
         metrics.requests_active += 1
-        generation = None
         acquired = None
         cancelled_at = None
         completed = False
@@ -156,7 +177,6 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
             metrics.queue_depth += 1
             try:
                 if batched:
-                    generation = engine.start(messages, params)
                     await generation.admitted
                 else:
                     await engine_lock.acquire()
@@ -228,6 +248,7 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
         params: GenParams,
         received: float,
         include_usage: bool,
+        generation=None,
     ) -> StreamingResponse:
         """SSE response. Generation runs in its own task so that a client
         disconnect can cancel it at any point, including while queued."""
@@ -241,7 +262,7 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
         async def produce() -> None:
             try:
                 emit(delta={"role": "assistant", "content": ""})
-                async with aclosing(serve(request_id, messages, params, received)) as events:
+                async with aclosing(serve(request_id, messages, params, received, generation)) as events:
                     async for kind, payload in events:
                         if kind == "delta":
                             emit(delta={"content": payload})
@@ -263,6 +284,8 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
             finally:
                 watcher.cancel()
                 producer.cancel()
+                if generation is not None:
+                    generation.cancel()  # also if serve() never ran; nothing to a request that has ended
 
         producer = asyncio.create_task(produce())
         watcher = asyncio.create_task(cancel_on_disconnect(request, producer))
@@ -298,14 +321,17 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
             log.warning("%s chat template rejected the messages: %s", request_id, exc)
             raise APIError(400, f"The model's chat template rejected the messages: {exc}", param="messages") from exc
         params = gen_params(req, prompt_tokens)
+        # A batched engine takes the request here, before any of the response is sent, so that a full
+        # queue (QueueFull) is a 503 for a streamed request too.
+        generation = engine.start(messages, params) if batched else None
         if req.stream:
             include_usage = req.stream_options is not None and req.stream_options.include_usage
-            return stream_response(request, request_id, messages, params, received, include_usage)
+            return stream_response(request, request_id, messages, params, received, include_usage, generation)
 
         async def complete() -> tuple[str, GenResult]:
             text = []
             result: GenResult | None = None
-            async with aclosing(serve(request_id, messages, params, received)) as events:
+            async with aclosing(serve(request_id, messages, params, received, generation)) as events:
                 async for kind, payload in events:
                     if kind == "delta":
                         text.append(payload)
@@ -323,6 +349,8 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
             return Response(status_code=499)  # the client is gone; nobody reads this
         finally:
             watcher.cancel()
+            if generation is not None:
+                generation.cancel()  # also if serve() never ran; nothing to a request that has ended
         return ChatCompletionResponse(
             id=request_id,
             created=int(time.time()),
