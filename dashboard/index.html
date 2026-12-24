@@ -32,6 +32,7 @@
   #practice, .help, .note { color: var(--muted); font-size: 13px; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; margin-top: 12px; }
   .card { position: relative; display: flex; flex-direction: column; min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+  .card.wide { grid-column: 1 / -1; }
   .help { flex: 1; }
   .values { display: flex; flex-wrap: wrap; column-gap: 18px; }
   .value { display: flex; align-items: baseline; gap: 6px; }
@@ -75,6 +76,11 @@ const percentText = v => Math.round(v * 100) + "%";
 const unreported = "This server mode does not report it.";
 
 const CARDS = [
+  {title: "Wait for the first word", wide: true,
+    help: "Time from sending a request until the first word of its answer, including any wait in line. Shorter is better.",
+    series: [{key: "firstWord", label: "seconds, latest request"}],
+    note: m => typeof m.ttft_ms_last !== "number" ? "No request has had a first word since the server started."
+      : m.requests_active === 0 ? "No request is running. This is from the last one." : ""},
   {title: "Writing speed",
     help: "Text the model produces, averaged over the last 10 seconds. A token is a word or part of a word.",
     series: [{key: "speed", label: "tokens per second"}],
@@ -111,7 +117,9 @@ const number = v => typeof v === "number" ? v : null;
 
 function values(m) {
   const active = number(m?.requests_active), queued = number(m?.queue_depth);
+  const firstWordMs = number(m?.ttft_ms_last);
   return {
+    firstWord: firstWordMs === null ? null : firstWordMs / 1000,
     speed: number(m?.tok_s_10s),
     running: active === null || queued === null ? null : Math.max(active - queued, 0),
     waiting: queued,
@@ -136,6 +144,7 @@ function record(m) {
 function format(card, v) {
   if (v === null) return "no data";
   if (card.percent) return percentText(v);
+  if (v > 0 && v < 0.1) return "under 0.1";
   return v < 10 && !Number.isInteger(v) ? v.toFixed(1) : String(Math.round(v));
 }
 
@@ -167,7 +176,7 @@ function key(index) {
 }
 
 function build(card) {
-  const box = html("section", "card");
+  const box = html("section", card.wide ? "card wide" : "card");
   const row = html("div", "values");
   card.numbers = card.series.map((series, i) => {
     const value = html("div", "value");
