@@ -1036,6 +1036,67 @@ def test_shared_and_trimmed_cells_give_the_logits_of_a_sequence_that_decoded_the
 
 
 @needs_tiny_model
+def test_a_stream_copy_that_is_still_queued_harms_nothing_that_happens_before_the_next_decode(pieces):
+    """With a stream per sequence llama.cpp copies at the start of the next llama_decode(). The engine can
+    get to that decode by other ways than the design's list had measured: the target cleared and reused, a
+    second copy chained from the target, a decode that llama.cpp refuses in between (the cold review's F1)."""
+    prefix, rest, other = pieces
+    with fresh(3, False) as llm:  # the controls: the same calls, and nothing copied
+        llm.decode({0: prefix})
+        llm.decode({0: rest})
+        beside = llm.decode({1: other})[1].copy()  # a prompt of its own in stream 1
+    with fresh(3, False) as llm:
+        llm.decode({0: prefix})
+        behind = llm.decode({0: other})[0].copy()  # the prefix, then these tokens
+    assert np.abs(beside - behind).max() > 5 * LAYOUT
+
+    def start():
+        llm.decode({0: prefix})
+        llm.decode({0: rest})
+        llm.share(0, 1, 64)  # queued
+
+    def refused(seq):
+        """A llama_decode() that llama.cpp refuses itself: more tokens than a stream has cells."""
+        llm.n_ctx_seq, cells = 10**6, llm.n_ctx_seq
+        try:
+            with pytest.raises(RuntimeError, match="llama_decode returned"):
+                llm.decode({seq: (prefix + rest) * 3})
+        finally:
+            llm.n_ctx_seq = cells
+        assert llm._n_past[seq] == 0
+
+    with fresh(3, False) as llm:  # the target is cleared before the copy has run, and gets a prompt of its own
+        start()
+        llm.clear(1)
+        assert np.abs(llm.decode({1: other})[1] - beside).max() < SAME
+    with fresh(3, False) as llm:  # cleared, and copied into again
+        start()
+        llm.clear(1)
+        llm.share(0, 1, 64)
+        assert np.abs(llm.decode({1: other})[1] - behind).max() < SAME
+    with fresh(3, False) as llm:  # a second copy from the target of the first, which then goes, with no decode yet
+        start()
+        llm.share(1, 2, 64)
+        llm.clear(1)
+        llm.move(0, 1)
+        assert np.abs(llm.decode({2: other})[2] - behind).max() < SAME
+        assert llm._n_past == [0, 100, 76]
+    with fresh(3, False) as llm:  # llama.cpp refuses a batch of another sequence while the copy is queued
+        start()
+        refused(2)
+        assert np.abs(llm.decode({1: other})[1] - behind).max() < SAME
+    with fresh(3, False) as llm:  # it refuses a batch of the target itself, and the seq id starts again
+        start()
+        refused(1)
+        llm.share(0, 1, 64)
+        assert np.abs(llm.decode({1: other})[1] - behind).max() < SAME
+    with fresh(3, False) as llm:  # the same, and the seq id gets a prompt of its own
+        start()
+        refused(1)
+        assert np.abs(llm.decode({1: other})[1] - beside).max() < SAME
+
+
+@needs_tiny_model
 def test_cells_with_two_seq_ids_are_one_cell_of_the_shared_buffer(pieces):
     prefix, rest, other = pieces
     with fresh(3, unified=True, cells=256) as llm:  # llama.cpp rounds the buffer up to a multiple of 256

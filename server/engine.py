@@ -1291,6 +1291,8 @@ class BatchedEngine:
     def _submit(self, generation: BatchedGeneration) -> None:
         try:
             generation.prompt = self._llm.tokenize(generation.messages)
+            if not generation.prompt:
+                raise ValueError("the request has no prompt tokens")
             needed = len(generation.prompt) + generation.params.max_tokens
             if needed > self.n_ctx:
                 raise ValueError(f"the request needs {needed} tokens but a sequence has {self.n_ctx}")
