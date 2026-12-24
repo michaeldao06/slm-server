@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model server: live view</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f9f9f9; --surface: #ffffff; --text: #191919; --muted: #666666;
+    --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11, 11, 11, 0.10);
+    --series-1: #257de0; --series-2: #f47230; --good: #0aac23; --critical: #dc3c3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #0b0b0b; --surface: #191919; --text: #efefef; --muted: #9c9c9c;
+      --grid: #303030; --axis: #474747; --border: rgba(255, 255, 255, 0.10);
+      --series-1: #338ced; --series-2: #e76624;
+    }
+  }
+  body { margin: 0; background: var(--page); color: var(--text); font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 16px; margin: 0; }
+  p { margin: 0 0 4px; }
+  #status { display: flex; align-items: center; gap: 8px; }
+  #status::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+  #status.up::before { background: var(--good); }
+  #status.down { font-weight: 600; border: 2px solid var(--critical); border-radius: 6px; padding: 8px 10px; }
+  #status.down::before { background: var(--critical); }
+  #practice, .help, .note { color: var(--muted); font-size: 13px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; margin-top: 12px; }
+  .card { position: relative; display: flex; flex-direction: column; min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+  .help { flex: 1; }
+  .values { display: flex; flex-wrap: wrap; column-gap: 18px; }
+  .value { display: flex; align-items: baseline; gap: 6px; }
+  .number { font-size: 30px; font-weight: 600; }
+  .label { color: var(--muted); font-size: 13px; }
+  .key { align-self: center; width: 12px; height: 3px; border-radius: 2px; flex: none; }
+  .note { min-height: 18px; }
+  svg { display: block; width: 100%; height: 150px; overflow: visible; touch-action: pan-y; }
+  svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .tip { position: absolute; bottom: 36px; pointer-events: none; white-space: nowrap; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+  .tip div { display: flex; align-items: center; gap: 6px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Language model server: live view</h1>
+  <p id="status" role="status">Connecting to the server...</p>
+  <p id="mode"></p>
+  <p id="practice" hidden>Practice mode: a stand-in is answering, not a real model, so these numbers do not show real speed.</p>
+  <div class="cards" id="cards"></div>
+</main>
+<script>
+"use strict";
+const WINDOW_MS = 5 * 60 * 1000;
+const POLL_MS = 1000;
+const GAP_MS = 3500;
+const HEIGHT = 150, LEFT = 34, RIGHT = 6, TOP = 20, BOTTOM = 18;
+
+const MODES = {
+  sequential: {short: "one at a time", long: "One request at a time (sequential).",
+    help: "The model finishes each request before it starts the next one."},
+  static: {short: "in groups", long: "Requests in groups (static batching).",
+    help: "A group is answered together, and the next group waits until all of it is done."},
+  continuous: {short: "several at once", long: "Several requests at once (continuous batching).",
+    help: "Requests share the model, and a new one joins as soon as a place is free."},
+};
+
+const percentText = v => Math.round(v * 100) + "%";
+const unreported = "This server mode does not report it.";
+
+const CARDS = [
+  {title: "Writing speed",
+    help: "Text the model produces, averaged over the last 10 seconds. A token is a word or part of a word.",
+    series: [{key: "speed", label: "tokens per second"}],
+    note: () => ""},
+  {title: "Requests",
+    help: "A request is one question sent to the model. It is being answered or waiting its turn.",
+    series: [{key: "running", label: "being answered"}, {key: "waiting", label: "waiting in line"}],
+    note: m => !m.max_seqs ? "" : m.max_seqs === 1 ? "It answers one at a time." : `It can answer ${m.max_seqs} at once.`},
+  {title: "Memory in use", percent: true,
+    help: "Share of the model's conversation memory (KV cache) set aside for requests being answered.",
+    series: [{key: "kv", label: "set aside"}],
+    note: m => !m.kv ? unreported
+      : typeof m.kv_usage !== "number" ? "No memory limit is set."
+      : m.kv.cached_tokens > 0 ? `Another ${percentText(m.kv.cached_tokens / m.kv.capacity_tokens)} keeps earlier text for reuse.`
+      : ""},
+  {title: "Reuse of earlier text", percent: true,
+    help: "Share of requests since the server started that skipped re-reading text it had seen (cache hit rate).",
+    series: [{key: "cache", label: "of requests"}],
+    note: m => !m.kv ? unreported
+      : !m.kv.cache ? "Reuse is not switched on in this server."
+      : typeof m.cache_hit_rate !== "number" ? "No request could have reused anything yet."
+      : ""},
+];
+
+const samples = [];  // one per poll; every value is null when the server did not answer
+const starts = [];   // the first answer and every restart since, to mark on the charts
+let latest = null;   // the last poll's /metrics, null if it failed
+let previous = null; // the last /metrics received at all
+let heardAt = null;
+let polled = false;
+
+const modeOf = m => MODES[m.server?.config?.scheduler] ?? {short: m.engine, long: `${m.engine}.`, help: ""};
+const number = v => typeof v === "number" ? v : null;
+
+function values(m) {
+  const active = number(m?.requests_active), queued = number(m?.queue_depth);
+  return {
+    speed: number(m?.tok_s_10s),
+    running: active === null || queued === null ? null : Math.max(active - queued, 0),
+    waiting: queued,
+    kv: number(m?.kv_usage),
+    cache: number(m?.cache_hit_rate),
+  };
+}
+
+function record(m) {
+  const t = Date.now();
+  latest = m;
+  polled = true;
+  samples.push({t, ...values(m)});
+  while (samples[0].t < t - WINDOW_MS - POLL_MS) samples.shift();
+  if (!m) return;
+  if (!previous || m.uptime_s < previous.uptime_s || m.engine !== previous.engine) starts.push({t, label: modeOf(m).short});
+  previous = m;
+  heardAt = t;
+  while (starts.length > 1 && starts[1].t < t - WINDOW_MS) starts.shift();
+}
+
+function format(card, v) {
+  if (v === null) return "–";
+  if (card.percent) return percentText(v);
+  return v < 10 && !Number.isInteger(v) ? v.toFixed(1) : String(Math.round(v));
+}
+
+function niceMax(v) {
+  for (let scale = 1; ; scale *= 10)
+    for (const step of [2, 4, 6, 8, 10])
+      if (step * scale >= v) return step * scale;
+}
+
+function html(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function shape(parent, tag, attributes, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  if (text !== undefined) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+
+function key(index) {
+  const node = html("span", "key");
+  node.style.background = `var(--series-${index + 1})`;
+  return node;
+}
+
+function build(card) {
+  const box = html("section", "card");
+  const row = html("div", "values");
+  card.numbers = card.series.map((series, i) => {
+    const value = html("div", "value");
+    const figure = html("span", "number", "–");
+    value.append(key(i), figure, html("span", "label", series.label));
+    row.append(value);
+    return figure;
+  });
+  card.noteLine = html("p", "note");
+  card.svg = shape(box, "svg", {tabindex: 0, role: "img"});
+  card.tip = html("div", "tip");
+  card.tip.hidden = true;
+  card.pointer = null;
+  box.replaceChildren(html("h2", "", card.title), html("p", "help", card.help), row, card.noteLine, card.svg, card.tip);
+  document.getElementById("cards").append(box);
+
+  const point = x => { card.pointer = x; draw(card); };
+  card.svg.addEventListener("pointermove", e => point(e.clientX - card.svg.getBoundingClientRect().left));
+  card.svg.addEventListener("pointerleave", () => point(null));
+  card.svg.addEventListener("blur", () => point(null));
+  card.svg.addEventListener("keydown", e => {
+    const step = {ArrowLeft: -1, ArrowRight: 1}[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const width = card.svg.clientWidth - LEFT - RIGHT;
+    const from = card.pointer ?? card.svg.clientWidth - RIGHT;
+    point(Math.min(Math.max(from + step * width * 5000 / WINDOW_MS, LEFT), LEFT + width));
+  });
+}
+
+function draw(card) {
+  const svg = card.svg, width = svg.clientWidth || 300;
+  const now = samples.length ? samples[samples.length - 1].t : Date.now();
+  const from = now - WINDOW_MS;
+  const shown = samples.filter(s => s.t >= from);
+  const max = card.percent ? 1 : niceMax(Math.max(0, ...shown.flatMap(s => card.series.map(k => s[k.key] ?? 0))));
+  const x = t => LEFT + (t - from) / WINDOW_MS * (width - LEFT - RIGHT);
+  const y = v => HEIGHT - BOTTOM - Math.min(v / max, 1) * (HEIGHT - TOP - BOTTOM);
+  svg.replaceChildren();
+
+  for (const tick of [0, max / 2, max]) {
+    shape(svg, "line", {x1: LEFT, x2: width - RIGHT, y1: y(tick), y2: y(tick), stroke: tick ? "var(--grid)" : "var(--axis)"});
+    shape(svg, "text", {x: LEFT - 5, y: y(tick) + 4, "text-anchor": "end"}, card.percent ? percentText(tick) : String(tick));
+  }
+  shape(svg, "text", {x: LEFT, y: HEIGHT - 3}, "5 minutes ago");
+  shape(svg, "text", {x: width - RIGHT, y: HEIGHT - 3, "text-anchor": "end"}, "now");
+
+  starts.forEach((start, i) => {
+    const at = x(Math.max(start.t, from));
+    if (i > 0 && start.t > from)
+      shape(svg, "line", {x1: at, x2: at, y1: 4, y2: HEIGHT - BOTTOM, stroke: "var(--muted)", "stroke-width": 1.5, "stroke-dasharray": "6 4"});
+    const room = start.label.length * 6 + 8;
+    const next = starts[i + 1];
+    if (next && x(next.t) - at < room) return;
+    const flip = at + room > width;
+    shape(svg, "text", {x: flip ? at - 4 : at + 4, y: 11, "text-anchor": flip ? "end" : "start"}, start.label);
+  });
+
+  card.series.forEach((series, i) => {
+    const color = `var(--series-${i + 1})`;
+    const runs = [];
+    let run = [];
+    for (const s of shown) {
+      const v = s[series.key];
+      if (run.length && (v === null || s.t - run[run.length - 1].t > GAP_MS)) { runs.push(run); run = []; }
+      if (v !== null) run.push({t: s.t, v});
+    }
+    if (run.length) runs.push(run);
+    let path = "";
+    for (const points of runs) {
+      if (points.length === 1) shape(svg, "circle", {cx: x(points[0].t), cy: y(points[0].v), r: 1.5, fill: color});
+      else path += "M" + points.map(p => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join("L");
+    }
+    shape(svg, "path", {d: path, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round"});
+    const end = shown.length ? shown[shown.length - 1][series.key] : null;
+    if (end !== null) shape(svg, "circle", {cx: x(now), cy: y(end), r: 4, fill: color, stroke: "var(--surface)", "stroke-width": 2});
+  });
+
+  svg.setAttribute("aria-label", `${card.title} over the last 5 minutes. Now: ` +
+    card.series.map((s, i) => `${card.numbers[i].textContent} ${s.label}`).join(", "));
+
+  card.tip.hidden = card.pointer === null || !shown.length;
+  if (card.tip.hidden) return;
+  const time = from + (card.pointer - LEFT) / (width - LEFT - RIGHT) * WINDOW_MS;
+  const near = shown.reduce((a, b) => Math.abs(b.t - time) < Math.abs(a.t - time) ? b : a);
+  const at = x(near.t);
+  shape(svg, "line", {x1: at, x2: at, y1: TOP, y2: HEIGHT - BOTTOM, stroke: "var(--muted)"});
+  const rows = card.series.map((series, i) => {
+    const row = html("div");
+    row.append(key(i), html("strong", "", format(card, near[series.key])), html("span", "label", series.label));
+    return row;
+  });
+  const ago = Math.round((now - near.t) / 1000);
+  card.tip.replaceChildren(...rows, html("span", "label", ago ? `${ago} seconds ago` : "now"));
+  const onRight = at > width / 2;
+  card.tip.style.left = `${svg.offsetLeft + (onRight ? at - card.tip.offsetWidth - 8 : at + 8)}px`;
+}
+
+function render() {
+  const status = document.getElementById("status");
+  if (polled) {
+    status.className = latest ? "up" : "down";
+    const silent = heardAt ? ` Last answer ${Math.round((Date.now() - heardAt) / 1000)} seconds ago.` : "";
+    const text = latest ? "Connected. Updated every second." : `The server is not answering.${silent} Trying again every second.`;
+    if (status.textContent !== text) status.textContent = text;
+  }
+  if (latest) {
+    const mode = modeOf(latest);
+    document.getElementById("mode").replaceChildren(html("strong", "", mode.long), ` ${mode.help}`);
+    document.getElementById("practice").hidden = latest.server?.config?.engine !== "mock";
+  }
+  const current = values(latest);
+  for (const card of CARDS) {
+    card.series.forEach((series, i) => { card.numbers[i].textContent = format(card, current[series.key]); });
+    card.noteLine.textContent = latest ? card.note(latest) : "";
+    draw(card);
+  }
+}
+
+async function poll() {
+  const started = Date.now();
+  let body = null;
+  try {
+    const reply = await fetch("/metrics", {cache: "no-store", signal: AbortSignal.timeout(2000)});
+    if (reply.ok) body = await reply.json();
+  } catch {
+    // no answer, or not JSON: body stays null
+  }
+  record(body);
+  render();
+  setTimeout(poll, Math.max(0, POLL_MS - (Date.now() - started)));
+}
+
+CARDS.forEach(build);
+render();
+addEventListener("resize", render);
+poll();
+</script>
+</body>
+</html>

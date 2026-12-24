@@ -17,10 +17,11 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from jinja2 import TemplateError
 
 from .config import Config
@@ -39,6 +40,8 @@ from .schemas import (
 )
 
 log = logging.getLogger("slm.api")
+
+DASHBOARD = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
 
 
 def sse(body: dict) -> str:
@@ -339,6 +342,10 @@ def create_app(config: Config, engine: EngineBase | BatchedEngine | None = None)
     @app.get("/v1/models", response_model=ModelList)
     async def models():
         return ModelList(data=[ModelCard(id=engine.model_id, created=started)])
+
+    @app.get("/dashboard")
+    async def dashboard():
+        return FileResponse(DASHBOARD, headers={"Cache-Control": "no-cache"})
 
     @app.get("/healthz")
     async def healthz():
