@@ -1265,3 +1265,7 @@ Written and committed before the run. The command is `python -m bench.gpu_night 
 **The bar** (Michael's, set before measuring): every 503 arrives within 1 second. It is read from `latency_s` of the requests with the outcome `rejected`, all six bursts together. On the night 115 of 307 missed it.
 
 Claude's prediction: it is met, with the slowest 503 at about 0.1 s and none over 0.3 s. Each burst completes 16 and refuses 48, since an idle server now takes 8 for its slots and 8 for the queue before it refuses, and the clients that were refused use up the rest of the 64 before a slot comes free. On the night the bursts completed 9 to 16. The gate's own clause (each request completes or gets a clean 503, the server survives) passes.
+
+## 2026-12-24 — The overload run after the fixes: not measured yet
+
+Started once by Claude at 19:57 and stopped at 20:16 at Michael's request, before any measurement: the Mac was in use, with Steam, VS Code and WindowServer each at 25 to 53% of a core. Michael will run it later. The prediction and the bar above (every 503 within 1 second) stand as written.

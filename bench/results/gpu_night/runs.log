@@ -284,3 +284,23 @@
 2026-12-24 09:34:59 quant_sweep: skipped: model files missing: /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q6k.gguf, /Users/michaeldao/Documents/MyProjects/slm-server/models/phi-4-mini-q8.gguf
 2026-12-24 09:34:59 ollama: skipped: ollama is not installed
 2026-12-24 09:34:59 llama_server: skipped: llama-server is not installed
+2026-12-24 19:57:04 overload: cache_off, result 1 of 3
+2026-12-24 19:57:10 waiting: 389 WindowServer is using 53% of a core; 41651 Code Helper is using 40% of a core; 47835 Steam Helper is using 37% of a core
+2026-12-24 19:58:13 waiting: 389 WindowServer is using 52% of a core; 41651 Code Helper is using 47% of a core; 47835 Steam Helper is using 37% of a core
+2026-12-24 19:59:16 waiting: 389 WindowServer is using 51% of a core; 41651 Code Helper is using 47% of a core; 47835 Steam Helper is using 37% of a core
+2026-12-24 20:00:19 waiting: 389 WindowServer is using 57% of a core; 41651 Code Helper is using 38% of a core; 47835 Steam Helper is using 44% of a core
+2026-12-24 20:01:22 waiting: 389 WindowServer is using 53% of a core; 41651 Code Helper is using 45% of a core; 47835 Steam Helper is using 46% of a core; 47840 Steam Helper is using 26% of a core
+2026-12-24 20:02:26 waiting: 389 WindowServer is using 52% of a core; 41651 Code Helper is using 46% of a core; 47835 Steam Helper is using 46% of a core; 47840 Steam Helper is using 26% of a core
+2026-12-24 20:03:29 waiting: 389 WindowServer is using 48% of a core; 41651 Code Helper is using 46% of a core; 47835 Steam Helper is using 48% of a core
+2026-12-24 20:04:32 waiting: 389 WindowServer is using 52% of a core; 41651 Code Helper is using 46% of a core; 47835 Steam Helper is using 47% of a core
+2026-12-24 20:05:35 waiting: 389 WindowServer is using 49% of a core; 41651 Code Helper is using 46% of a core; 47835 Steam Helper is using 46% of a core
+2026-12-24 20:06:38 waiting: 389 WindowServer is using 48% of a core; 41651 Code Helper is using 46% of a core; 47835 Steam Helper is using 47% of a core
+2026-12-24 20:07:41 waiting: 389 WindowServer is using 45% of a core; 41651 Code Helper is using 47% of a core; 47835 Steam Helper is using 48% of a core
+2026-12-24 20:08:44 waiting: 389 WindowServer is using 46% of a core; 41651 Code Helper is using 44% of a core; 47835 Steam Helper is using 47% of a core
+2026-12-24 20:09:47 waiting: 389 WindowServer is using 47% of a core; 41651 Code Helper is using 45% of a core; 47835 Steam Helper is using 47% of a core
+2026-12-24 20:10:50 waiting: 389 WindowServer is using 52% of a core; 41651 Code Helper is using 47% of a core; 47835 Steam Helper is using 47% of a core
+2026-12-24 20:11:53 waiting: 389 WindowServer is using 47% of a core; 41651 Code Helper is using 48% of a core; 47835 Steam Helper is using 48% of a core
+2026-12-24 20:12:57 waiting: 389 WindowServer is using 44% of a core; 41651 Code Helper is using 47% of a core; 47835 Steam Helper is using 48% of a core
+2026-12-24 20:14:00 waiting: 389 WindowServer is using 53% of a core; 41651 Code Helper is using 49% of a core; 47835 Steam Helper is using 36% of a core
+2026-12-24 20:15:03 waiting: 389 WindowServer is using 48% of a core; 41651 Code Helper is using 46% of a core; 47840 Steam Helper is using 27% of a core
+2026-12-24 20:16:06 waiting: 389 WindowServer is using 50% of a core; 41651 Code Helper is using 47% of a core
