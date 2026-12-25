@@ -73,6 +73,7 @@ RUN_LIMIT_S = 45 * 60
 STOP_LIMIT_S = 60
 REQUEST_LIMIT_S = 600  # one request of the overload burst
 DISTURBED_RETRIES = 2
+ATTEMPT_TIME = "%Y%m%d-%H%M%S-%f"  # in the name of an attempt's log: when it began
 SERVER_ENV: dict[str, str] = {}  # tests put the mock engine here
 OLLAMA_MODEL = "slm-night-phi4-mini"
 COMMANDS = {"ollama": "ollama", "llama_server": "llama-server"}
@@ -458,23 +459,25 @@ async def overload(client: httpx.AsyncClient, server: Server, scenario: Scenario
     return {"requests": outcomes, **counts, "survived": lost is None, "why_not": lost}
 
 
-async def load(job: Job, variant: Variant, server: Server) -> dict:
+async def load(job: Job, variant: Variant, server: Server) -> tuple[dict, str | None]:
+    """The run, and why it does not count if it does not."""
+    why = None
     scenario = scenario_of(job)
     limits = httpx.Limits(max_connections=scenario.concurrency + 2)
     timeout = httpx.Timeout(None, connect=10.0)
     async with httpx.AsyncClient(base_url=server.url, limits=limits, timeout=timeout) as client:
         if job.overload:
-            return await overload(client, server, scenario)
+            return await overload(client, server, scenario), None
         if variant.server == "slm":
             run = await run_once(client, server.model, scenario)
             if run["problems"]:
-                raise RuntimeError(f"the server was not this runner's alone: {'; '.join(run['problems'])}")
+                why = f"the server was not this runner's alone: {'; '.join(run['problems'])}"
             run["metrics_after"] = (await client.get("/metrics")).json()
         else:
             run = await run_external(client, server.model, scenario)
     if errors := [r["error"] for r in run["requests"] if r["error"]]:
-        raise RuntimeError(f"{len(errors)} of {len(run['requests'])} requests failed, the first: {errors[0]}")
-    return run
+        why = f"{len(errors)} of {len(run['requests'])} requests failed, the first: {errors[0]}"
+    return run, why
 
 
 def describe_memory(memory: dict) -> str:
@@ -496,7 +499,7 @@ def measure(job: Job, variant: Variant, machine: quiet.Machine, say, log: Path) 
         before = machine.memory()
         say(f"before the run: {describe_memory(before)}")
         with quiet.watching(machine, os.getpid(), say) as disturbances:
-            run = asyncio.run(asyncio.wait_for(load(job, variant, server), RUN_LIMIT_S))
+            run, why = asyncio.run(asyncio.wait_for(load(job, variant, server), RUN_LIMIT_S))
         after = machine.memory()
         say(f"after the run: {describe_memory(after)}")
     return {
@@ -507,9 +510,10 @@ def measure(job: Job, variant: Variant, machine: quiet.Machine, say, log: Path) 
         "scenario": asdict(scenario_of(job)),
         "gpu_percent_before": gpu,
         "memory": {"before": before, "after": after},
-        # The overload burst is not timed, so what else ran beside it does not spoil it.
+        # The gate does not time the overload burst, so what else ran beside it does not spoil it.
         "disturbed": [] if job.overload else disturbances,
         "run": run,
+        "why": why,
     }
 
 
@@ -536,7 +540,7 @@ def run_job(job: Job, machine: quiet.Machine, say, started_with: str) -> str:
         name = f"{variant.name}-r{rep}"
         for _ in range(1 + DISTURBED_RETRIES):
             say(f"{job.name}: {variant.name}, result {rep} of {REPS}")
-            attempt = f"{name}.{datetime.now():%Y%m%d-%H%M%S-%f}"
+            attempt = f"{name}.{datetime.now():{ATTEMPT_TIME}}"
             record = {"job": job.name, "variant": variant.name, "rep": rep, "settings": variant.env, "log": f"{attempt}.log"}
             if code_state() != started_with or fingerprint(job) != folder.name:
                 return changed
@@ -548,6 +552,9 @@ def run_job(job: Job, machine: quiet.Machine, say, started_with: str) -> str:
                 return f"skipped: {why}"
             except Exception as exc:
                 why = f"{type(exc).__name__}: {exc}"
+                write_json(folder / f"{attempt}.failed.json", {**record, "status": "failed", "why": why})
+                return f"failed: {name}: {why}"
+            if why := record.pop("why"):
                 write_json(folder / f"{attempt}.failed.json", {**record, "status": "failed", "why": why})
                 return f"failed: {name}: {why}"
             if code_state() != started_with or fingerprint(job) != folder.name:
@@ -668,11 +675,13 @@ def job_table(job: Job, results: dict[str, list[dict]]) -> str:
         if job.overload:
             runs = [record["run"] for record in records]
             cells = [str(sum(run[key] for run in runs)) for key in ("completed", "rejected", "unclean")]
-            rows.append([name, str(len(records)), *cells, str(sum(run["survived"] for run in runs))])
+            refused = [r["latency_s"] for run in runs for r in run["requests"] if r["outcome"] == "rejected"]
+            slowest = f"{max(refused):.2f}" if refused else "n/a"
+            rows.append([name, str(len(records)), *cells, str(sum(run["survived"] for run in runs)), slowest])
             continue
         numbers = stats.median_summary([record["run"]["summary"] for record in records])
         median = lambda key, fmt: fmt.format(numbers[key]) if key in numbers else "n/a"
-        started = sorted(record["meta"]["date"][5:16].replace("T", " ") for record in records)
+        started = sorted(f"{datetime.strptime(r['log'].split('.')[1], ATTEMPT_TIME):%m-%d %H:%M}" for r in records)
         requests = [r for record in records for r in record["run"]["requests"]]
         tokens = statistics.mean(r["prompt_tokens"] for r in requests)
         cached = [r["cached_tokens"] for r in requests if r.get("cached_tokens") is not None]
@@ -695,7 +704,7 @@ def job_table(job: Job, results: dict[str, list[dict]]) -> str:
             row.append("n/a" if decode is None else f"{decode * size:.0f}")
         rows.append(row)
     if job.overload:
-        header = ["variant", "results", "completed", "refused (503)", "unclean", "runs survived"]
+        header = ["variant", "results", "completed", "refused (503)", "unclean", "runs survived", "slowest 503 (s)"]
     else:
         header = ["variant", "results", "tok/s", "TTFT p50 (s)", "slowest short (s)", "decode tok/s", "prompt tokens", "cached tokens"]
         header += ["model GB", "swapped out (MB)", "started"]
@@ -729,12 +738,28 @@ def listing(jobs) -> str:
     return "\n".join(lines)
 
 
-def refusal() -> str | None:
+def unpredicted(jobs) -> list[str]:
+    """The jobs without a prediction. One counts from the commit that adds its heading to NOTES.md, and until
+    there are results of other code: it was made for those."""
+    written = _out("git", "log", "-1", "--format=%ct", f"-G^#+ .*{PREDICTION}", "--", "NOTES.md").strip()
+    found = []
+    for job in jobs:
+        older = [p for p in (RESULTS / job.name).glob("*/*-r?.json") if p.parent != folder_of(job)]
+        dates = [datetime.fromisoformat(json.loads(p.read_text())["meta"]["date"]).timestamp() for p in older]
+        if not written or max(dates, default=0) > int(written):
+            found.append(job.name)
+    return found
+
+
+def refusal(jobs) -> str | None:
     """Why nothing at all should be measured from this tree."""
     if dirty := _out("git", "status", "--porcelain", "--", *DIRTY_PATHSPEC, "bench/scenarios/"):
         return f"uncommitted changes in the code a result depends on:\n{dirty}"
-    if PREDICTION not in (REPO / "NOTES.md").read_text():
-        return f'no prediction: write one in NOTES.md under a heading with "{PREDICTION}" before measuring'
+    if names := unpredicted(jobs):
+        return (
+            f"no prediction for {', '.join(names)}: before measuring, write one in NOTES.md under a new heading with "
+            f'"{PREDICTION}", and commit it'
+        )
     return None
 
 
@@ -778,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.list:
         print(listing(jobs))
         return 0
-    if why := refusal():
+    if why := refusal(jobs):
         print(why, file=sys.stderr)
         return 3
     for number in (signal.SIGTERM, signal.SIGHUP):

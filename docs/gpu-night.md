@@ -16,7 +16,7 @@ Run it again to resume: finished results are kept and only the missing ones are 
 ## Before you start
 
 1. **The server must have the new settings.** Jobs `shared_prompt_c1`, `shared_prompt_c8`, `baseline_mix` and `overload` need `prefix_cache`, `kv_budget_mb` and `max_waiting` in `server/config.py`, under those names, so that `/metrics` reports them. Until that code is in your checkout they are skipped. `--list` shows it.
-2. **Write your predictions** in NOTES.md under a heading that contains `GPU night: predictions`. Without it nothing is measured.
+2. **Write your predictions** in NOTES.md under a new heading that contains `GPU night: predictions`, and commit them. Without one that is newer than a job's last results nothing is measured. Resuming needs no new one.
 3. **Commit** everything under `server/`, `bench/*.py` and `bench/scenarios/`. With changes there nothing is measured.
 4. **Plug in**, Low Power Mode off, lid open.
 5. **Quit what is busy**: browsers, Steam, chat and screen-recording apps, other Claude sessions, anything running tests or servers. Then leave the Mac alone and let the display sleep (WindowServer alone uses half a core while the screen is in use). Stop any `caffeinate -d` you have running: it keeps the display on.
@@ -27,9 +27,11 @@ The command stops at once, with the reason, on 2 or 3. It checks the rest before
 |---|---|
 | battery power, or Low Power Mode on | at all |
 | GPU utilization | over 10% |
-| any process but the runner's own and its server | 25% of one core or more, over 5 s |
+| any one process but the runner's own and its server | 25% of one core or more, over 5 s |
 | any other Python process | 500 MiB of memory footprint or more, compressed and swapped pages included |
 | `pytest`, `uvicorn`, `python -m server`, `llama-server`, `llama-cli`, an Ollama model runner | at all, even idle |
+
+Each process is judged alone. Many small ones are not noticed, however much they use together: eight at 24% of a core each pass, and so does a build that keeps starting new ones. Look for that yourself.
 
 It has to stay quiet for 30 s before a server is started and for 10 s more before the load is sent. If something disturbs a timed run (another process over the CPU limit for 10 s, a test or server, loss of AC power, or a large Python process still there when it ends), the run is kept as `.disturbed.json` and made again, three attempts in all. WindowServer is not counted during a run, since the run's own GPU work may be what keeps it busy. Memory pressure and swap are logged before and after every run.
 
@@ -88,6 +90,7 @@ Set before measuring, in the code, and printed at the end as `pass`, `fail` or `
 - A clean 503 is HTTP 503 with `error.code` = `server_overloaded`. An error inside a stream that has already answered 200 is not one.
 - "Survives" means the process is still up and a request sent after the burst completes.
 - The overload clause is `not measured` if a burst was never refused, since overload was then not reached.
+- The overload clause does not look at how long a refusal took. The table's `slowest 503 (s)` column does.
 - The gate fails if any clause fails, and is `not decided` if none failed but one was not measured.
 
 ## Downloads and installs
@@ -150,9 +153,9 @@ In `bench/results/gpu_night/`:
 | `runs.log` | the runner's progress lines: waits, skips, memory before and after |
 | `<job>/<fingerprint>/<variant>-r<n>.json` | one finished measurement: every request, settings, server commit, memory |
 | `<job>/<fingerprint>/<variant>-r<n>.<time>.log` | the server's output in that attempt |
-| `….failed.json`, `….disturbed.json` | attempts that do not count, with the reason |
+| `….failed.json`, `….disturbed.json` | attempts that do not count, with the reason, and the measurement if it got that far |
 
-A result is reused only while these are unchanged: the server's code, llama-cpp-python's version, `bench/loadgen.py`, `bench/stats.py`, the scenario, the job's settings and the model files (told apart by path, size and modification time, so touching or copying one counts). For `overload`, `ollama` and `llama_server` also `bench/gpu_night.py`, and for the last two the program installed. Otherwise the job starts over in a new `<fingerprint>` folder. The four jobs of 2026-12-24 were measured before the server's default changed, so running the whole queue now would measure them again: use `--only` for the jobs that are left. A job finished on a later night mixes two sessions, which the `started` column of its table shows.
+A result is reused only while these are unchanged: the server's code, llama-cpp-python's version, `bench/loadgen.py`, `bench/stats.py`, the scenario, the job's settings and the model files (told apart by path, size and modification time, so touching or copying one counts). For `overload`, `ollama` and `llama_server` also `bench/gpu_night.py`, and for the last two the program installed. Otherwise the job starts over in a new `<fingerprint>` folder. The four jobs of 2026-12-24 were measured before the server's default changed, so running the whole queue now would measure them again: use `--only` for the jobs that are left. A job finished on a later night mixes two sessions, which the `started` column of its table shows: when the attempts began, from the names of their logs. (In the two summaries of 2026-12-24 that column shows when they ended.)
 
 Do not merge, switch branches or edit code in this checkout while the queue runs: it notices, and skips what is left.
 

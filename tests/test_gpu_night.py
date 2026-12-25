@@ -6,6 +6,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -15,8 +16,8 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 from test_quiet import FakeMachine
 
+from bench import chunked_prefill, quiet
 from bench import gpu_night as night
-from bench import quiet
 from bench.loadgen import Scenario
 
 SLM_JOBS = ["shared_prompt_c1", "shared_prompt_c8", "baseline_mix", "overload", "quant_sweep"]
@@ -51,7 +52,7 @@ def bench(monkeypatch, tmp_path):
     monkeypatch.setattr(night, "MODELS", models)
     monkeypatch.setattr(night, "PORT", free_port())
     monkeypatch.setattr(night, "SERVER_ENV", {"SLM_ENGINE": "mock", "SLM_MOCK_TOKEN_DELAY_S": "0.001"})
-    monkeypatch.setattr(night, "refusal", lambda: None)
+    monkeypatch.setattr(night, "refusal", lambda jobs: None)
     monkeypatch.setattr(night, "unknown_settings", lambda names: [])
     monkeypatch.setattr(night, "unmet_settings", lambda env, config: [])
     monkeypatch.setattr(night.shutil, "which", lambda command: None)
@@ -161,7 +162,7 @@ class Measurements:
         self.asked.append((job.name, variant.name))
         if error := self.fail(job, variant):
             raise error
-        return {"disturbed": self.disturbed(job, variant), "run": {}}
+        return {"disturbed": self.disturbed(job, variant), "run": {}, "why": None}
 
 
 @pytest.fixture
@@ -290,8 +291,10 @@ def record(ttft=1.0, tok=100.0, short=1.0):
     return {"run": {"summary": {"ttft_s_p50": ttft, "throughput_tok_s": tok}, "requests": requests}}
 
 
-def burst(completed=4, rejected=60, unclean=0, survived=True):
-    return {"run": {"completed": completed, "rejected": rejected, "unclean": unclean, "survived": survived}}
+def burst(completed=4, rejected=60, unclean=0, survived=True, refused_after=(0.01,)):
+    requests = [{"outcome": "rejected", "latency_s": s} for s in refused_after] + [{"outcome": "completed", "latency_s": 90.0}]
+    counts = {"completed": completed, "rejected": rejected, "unclean": unclean}
+    return {"run": {**counts, "survived": survived, "requests": requests}}
 
 
 def measured(c1=(), c8=(), mix=(), overload=None):
@@ -374,11 +377,21 @@ def test_the_summary_shows_how_much_of_the_prompts_came_from_the_cache():
         requests = [{"max_tokens": 4, "latency_s": 1.0, "prompt_tokens": 100, "cached_tokens": cached}]
         memory = {"before": {"swapouts_pages": 1}, "after": {"swapouts_pages": 1}}
         run = {"summary": {"throughput_tok_s": 1.0}, "requests": requests}
-        return {"meta": {"date": "2026-12-24T01:02:03"}, "model_bytes": 2e9, "memory": memory, "run": run}
+        log = f"on-r1.20261224-0058{cached or 0:02}-123456.log"
+        return {"meta": {"date": "2026-12-24T01:02:03"}, "model_bytes": 2e9, "memory": memory, "run": run, "log": log}
 
-    table = night.job_table(job("shared_prompt_c1"), {"off": [result(None)], "on": [result(96)]})
+    table = night.job_table(job("shared_prompt_c1"), {"off": [result(None)], "on": [result(6), result(8)]})
     off, on = table.splitlines()[2:]
-    assert "| 100 | n/a | 2.00 |" in off and "| 100 | 96 | 2.00 |" in on
+    assert "| 100 | n/a | 2.00 |" in off and "| 100 | 7 | 2.00 |" in on
+    assert "| 12-24 00:58 to 12-24 00:58 |" in on  # when the attempts began, not meta's date, which is their end
+
+
+def test_the_overload_table_shows_the_slowest_refusal_and_the_gate_does_not_judge_it():
+    slow = [burst(refused_after=(0.01, 11.78)), burst(refused_after=(0.02,))]
+    table = night.job_table(job("overload"), {"cache_off": slow, "cache_on": [burst(rejected=0, refused_after=())]})
+    assert "slowest 503 (s)" in table.splitlines()[0]
+    assert [row.split(" | ")[-1].strip(" |") for row in table.splitlines()[2:]] == ["11.78", "n/a"]
+    assert night.overload_clause({"cache_off": slow * 2, "cache_on": slow})[2] == "pass"
 
 
 def test_the_load_generator_records_the_cached_tokens_a_server_reports():
@@ -513,6 +526,31 @@ def test_a_server_that_does_not_run_with_the_settings_is_not_measured(bench, mon
     assert not night.listening(night.PORT) and files(bench, "*.json") == []
 
 
+@pytest.mark.parametrize(
+    "spoil, why",
+    [
+        (lambda run: run["requests"][2].update(error="500: boom"), "1 of 6 requests failed, the first: 500: boom"),
+        (lambda run: run["problems"].append("someone else's request"), "the server was not this runner's alone: someone else's request"),
+    ],
+)
+def test_a_run_that_fails_a_check_afterwards_is_kept_with_the_reason(bench, monkeypatch, capsys, spoil, why):
+    run_once = night.run_once
+
+    async def spoiled(*args):
+        run = await run_once(*args)
+        spoil(run)
+        return run
+
+    monkeypatch.setattr(night, "run_once", spoiled)
+    assert night.main(["--only", "baseline_mix"]) == 1
+    assert f"baseline_mix: failed: off-r1: {why}" in capsys.readouterr().out
+    assert files(bench, "*-r?.json") == []
+    (kept,) = (bench / "results").rglob("*.failed.json")
+    kept = json.loads(kept.read_text())
+    assert (kept["status"], kept["why"], len(kept["run"]["requests"])) == ("failed", why, 6)
+    assert kept["meta"]["date"] and kept["server"]["engine"] == "mock-continuous"
+
+
 def test_a_server_that_does_not_start_fails_its_job_and_the_next_one_runs(bench, monkeypatch, capsys):
     broken = night.Job("broken", "?", "baseline_mix.json", (night.Variant("on", night._slm(scheduler="nonsense")),))
     monkeypatch.setattr(night, "JOBS", (broken, job("baseline_mix"), job("overload")))
@@ -596,13 +634,57 @@ def test_ollama_without_the_model_skips_the_job(others, capsys):
 # --- preconditions of the whole queue ---
 
 
-def test_nothing_is_measured_without_a_prediction_or_from_a_changed_tree(monkeypatch, tmp_path, capsys):
-    (tmp_path / "NOTES.md").write_text("# notes\n")
-    changed = [""]
+@pytest.fixture
+def repo(monkeypatch, tmp_path):
+    """A git repository in place of this one. commit(text, hour) replaces NOTES.md; result(job, fingerprint, hour) files one."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(chunked_prefill, "REPO", tmp_path)  # where night._out runs its commands
     monkeypatch.setattr(night, "REPO", tmp_path)
-    monkeypatch.setattr(night, "_out", lambda *args: changed[0])
+    monkeypatch.setattr(night, "RESULTS", tmp_path / "results")
+    monkeypatch.setattr(night, "fingerprint", lambda job: "now")
+    subprocess.run(["git", "init", "-q"], check=True)
+
+    def commit(text, hour):
+        (tmp_path / "NOTES.md").write_text(text)
+        when = f"2026-12-24T{hour:02}:00:00+00:00"
+        env = os.environ | {"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "add", "NOTES.md"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "notes"], check=True, env=env)
+
+    def result(name, fingerprint, hour):
+        folder = tmp_path / "results" / name / fingerprint
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "off-r1.json").write_text(json.dumps({"meta": {"date": f"2026-12-24T{hour:02}:00:00+00:00"}}))
+
+    return SimpleNamespace(commit=commit, result=result, path=tmp_path)
+
+
+def test_nothing_is_measured_without_a_prediction_or_from_a_changed_tree(repo, capsys):
+    repo.commit("# notes\n", 1)
     assert night.main([]) == 3 and "no prediction" in capsys.readouterr().err
-    (tmp_path / "NOTES.md").write_text(f"## {night.PREDICTION}\n")
-    assert night.refusal() is None
-    changed[0] = " M server/engine.py\n"
-    assert "uncommitted changes" in night.refusal()
+    repo.commit(f"# notes\nSee {night.PREDICTION}.\n", 2)  # not a heading
+    assert "no prediction" in night.refusal(night.JOBS)
+    notes = f"# notes\n\n## {night.PREDICTION}\n"
+    (repo.path / "NOTES.md").write_text(notes)  # not committed
+    assert "no prediction" in night.refusal(night.JOBS)
+    repo.commit(notes, 3)
+    assert night.refusal(night.JOBS) is None
+    (repo.path / "server").mkdir()
+    (repo.path / "server" / "engine.py").write_text("")
+    assert "uncommitted changes" in night.refusal(night.JOBS)
+
+
+def test_a_prediction_is_used_up_by_the_results_that_follow_it(repo):
+    overload, mix = job("overload"), job("baseline_mix")
+    heading = f"## {night.PREDICTION}\n"
+    repo.commit(heading, 3)
+    repo.result("overload", "now", 5)
+    assert night.refusal([overload]) is None  # an interrupted night goes on
+    repo.result("overload", "before", 4)
+    assert "no prediction for overload" in night.refusal([overload, mix])  # these are results of other code
+    assert night.refusal([mix]) is None  # which the prediction was written before
+    repo.commit(f"{heading}\n## results\n", 6)
+    assert "no prediction for overload" in night.refusal([overload])
+    repo.commit(f"{heading}\n## results\n\n{heading}", 7)
+    assert night.refusal([overload, mix]) is None
