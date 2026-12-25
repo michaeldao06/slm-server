@@ -1229,3 +1229,39 @@ Not asked by the gate: when nothing is shared, median TTFT is 1.31 s with the ca
 ## 2026-12-24 — Decision: Phase 6 gate closed
 
 Gate closed (Michael, 2026-12-24): every clause passed as set before measuring, and the chart PLAN.md asks for is committed. The one cost it did not ask about, 0.06 s on the first token when nothing is shared, is accepted.
+
+## 2026-12-24 — Who wrote four commits that do not say so
+
+`5b0cae5` (the new default), `fe9d6e7` (the results write-up), `76fceef` (the test fix) and `88e72fd` (the gate closed) were written by Claude in the project chat and applied by Michael. They carry no `Co-Authored-By` line. The decisions recorded in them are Michael's, as the entries above say. (Recorded at Michael's request, 2026-12-24.)
+
+## 2026-12-24 — Fixes after code review 3
+
+On branch `review-3-fixes`, by Claude, for `docs/code-review-2026-12-24.md`. Findings 1 to 6 each have a test that failed first, and a commit of their own.
+
+1. **The vocabulary is scanned for control tokens once, while the model loads.** The first 15 requests at once spend 2 ms tokenizing on the tiny model; the review measured 8.6 s.
+2. **Every call is checked against the function's parameters before the client gets it** (`matches()` in `server/json_schema.py`). The grammar only holds a call that begins with the marker. Two consequences. A call the model gets wrong under `"auto"` now ends as `"stop"` with little or no text, which `docs/client-guide.md` says. And words after the marker may no longer begin with `[` or `{`, also behind spaces.
+3. **Compile time grows with the schema, not with 2^depth**, and all schemas of a request share a limit of 1,000,000 steps, at most about 0.3 s here. Past it: a 400, `invalid_schema`. A `oneOf` of about 600 constants is the largest that passes; an `enum` has no such trouble.
+4. **The queue bound counts free slots**, with a KV budget too, as asked. The Phase 6 design had rejected that, because with a budget a free slot does not mean room; the price is a queue up to 8 longer while the budget holds requests back. A static batch that is running has no free slots. `SLM_MAX_WAITING` below `SLM_MAX_SEQS` is allowed again, since the reason to refuse it is gone.
+5. **An argument may mention the close marker.**
+6. **With tools and a `response_format`, only the marker makes a reply a call.** For those requests the engines pass the marker tokens on as text.
+
+Findings 7 to 12, each checked again, all hold. The write-ups are corrected (8, 9, 11) and so are three defects in `bench/gpu_night.py` (10). The gate and the recorded results are as they were. Left as they are:
+
+- **The quiet check still judges each process alone** (7, `bench/quiet.py`): eight at 24% of a core pass, and so do processes that are replaced every five seconds. `docs/gpu-night.md` says so now.
+- **"Only at near-ties" has not been checked again** on the measured configuration or on this code (9).
+- **Still untested** (12): `bench/prefix_cache_chart.py`, the printing and exit status of `prefix_cache_check` and `tool_check`, and the `ollama`, `llama_server` and `quant_sweep` jobs, which have never run.
+- **The review's nits**, except that `/metrics` no longer reports more running requests than slots.
+
+Found on the way and not fixed: the first request with tools reads the tool format from the model file, and requests that arrive together each read it. On Phi-4-mini 1, 8 and 15 at once take 0.27, 0.94 and 2.08 s. Requests without tools do not wait for it.
+
+The server's code changed, so the four jobs of the night count as not measured for it, and a new summary shows its gate as not decided. The night's results stay where they are.
+
+Full suite: 1293 passed, none skipped (1181 before the work). On Phi-4-mini, untimed: `bench.tool_check` at temperature 0 gives 30/30 and 28/30, as recorded before the changes, and with tools and a `response_format` the model's `[{"name": "get_weather", "score": 8}, ...]` arrives as JSON.
+
+## 2026-12-24 — GPU night: predictions, for one overload run after the fixes
+
+Written and committed before the run. The command is `python -m bench.gpu_night --only overload`, once: six bursts of 64 requests from 32 clients, each against a server of its own, cache off and on.
+
+**The bar** (Michael's, set before measuring): every 503 arrives within 1 second. It is read from `latency_s` of the requests with the outcome `rejected`, all six bursts together. On the night 115 of 307 missed it.
+
+Claude's prediction: it is met, with the slowest 503 at about 0.1 s and none over 0.3 s. Each burst completes 16 and refuses 48, since an idle server now takes 8 for its slots and 8 for the queue before it refuses, and the clients that were refused use up the rest of the 64 before a slot comes free. On the night the bursts completed 9 to 16. The gate's own clause (each request completes or gets a clean 503, the server survives) passes.
