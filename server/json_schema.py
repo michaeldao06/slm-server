@@ -28,7 +28,10 @@ from urllib.parse import unquote
 
 MAX_GRAMMAR_CHARS = 200_000
 MAX_COUNT = 100_000  # the largest minLength, maxLength, minItems or maxItems
-MAX_MATCH_STEPS = 100_000  # work for matches(), which runs on the event loop: about 0.1 s
+# Work that the schemas of one request may take, in steps of about 0.2 microseconds. compile() has a thread of the pool
+# that every request needs, matches() the event loop.
+MAX_STEPS = 1_000_000
+MAX_MATCH_STEPS = 500_000
 
 # They say nothing about which values are valid.
 ANNOTATIONS = {
@@ -85,6 +88,13 @@ class SchemaError(ValueError):
 
     def __init__(self, path: str, problem: str) -> None:
         super().__init__(f"{path or 'the schema root'}: {problem}")
+
+
+class TooMuchWork(SchemaError):
+    """A schema that would take too long. Also an error where a schema that cannot be enforced is loosened."""
+
+    def __init__(self) -> None:
+        super().__init__("", "takes too much work to enforce; make it smaller or simpler")
 
 
 def literal(text: str) -> str:
@@ -225,9 +235,10 @@ def _count(schema: dict, key: str, path: str) -> int | None:
 
 class Compiler:
     """Compiles schemas into one set of rules, which text() returns. compile() may be called for several schemas;
-    their rules do not collide."""
+    their rules do not collide. All of them together may take max_steps of work."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_steps: int = MAX_STEPS) -> None:
+        self._steps_left = max_steps
         self._rules: dict[str, str] = {}  # body -> name
         self._root: object = None
         self._lenient = False
@@ -235,10 +246,12 @@ class Compiler:
         self._ref_rules: dict[str, str] = {}  # rule name -> body
         self._finite: dict[str, bool] = {}
         self._open: list[str] = []  # the $refs being compiled since the last character the grammar consumed
+        self._visited: dict[tuple, str] = {}  # (id of a part of the current schema, _open) -> what it compiled to
 
     def compile(self, schema, lenient: bool = False) -> str:
         """The name of a rule for JSON that matches the schema."""
         self._root, self._lenient, self._refs, self._finite, self._open = schema, lenient, {}, {}, []
+        self._visited = {}
         try:
             name = self._visit(schema, "")
             while True:  # least fixpoint: a $ref counts as finite once it is shown to be
@@ -260,6 +273,11 @@ class Compiler:
         rules += [f"{name} ::= {body}" for body, name in self._rules.items()]
         rules += [f"{name} ::= {body}" for name, body in self._ref_rules.items()]
         return "\n".join(rules) + "\n"
+
+    def _spend(self, steps: int) -> None:
+        self._steps_left -= steps
+        if self._steps_left < 0:
+            raise TooMuchWork()
 
     def rule(self, body: str) -> str:
         return self._rules.setdefault(body, f"r{len(self._rules)}")
@@ -286,6 +304,7 @@ class Compiler:
     def _resolve(self, ref, path: str):
         if not isinstance(ref, str) or not (ref == "#" or ref.startswith("#/")):
             raise SchemaError(f"{path}/$ref", f"{ref!r} does not point into the schema itself (#/...)")
+        self._spend(ref.count("/"))
         node = self._root
         for part in ref.split("/")[1:]:
             part = unquote(part).replace("~1", "/").replace("~0", "~")
@@ -299,6 +318,7 @@ class Compiler:
 
     def _ends(self, schema) -> bool:
         """Whether some finite JSON matches, given what self._finite says about $refs so far."""
+        self._spend(1)
         if not isinstance(schema, dict) or "enum" in schema or "const" in schema:
             return True
         if "$ref" in schema:
@@ -319,18 +339,34 @@ class Compiler:
     # --- one schema: each of these returns a rule name or a single grammar atom ---
 
     def _visit(self, schema, path: str) -> str:
+        """Lenient mode compiles a schema again when a part of it fails. What is inside it is only compiled once, or
+        every level of nesting would multiply the work."""
+        self._spend(10)
+        key = id(schema), *self._open
+        if key not in self._visited:
+            self._visited[key] = self._loosened(schema, path) if self._lenient else self._checked(schema, path)
+        return self._visited[key]
+
+    def _checked(self, schema, path: str) -> str:
         try:
             return self._strict(schema, path)
         except (AttributeError, KeyError, TypeError) as exc:
             raise SchemaError(path, "is not a valid JSON Schema") from exc
+
+    def _loosened(self, schema, path: str) -> str:
+        try:
+            return self._checked(schema, path)
+        except TooMuchWork:
+            raise
         except SchemaError:
-            if not self._lenient:
-                raise
+            pass
         if isinstance(schema, dict):
             kept = {k: v for k, v in schema.items() if k in KNOWN}
             for attempt in (kept, {k: v for k, v in kept.items() if k in ("type", *OBJECT, "items")}):
                 try:
-                    return self._strict(attempt, path)
+                    return self._checked(attempt, path)
+                except TooMuchWork:
+                    raise
                 except SchemaError:
                     pass
             if schema.get("type") in TYPES:
@@ -400,6 +436,7 @@ class Compiler:
         options = schema[key]
         if not isinstance(options, list) or not options:
             raise SchemaError(f"{path}/{key}", "must be a non-empty list")
+        self._spend(3 * len(options))
         return options
 
     def _anyof(self, schema: dict, path: str) -> str:
@@ -436,7 +473,12 @@ class Compiler:
 
         def values(schema):
             found = schema.get("enum", [schema["const"]] if "const" in schema else None)
+            self._spend(len(found) if isinstance(found, list) else 1)
             return found if isinstance(found, list) else None
+
+        def apart(some, others):
+            self._spend(len(some) * len(others))
+            return not any(x == y for x in some for y in others)
 
         def types(schema):
             if (known := values(schema)) is not None:
@@ -449,11 +491,13 @@ class Compiler:
         if not types(a) & types(b):
             return True
         if (some := values(a)) is not None and (others := values(b)) is not None:
-            return not any(x == y for x in some for y in others)
+            return apart(some, others)
         if types(a) & types(b) == {"object"}:
-            for name in set(a.get("required", [])) & set(b.get("required", [])):
+            needed = a.get("required", []), b.get("required", [])
+            self._spend(sum(map(len, needed)))
+            for name in set(needed[0]) & set(needed[1]):
                 some, others = (values(plain(s.get("properties", {}).get(name))) for s in (a, b))
-                if some is not None and others is not None and not any(x == y for x in some for y in others):
+                if some is not None and others is not None and apart(some, others):
                     return True
         return False
 
@@ -497,6 +541,7 @@ class Compiler:
                 )
         if not bounds:
             return kind
+        self._spend(250)
         big = Decimal(_BIG[kind])
         # The tighter of the two forms of each bound; at the same value the open one is tighter.
         low, low_open = max((bounds.get("minimum", -big), False), (bounds.get("exclusiveMinimum", -big), "exclusiveMinimum" in bounds))
@@ -572,6 +617,7 @@ class Compiler:
         for name in required:
             if name not in properties:  # then additionalProperties describes it
                 properties[name] = schema.get("additionalProperties", True)
+        needed = set(required)
         # What may still come at the end: any number of properties that are not listed.
         after_none, after_some = '""', '""'
         if extra is not False:
@@ -581,11 +627,11 @@ class Compiler:
             after_none = self.rule(f"({one} {after_some})?")
         for name in reversed(properties):
             where = f"{path}/properties/{name}"
-            if properties[name] is False and name not in required:
+            if properties[name] is False and name not in needed:
                 continue  # it must not be there
             value = self._inside(properties[name], where)
             one = self.rule(f'{json_literal(name, where)} ":" ws {value}')
-            if name in required:
+            if name in needed:
                 after_none = self.rule(f"{one} {after_some}")
                 after_some = self.rule(f'"," ws {one} {after_some}')
             else:
@@ -601,8 +647,11 @@ class Compiler:
 
         def differs(rests: list[str]) -> str:
             """The rest of a name, when `rests` are what the listed names that start the same way go on with."""
-            letters = dict.fromkeys(rest[0] for rest in rests if rest)
-            options = [f"{literal(c)} {differs([r[1:] for r in rests if r[:1] == c])}" for c in letters]
+            self._spend(len(rests))
+            letters: dict[str, list[str]] = {}
+            for rest in filter(None, rests):
+                letters.setdefault(rest[0], []).append(rest[1:])
+            options = [f"{literal(c)} {differs(more)}" for c, more in letters.items()]
             others = "".join(f"\\U{ord(c):08X}" for c in letters)
             options.append(f'[^"\\\\\\x00-\\x1F\\x7F{others}] plain*')
             return self.rule(" | ".join(options)) + ("" if "" in rests else "?")
@@ -652,10 +701,10 @@ class _Matcher:
     """matches() for one schema. Keywords whose value makes no sense are skipped: with a strict tool they are a 400."""
 
     def __init__(self, schema) -> None:
-        self._compiler = Compiler()
+        self._compiler = Compiler(MAX_MATCH_STEPS)
         self._compiler._root = schema
+        self._spend = self._compiler._spend
         self._known: dict[tuple[int, int], bool] = {}  # (id of a value, id of a schema) -> whether they match
-        self._steps = 0
 
     def fits(self, value, schema) -> bool:
         if not isinstance(schema, dict):
@@ -666,21 +715,18 @@ class _Matcher:
             self._known[pair] = self._check(value, schema)
         return self._known[pair]
 
-    def _spend(self, steps: int) -> None:
-        self._steps += steps
-        if self._steps > MAX_MATCH_STEPS:
-            raise SchemaError("", "matching a value against it takes too long")
-
     def _check(self, value, schema: dict) -> bool:
         def options(key: str) -> list:
             found = schema.get(key)
             self._spend(len(found) if isinstance(found, list) else 0)
             return found if isinstance(found, list) else []
 
-        self._spend(1)
+        self._spend(10)
         if "$ref" in schema:
             try:
                 target = self._compiler._resolve(schema["$ref"], "")
+            except TooMuchWork:
+                raise
             except SchemaError:
                 target = True  # it leads out of the schema
             if not self.fits(value, target):
@@ -713,9 +759,10 @@ class _Matcher:
 
     def _exclusive(self, options: list) -> bool:
         """Whether no value matches two of a oneOf's options. If one could, the oneOf is not enforced."""
-        self._spend(len(options) ** 2)
         try:
             return all(self._compiler._disjoint(a, b, "") for i, a in enumerate(options) for b in options[:i])
+        except TooMuchWork:
+            raise
         except (SchemaError, AttributeError, KeyError, TypeError):
             return False
 
@@ -752,7 +799,7 @@ class _Matcher:
 def matches(value, schema) -> bool:
     """Whether the JSON value matches the schema, as far as docs/client-guide.md promises it: a keyword this server
     cannot enforce is passed over, and so is an allOf of several schemas and a oneOf whose options overlap. Raises
-    SchemaError if finding out takes more than MAX_MATCH_STEPS."""
+    TooMuchWork if finding out takes more than MAX_MATCH_STEPS."""
     return _Matcher(schema).fits(value, schema)
 
 

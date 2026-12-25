@@ -2,6 +2,7 @@
 
 import json
 import random
+import time
 from contextlib import closing
 
 import pytest
@@ -251,6 +252,75 @@ def test_deep_nesting_is_an_error_not_a_crash():
         schema = {"type": "array", "items": schema}
     with pytest.raises(SchemaError, match="nested too deeply"):
         compile_schema(schema)
+
+
+def nested(depth: int, wrap) -> dict:
+    schema = STR
+    for _ in range(depth):
+        schema = wrap(schema)
+    return schema
+
+
+# Schemas that fail only after the ones inside them were compiled, which lenient mode then tries again without what failed.
+FAILS_LATE = {
+    "options that overlap": lambda s: {"oneOf": [s, {}]},
+    "a name without a JSON text": lambda s: {"type": "object", "properties": {"\ud800": s}},
+    "both": lambda s: {"oneOf": [{"type": "object", "properties": {"\ud800": s}}, {}]},
+}
+
+
+@pytest.mark.parametrize("wrap", FAILS_LATE.values(), ids=FAILS_LATE)
+def test_a_level_of_nesting_adds_work_and_does_not_multiply_it(monkeypatch, wrap):
+    compiled = []
+    strict = Compiler._strict
+    monkeypatch.setattr(Compiler, "_strict", lambda self, *args: compiled.append(1) or strict(self, *args))
+
+    def work(depth: int) -> int:
+        compiled.clear()
+        Compiler().compile(nested(depth, wrap), lenient=True)
+        return len(compiled)
+
+    assert work(10) - work(9) == work(5) - work(4)
+
+
+LINKS = {f"d{i}": obj(next={"$ref": f"#/$defs/d{i + 1}"}, **{f"p{j}": STR for j in range(200)}) for i in range(80)}
+TOO_MUCH = {
+    "oneOf of constants": {"oneOf": [{"const": i} for i in range(3000)]},
+    "oneOf of enums": {"oneOf": [{"enum": [f"{c}{i}" for i in range(2000)]} for c in "abcd"]},
+    "properties": obj([], **{f"p{i}": {"type": "number", "minimum": -1.234567, "maximum": i} for i in range(20000)}),
+    # Whether the first of a chain of definitions can end is only known after as many rounds as the chain is long.
+    "a chain of references": {"$defs": {**LINKS, "d80": STR}, "$ref": "#/$defs/d0"},
+}
+
+
+@pytest.mark.parametrize("lenient", [False, True])
+@pytest.mark.parametrize("name", TOO_MUCH)
+def test_a_schema_that_takes_too_long_is_refused(name, lenient):
+    start = time.perf_counter()
+    with pytest.raises(SchemaError, match="too much work"):
+        Compiler().compile(TOO_MUCH[name], lenient)
+    assert time.perf_counter() - start < 3  # a tenth of that on an idle machine
+
+
+def test_the_limit_is_on_all_schemas_of_a_request():
+    compiler = Compiler()
+    options = {"oneOf": [{"const": i} for i in range(300)]}
+    with pytest.raises(SchemaError, match="too much work"):
+        for _ in range(128):
+            compiler.compile(options)
+
+
+def test_large_schemas_of_an_honest_shape_are_not_refused():
+    models = {
+        f"M{i}": obj(**{f"f{j}": {"$ref": f"#/$defs/M{i + 1}"} if i < 59 and not j else STR for j in range(15)}) for i in range(60)
+    }
+    union = {"oneOf": [obj(kind={"const": f"k{i}"}, a=STR, b=INT) for i in range(100)]}
+    compiler = Compiler()
+    compiler.compile({"$defs": models, "$ref": "#/$defs/M0"})
+    compiler.compile(union)
+    compiler.compile({"enum": [f"v{i}" for i in range(5000)]})
+    for i in range(128):  # as many tools as a request may have
+        compiler.compile(obj([], **{f"p{i}_{j}": {"type": "integer", "minimum": 0, "maximum": 100} for j in range(10)}), lenient=True)
 
 
 @needs_tiny_model

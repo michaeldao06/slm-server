@@ -170,4 +170,6 @@ A reply that ends with `"stop"` always parses and matches the schema. The values
 
 **Anything else is a 400** that names the keyword and where it is: `pattern`, `multipleOf`, `uniqueItems`, `minProperties`, `not`, `format: email` and so on. Drop the keyword and check the value yourself.
 
+A schema that would take the server too long to prepare is a 400 as well ("takes too much work to enforce"). It takes something like a `oneOf` of 700 constants to get there; an `enum` of as many is fine.
+
 Properties come in the order of the schema, so put a reasoning field before the answer that depends on it. `stop` cannot be combined with JSON output.

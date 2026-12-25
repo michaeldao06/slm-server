@@ -514,6 +514,20 @@ def test_bad_requests_are_400_and_say_why(scripted, body, param, words, stream):
     assert words in caught.value.body["message"]
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_a_schema_that_takes_too_long_to_compile_is_a_400(scripted, strict):
+    _, client = scripted
+    schema = {"type": "object", "properties": {"x": {"oneOf": [{"const": i} for i in range(3000)]}}}
+    wanted = {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}
+    for body, param in (
+        ({"tools": [WEATHER, tool(schema, strict=strict)]}, "tools.1.function.parameters"),
+        ({"response_format": wanted}, "response_format.json_schema.schema"),
+    ):
+        with pytest.raises(openai.BadRequestError, match="too much work") as caught:
+            ask(client, **body)
+        assert (caught.value.param, caught.value.code) == (param, "invalid_schema")
+
+
 def test_a_tool_that_is_not_strict_may_have_parameters_we_cannot_enforce(scripted):
     engine, client = scripted
     engine.reply = [MARKED.format('{"name": "f", "arguments": {"x": "b"}}')]
