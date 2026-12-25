@@ -8,6 +8,7 @@ import pytest
 
 from server.constraints import check_grammar
 from server.json_schema import MAX_COUNT, Compiler, SchemaError, compile_schema
+from server.json_schema import matches as server_matches
 
 from grammars import TINY, GrammarTester, matches, strict_loads
 
@@ -93,6 +94,7 @@ def test_every_text_the_grammar_generates_matches_the_schema(tester, name):
     assert len(done) >= 10
     for text in done:
         assert matches(strict_loads(text), schema), text
+        assert server_matches(strict_loads(text), schema), text  # so a forced call is never dropped
 
 
 YES_NO = [
@@ -267,6 +269,85 @@ def test_lenient_loosens_only_what_it_cannot_enforce(tester):
     assert not tester.accepts(grammar, json.dumps({**good, "step": -5}))
     assert not tester.accepts(grammar, json.dumps({**good, "tags": ["a"]}))
     assert not tester.accepts(grammar, json.dumps({**good, "code": 1}))
+
+
+VALUES = [
+    None, True, False, 0, 1, -1, 3, 7.0, 0.5, -1.25, 3.145, 100, 101, 1e300, "", "a", "ab", "abcdef", "x" * 200, "1", "é漢😀",
+    "circle", "square",
+    [], [1], [1, 2], ["a"], ["a", 1], ["a", 1, 2, 3, 4], [True, False], [None], {}, {"k": [1, "é"]}, {"a": [1, 2]},
+]  # fmt: skip
+
+
+def test_matches_agrees_with_the_reference():
+    """On fixed values, on objects made of the schemas' property names, and on nestings of both."""
+    rng = random.Random(1)
+    names = ["name", "age", "ok", "none", "a", "b", "c", "x", "y", "nam", "id", "value", "children", "kind", "radius", "side"]
+    values = list(VALUES)
+    for size in (600, 600):
+        values += [{n: rng.choice(values) for n in rng.sample(names, rng.randint(0, 5))} for _ in range(size)]
+        values += [rng.choices(values, k=rng.randint(0, 4)) for _ in range(size // 3)]
+    for name, schema in SCHEMAS.items():
+        found = [server_matches(value, schema) for value in values]
+        assert found == [matches(value, schema) for value in values], name
+
+
+@pytest.mark.parametrize(
+    "name, right, wrong",
+    [
+        ("date", ["2028-02-29", "0999-12-31"], ["2027-02-29", "20280229", "2028-2-9", "2028-02-29 ", "２028-02-29"]),
+        ("time", ["10:00:00Z", "23:59:59.123+05:30"], ["10:00:00", "24:00:00Z", "10:00Z", "10:60:00Z"]),
+        ("date-time", ["2028-02-29T10:00:00Z", "2028-02-29t10:00:00z"], ["2028-02-29", "2028-02-29 10:00:00Z", "2027-02-29T10:00:00Z"]),
+        ("uuid", ["123e4567-e89b-12d3-A456-426614174000"], ["123e4567e89b12d3a456426614174000", "x"]),
+        ("ipv4", ["10.0.0.1", "255.255.255.255"], ["10.0.0.256", "10.0.1", "10.0.0.01"]),
+    ],
+)
+def test_matches_knows_the_formats(name, right, wrong):
+    schema = {"type": "string", "format": name}
+    assert [server_matches(text, schema) for text in right + wrong] == [True] * len(right) + [False] * len(wrong)
+
+
+@pytest.mark.parametrize(
+    "schema, value, fits",
+    [
+        # Keywords the grammar cannot combine are still checked one by one.
+        ({"type": "string", "enum": ["abc", "ab"], "maxLength": 2}, "ab", True),
+        ({"type": "string", "enum": ["abc", "ab"], "maxLength": 2}, "abc", False),
+        (obj([], a=INT, b=INT) | {"anyOf": [{"required": ["a"]}, {"required": ["b"]}]}, {}, False),
+        ({"type": "number", "minimum": 0.0000001}, 0, False),
+        ({"type": "string", "maxLength": MAX_COUNT + 1}, "x" * (MAX_COUNT + 2), False),
+        ({"enum": [1]}, True, False),
+        ({"enum": [{"a": [0]}]}, {"a": [False]}, False),
+        ({"const": 1}, 1.0, True),
+        ({"minLength": 3}, 5, True),
+        # What the client guide says cannot be enforced is not.
+        ({"type": "string", "pattern": "^a+$"}, "b", True),
+        ({"type": "string", "format": "email"}, "b", True),
+        ({"type": "integer", "multipleOf": 5}, 3, True),
+        ({"not": STR}, "b", True),
+        ({"allOf": [INT, NUM]}, "b", True),
+        ({"oneOf": [INT, NUM]}, 1, True),
+        ({"oneOf": [INT, NUM]}, "b", True),
+        ({"oneOf": [INT, STR]}, None, False),
+        ({"$defs": {"a": {"anyOf": [{"$ref": "#/$defs/a"}, INT]}}, "$ref": "#/$defs/a"}, "b", False),
+        ({"$ref": "https://example.com/s.json"}, 1, True),
+        ({"$ref": "#/$defs/missing"}, 1, True),
+        ({"type": "object", "patternProperties": {"^x": INT}, "additionalProperties": False}, {"x1": 1}, True),
+        # Nor is what makes no sense; a strict tool with such a schema is a 400.
+        ({"type": "text"}, 1, True),
+        ({"type": 5, "required": 5, "properties": [], "enum": 3, "items": 7}, {}, True),
+        ({"type": "integer", "minimum": True, "maximum": "x"}, 0, True),
+        ({"anyOf": []}, 0, True),
+        ([], 0, True),
+    ],
+)
+def test_what_matches_checks_and_what_it_leaves(schema, value, fits):
+    assert server_matches(value, schema) is fits
+
+
+def test_matching_does_not_double_with_every_level():
+    schema = {"$defs": {f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}] * 2} for i in range(60)}, "$ref": "#/$defs/d0"}
+    schema["$defs"]["d60"] = INT
+    assert server_matches(1, schema) and not server_matches("x", schema)
 
 
 @needs_tiny_model

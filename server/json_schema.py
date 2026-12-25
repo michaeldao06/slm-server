@@ -12,17 +12,23 @@ lenient=True the part of the schema that cannot be enforced is loosened
 instead, down to "any value of that type"; that is for tool parameters, where
 OpenAI does not promise a match either unless the tool is strict.
 
+matches() checks a finished value against a schema, for tool calls that the
+grammar did not hold to it.
+
 llama-cpp-python has a converter of its own; it silently ignores keywords it
 does not support, so it cannot be used for this.
 """
 
+import datetime
 import json
 import math
+import re
 from decimal import Decimal
 from urllib.parse import unquote
 
 MAX_GRAMMAR_CHARS = 200_000
 MAX_COUNT = 100_000  # the largest minLength, maxLength, minItems or maxItems
+MAX_MATCH_STEPS = 100_000  # work for matches(), which runs on the event loop: about 0.1 s
 
 # They say nothing about which values are valid.
 ANNOTATIONS = {
@@ -603,6 +609,151 @@ class Compiler:
 
         plain = [name for name in names if not any(c in '"\\\x7f' or c < " " for c in name)]
         return self.rule(f'"\\"" {differs(plain or [""])} "\\""') if plain else self.rule('"\\"" plain* "\\""')
+
+
+# --- values no grammar has checked ---
+
+_CLOCK_TEXT = r"([01]\d|2[0-3]):[0-5]\d"
+_BYTE_TEXT = r"(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_TEXTS = {
+    "date": r"\d{4}-\d\d-\d\d",
+    "time": rf"{_CLOCK_TEXT}:[0-5]\d(\.\d+)?([Zz]|[-+]{_CLOCK_TEXT})",
+    "uuid": r"[\da-fA-F]{8}(-[\da-fA-F]{4}){3}-[\da-fA-F]{12}",
+    "ipv4": rf"{_BYTE_TEXT}(\.{_BYTE_TEXT}){{3}}",
+}
+
+
+def _has_format(text: str, name: str) -> bool:
+    """For the names in FORMATS."""
+    if name == "date-time":
+        return text[10:11] in ("T", "t") and _has_format(text[:10], "date") and _has_format(text[11:], "time")
+    if not re.fullmatch(_TEXTS[name], text, re.ASCII):
+        return False
+    if name == "date":
+        try:
+            datetime.date.fromisoformat(text)
+        except ValueError:
+            return False
+    return True
+
+
+def _same(a, b) -> bool:
+    """Equality as JSON has it: 1 is 1.0 and not true."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_same, a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    return a == b
+
+
+class _Matcher:
+    """matches() for one schema. Keywords whose value makes no sense are skipped: with a strict tool they are a 400."""
+
+    def __init__(self, schema) -> None:
+        self._compiler = Compiler()
+        self._compiler._root = schema
+        self._known: dict[tuple[int, int], bool] = {}  # (id of a value, id of a schema) -> whether they match
+        self._steps = 0
+
+    def fits(self, value, schema) -> bool:
+        if not isinstance(schema, dict):
+            return schema is not False
+        pair = id(value), id(schema)
+        if pair not in self._known:
+            self._known[pair] = False  # the answer to a $ref that comes back here without going into the value
+            self._known[pair] = self._check(value, schema)
+        return self._known[pair]
+
+    def _spend(self, steps: int) -> None:
+        self._steps += steps
+        if self._steps > MAX_MATCH_STEPS:
+            raise SchemaError("", "matching a value against it takes too long")
+
+    def _check(self, value, schema: dict) -> bool:
+        def options(key: str) -> list:
+            found = schema.get(key)
+            self._spend(len(found) if isinstance(found, list) else 0)
+            return found if isinstance(found, list) else []
+
+        self._spend(1)
+        if "$ref" in schema:
+            try:
+                target = self._compiler._resolve(schema["$ref"], "")
+            except SchemaError:
+                target = True  # it leads out of the schema
+            if not self.fits(value, target):
+                return False
+        if (allowed := options("enum")) and not any(_same(value, v) for v in allowed):
+            return False
+        if "const" in schema and not _same(value, schema["const"]):
+            return False
+        types = schema.get("type")
+        types = types if isinstance(types, list) else [types]
+        if types and all(isinstance(t, str) and t in TYPES for t in types):
+            kind = _type_of(value)
+            if kind not in types and not (kind == "integer" and "number" in types):
+                return False
+        if (any_of := options("anyOf")) and not any(self.fits(value, option) for option in any_of):
+            return False
+        if (one_of := options("oneOf")) and not any(self.fits(value, option) for option in one_of):
+            if self._exclusive(one_of):
+                return False
+        if len(all_of := options("allOf")) == 1 and not self.fits(value, all_of[0]):
+            return False
+        if isinstance(value, str):
+            known = isinstance(name := schema.get("format"), str) and name in FORMATS
+            return self._within(len(value), schema, "minLength", "maxLength") and (not known or _has_format(value, name))
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return self._within(value, schema, "minimum", "maximum") and self._between(value, schema)
+        if isinstance(value, list):
+            return self._within(len(value), schema, "minItems", "maxItems") and self._items(value, schema)
+        return self._properties(value, schema) if isinstance(value, dict) else True
+
+    def _exclusive(self, options: list) -> bool:
+        """Whether no value matches two of a oneOf's options. If one could, the oneOf is not enforced."""
+        self._spend(len(options) ** 2)
+        try:
+            return all(self._compiler._disjoint(a, b, "") for i, a in enumerate(options) for b in options[:i])
+        except (SchemaError, AttributeError, KeyError, TypeError):
+            return False
+
+    @staticmethod
+    def _limit(schema: dict, key: str) -> float | None:
+        limit = schema.get(key)
+        return limit if isinstance(limit, (int, float)) and not isinstance(limit, bool) else None
+
+    def _within(self, n: float, schema: dict, least: str, most: str) -> bool:
+        low, high = self._limit(schema, least), self._limit(schema, most)
+        return (low is None or n >= low) and (high is None or n <= high)
+
+    def _between(self, n: float, schema: dict) -> bool:
+        low, high = self._limit(schema, "exclusiveMinimum"), self._limit(schema, "exclusiveMaximum")
+        return (low is None or n > low) and (high is None or n < high)
+
+    def _items(self, value: list, schema: dict) -> bool:
+        first, rest = schema.get("prefixItems"), schema.get("items", True)
+        if isinstance(rest, list):  # the older spelling of prefixItems
+            first, rest = rest, schema.get("additionalItems", True)
+        first = first if isinstance(first, list) else []
+        return all(map(self.fits, value, first)) and all(self.fits(item, rest) for item in value[len(first) :])
+
+    def _properties(self, value: dict, schema: dict) -> bool:
+        listed, required = schema.get("properties"), schema.get("required")
+        listed = listed if isinstance(listed, dict) else {}
+        if isinstance(required, list) and any(isinstance(name, str) and name not in value for name in required):
+            return False
+        # patternProperties cannot be enforced, and which properties are additional depends on it.
+        other = True if "patternProperties" in schema else schema.get("additionalProperties", True)
+        return all(self.fits(item, listed.get(name, other)) for name, item in value.items())
+
+
+def matches(value, schema) -> bool:
+    """Whether the JSON value matches the schema, as far as docs/client-guide.md promises it: a keyword this server
+    cannot enforce is passed over, and so is an allOf of several schemas and a oneOf whose options overlap. Raises
+    SchemaError if finding out takes more than MAX_MATCH_STEPS."""
+    return _Matcher(schema).fits(value, schema)
 
 
 def compile_schema(schema) -> str:

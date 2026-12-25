@@ -116,6 +116,8 @@ print(reply.message.content)
 
 What the server guarantees: a call names one of your functions, and its arguments are a JSON object that matches the function's `parameters`. If the schema uses something the server cannot enforce (see the list below), that part is only a request to the model, unless you set `"strict": true`, which makes it a 400.
 
+With `"auto"` the server checks a call after the model has written it. One that does not match is left out, so a reply can end with `"stop"`, no call and little or no text. Treat that as "no answer" and ask again, or use `tool_choice="required"`, where the model can only write a call that matches.
+
 What it cannot guarantee is that the call is the right one. `bench/tool_check.py` asks 30 prompts, each with 3 or more tools on offer:
 
 | | right tool | right tool and all arguments right |

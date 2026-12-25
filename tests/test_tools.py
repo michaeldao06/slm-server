@@ -12,14 +12,15 @@ import openai
 import pydantic
 import pytest
 import uvicorn
-from grammars import TINY, matches, strict_loads
+from grammars import TINY, GrammarTester, matches, strict_loads
 
 from server.api import create_app
 from server.config import Config
 from server.constraints import Constraint, check_grammar
 from server.engine import BatchedEngine, BatchedLlama, GenParams, LlamaEngine, MockBatched, MockEngine
 from server.json_schema import compile_schema
-from server.tools import HERMES, PHI, ReplyParser, format_of, format_of_model
+from server.schemas import ChatCompletionRequest
+from server.tools import HERMES, PHI, ReplyParser, format_of, format_of_model, plan
 
 needs_tiny_model = pytest.mark.skipif(not TINY.exists(), reason=f"models/{TINY.name} is missing")
 
@@ -172,7 +173,7 @@ REPLIES = [
     (f"\n {MARKED.format(PARIS)}\n", None, [("get_weather", {"city": "Paris"})], "tool_calls"),
     (f"{MARKED.format(PARIS)} Done.", " Done.", [("get_weather", {"city": "Paris"})], "tool_calls"),
     (f"{BARE.format(PARIS)} Done.", " Done.", [("get_weather", {"city": "Paris"})], "tool_calls"),
-    (f"[ {{\n\"name\" : \"get_weather\",\n\"arguments\":{{}} }} ]", None, [("get_weather", {})], "tool_calls"),
+    (f"[ {{\n\"name\" : \"get_time\",\n\"arguments\":{{}} }} ]", None, [("get_time", {})], "tool_calls"),
     ('[{"name": "get_weather", "arguments": "{\\"city\\": \\"Rome\\"}"}]', None, [("get_weather", {"city": "Rome"})], "tool_calls"),
     (MARKED.format('{"name": "get_weather", "arguments": {"city": "]}, [{ <|x|>"}}'), None, [("get_weather", {"city": "]}, [{ <|x|>"})], "tool_calls"),
     (MARKED.format('{"name": "get_weather", "arguments": {"city": "Zürich 漢"}}'), None, [("get_weather", {"city": "Zürich 漢"})], "tool_calls"),
@@ -189,6 +190,9 @@ REPLIES = [
     (MARKED.format('{"name": "get_weather", "arguments": "{oops"}'), "", [], "stop"),
     (MARKED.format('{"name": "get_weather"}'), "", [], "stop"),
     (MARKED.format('{"name": "made_up", "arguments": {}}'), "", [], "stop"),
+    (MARKED.format('{"name": "get_weather", "arguments": {}}'), "", [], "stop"),
+    ('Write [{"name": "get_weather", "arguments": {}}] to call it.', "Write  to call it.", [], "stop"),
+    (BARE.format(PARIS + ', {"name": "get_weather", "arguments": {"city": 5}}'), None, [("get_weather", {"city": "Paris"})], "tool_calls"),
     (MARKED.format('{"name": ["x"], "arguments": {}}'), "", [], "stop"),
     ("<|tool_call|>[" + PARIS[:-9], "", [], "stop"),
     ('Wait.[{"name": "get_weather", "arg', "Wait.", [], "stop"),
@@ -223,8 +227,89 @@ def test_reply(scripted, reply, text, calls, reason, size):
     assert len({p["id"] for p in parts}) == len(parts)
 
 
+# Ways a list of calls reaches the parser. Only the first is what the grammar holds a model to.
+WRITTEN = {
+    "as the grammar has it": "<|tool_call|>[{}]<|/tool_call|>",
+    "without the marker": "[{}]",
+    "without the brackets": "<|tool_call|>{}<|/tool_call|>",
+    "after a space": "<|tool_call|> [{}]",
+    "after words": "<|tool_call|>Sure: [{}]",
+}
+BOOK = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string", "minLength": 2},
+        "nights": {"type": "integer", "minimum": 1, "maximum": 30},
+        "room": {"enum": ["single", "double", 1]},
+        "guests": {"type": "array", "items": {"$ref": "#/$defs/guest"}, "maxItems": 2},
+        "from": {"type": "string", "format": "date"},
+        "pay": {"anyOf": [{"type": "null"}, {"const": "card"}]},
+    },
+    "required": ["city"],
+    "additionalProperties": False,
+    "$defs": {"guest": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+}
+FITS = [
+    {"city": "Oslo"},
+    {"nights": 30, "city": "Oslo"},  # not in the schema's order
+    {"city": "Oslo", "nights": 2.0, "room": 1, "guests": [{"name": "Ada", "age": 36}], "from": "2028-02-29", "pay": None},
+]
+DOES_NOT_FIT = [
+    {},
+    {"town": "Oslo"},
+    {"city": 5},
+    {"city": "O"},
+    {"city": "Oslo", "unit": "kelvin"},
+    {"city": "Oslo", "nights": "2"},
+    {"city": "Oslo", "nights": 2.5},
+    {"city": "Oslo", "nights": 31},
+    {"city": "Oslo", "nights": True},
+    {"city": "Oslo", "room": "suite"},
+    {"city": "Oslo", "room": True},
+    {"city": "Oslo", "guests": [{"name": "Ada"}, {}]},
+    {"city": "Oslo", "guests": [{"name": "Ada"}] * 3},
+    {"city": "Oslo", "from": "2027-02-29"},
+    {"city": "Oslo", "pay": "cash"},
+]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("written", WRITTEN)
+def test_only_calls_that_match_the_parameters_reach_the_client(scripted, written, strict):
+    engine, client = scripted
+    tools = [TIME, {"type": "function", "function": {"name": "book", "parameters": BOOK, "strict": strict}}]
+    for arguments in FITS + DOES_NOT_FIT:
+        for sent in (arguments, json.dumps(arguments)):  # as an object, and as the text of one
+            engine.reply = [WRITTEN[written].replace("{}", json.dumps({"name": "book", "arguments": sent}))]
+            choice = ask(client, tools=tools).choices[0]
+            text, calls, reason = collect(ask(client, tools=tools, stream=True))
+            wanted = [("book", arguments)] if arguments in FITS else []
+            assert called(choice.message) == wanted == [(c["name"], json.loads(c["arguments"])) for c in calls], arguments
+            assert choice.finish_reason == reason == ("tool_calls" if wanted else "stop")
+            assert (choice.message.content or "") == text and "book" not in text
+
+
+def test_a_function_without_parameters_takes_no_arguments(scripted):
+    engine, client = scripted
+    engine.reply = ['[{"name": "get_time", "arguments": {"zone": "UTC"}}, {"name": "get_time", "arguments": {}}]']
+    assert called(ask(client, tools=TOOLS).choices[0].message) == [("get_time", {})]
+
+
+@needs_tiny_model
+def test_a_list_after_the_marker_is_always_held_to_the_grammar():
+    """The words the grammar lets a model write instead of a call must not be a list the parser would take for one."""
+    asked = plan(ChatCompletionRequest(messages=ASK, tools=[WEATHER]), lambda: PHI)
+    grammar = asked.constraint.grammar.replace(PHI.open, '"@"').replace(PHI.close, '"@"')  # not tokens of this vocabulary
+    with closing(GrammarTester()) as tester:
+        for text in (f"@[{PARIS}]@", "@I can't do that [1].", "@ \n Sorry.", "@", "@ "):
+            assert tester.accepts(grammar, text), text
+        bad = '{"name": "get_weather", "arguments": {"town": 5}}'
+        for text in (f"@[{bad}]@", f"@ [{bad}]", f"@\n\n[{bad}]", f"@{bad}", f"@ {bad}"):
+            assert not tester.accepts(grammar, text), text
+
+
 def test_text_is_not_held_back_longer_than_needed():
-    parser = ReplyParser(PHI, ("f",))
+    parser = ReplyParser(PHI, {"f": {}})
     assert list(parser.feed("Hi [")) == [("text", "Hi ")]
     assert list(parser.feed("1] <")) == [("text", "[1] ")]
     assert list(parser.feed("b> [{")) == [("text", "<b> ")]
@@ -232,14 +317,14 @@ def test_text_is_not_held_back_longer_than_needed():
 
 
 def test_a_call_is_passed_on_as_soon_as_it_is_complete():
-    parser = ReplyParser(PHI, ("get_weather",))
+    parser = ReplyParser(PHI, {"get_weather": WEATHER["function"]["parameters"]})
     assert list(parser.feed(f"[{PARIS[:-1]}")) == []
     assert list(parser.feed("}")) == [("call", ("get_weather", '{"city": "Paris"}'))]
     assert list(parser.feed(f", {OSLO}")) == [("call", ("get_weather", '{"city": "Oslo", "unit": "celsius"}'))]
 
 
 def test_qwen_format():
-    parser = ReplyParser(HERMES, ("get_weather",))
+    parser = ReplyParser(HERMES, {"get_weather": WEATHER["function"]["parameters"]})
     reply = f"<think>\n\n</think>\n\n<tool_call>\n{PARIS}\n</tool_call>\n<tool_call>\n{OSLO}\n</tool_call>"
     found = [event for piece in pieces_of(reply, 2) for event in parser.feed(piece)] + list(parser.finish())
     assert "".join(payload for kind, payload in found if kind == "text").rstrip() == "<think>\n\n</think>"

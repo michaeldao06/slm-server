@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from .constraints import Constraint, check_grammar
-from .json_schema import MAX_GRAMMAR_CHARS, Compiler, SchemaError, literal
+from .json_schema import MAX_GRAMMAR_CHARS, Compiler, SchemaError, literal, matches
 from .prompt import Marked, Marker
 from .schemas import ChatCompletionRequest, ChatMessage, FunctionDef
 
@@ -100,7 +100,7 @@ class ReplyPlan:
 
     messages: list[dict]  # for the engine
     constraint: Constraint | None
-    callable: tuple[str, ...]  # functions the reply may call
+    callable: dict[str, dict | None]  # the functions the reply may call, and their parameters
     format: ToolFormat | None
     single: bool  # at most one call
     only_calls: bool  # the reply is calls and nothing else
@@ -146,8 +146,9 @@ def plan(req: ChatCompletionRequest, tool_format) -> ReplyPlan:
         else:
             trigger = fmt.open
             # Phi-4-mini sometimes opens a call and then answers in words after all. Let it: forced to go on with a
-            # call it would make one up.
-            root = f"{calls} | {fmt.open} ([^[\\x00] [^\\x00]*)?" if fmt.listed else calls
+            # call it would make one up. The words cannot begin like a call, which is for the grammar to check.
+            words = "[ \\t\\r\\n]* ([^[{ \\t\\r\\n\\x00] [^\\x00]*)?"
+            root = f"{calls} | {fmt.open} {words}" if fmt.listed else calls
     banned = (fmt.open,) if fmt and not usable else ()  # tools the model has seen but may not call now
 
     constraint = None
@@ -164,7 +165,7 @@ def plan(req: ChatCompletionRequest, tool_format) -> ReplyPlan:
     return ReplyPlan(
         messages=_messages(req, offered, fmt, reply),
         constraint=constraint,
-        callable=tuple(f.name for f in usable),
+        callable={f.name: f.parameters for f in usable},
         format=fmt,
         single=single,
         only_calls=forced,
@@ -274,15 +275,19 @@ class ReplyParser:
     """Splits a reply, as it arrives, into ("text", str) and ("call", (name, arguments)).
 
     A call is passed on when it is complete, with its arguments as JSON text of an object. Text that may be the start
-    of a call is held back until that is settled. What turns out to be a broken call (not JSON, an unknown function, cut
-    off by max_tokens) is dropped, never passed on as text or as a call.
+    of a call is held back until that is settled. What turns out to be a broken call (not JSON, an unknown function,
+    arguments that do not match the function's parameters, cut off by max_tokens) is dropped, never passed on as text or
+    as a call. The arguments are checked here because the grammar does not see every call: without a forced call it
+    starts at the marker, and a model can write the list without one.
+
+    `functions` are those that may be called, with their parameters: a JSON Schema, or None for no arguments.
     """
 
-    def __init__(self, fmt: ToolFormat, names: tuple[str, ...], single: bool = False) -> None:
+    def __init__(self, fmt: ToolFormat, functions: dict[str, dict | None], single: bool = False) -> None:
         self._format = fmt
-        self._names = names
+        self._functions = functions
         self._single = single
-        self._lists = [f'[{{"name":"{name}"' for name in names] if fmt.listed else []
+        self._lists = [f'[{{"name":"{name}"' for name in functions] if fmt.listed else []
         self._decode = json.JSONDecoder(parse_constant=_refuse).raw_decode
         self._buffer = ""
         self._in_call = False
@@ -395,10 +400,12 @@ class ReplyParser:
             arguments = call.get("arguments")
             if isinstance(arguments, str):  # some models write them as OpenAI's API does
                 arguments = json.loads(arguments, parse_constant=_refuse)
-            if call.get("name") in self._names and isinstance(arguments, dict):
+            if call.get("name") in self._functions and isinstance(arguments, dict):
                 text = json.dumps(arguments, ensure_ascii=False, allow_nan=False)
                 text.encode()
-                return call["name"], text
+                parameters = self._functions[call["name"]]
+                if matches(arguments, parameters) if parameters is not None else not arguments:
+                    return call["name"], text
         except (ValueError, TypeError, RecursionError):
             pass
         log.warning("dropped an invalid tool call: %.200r", call)
