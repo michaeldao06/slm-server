@@ -288,7 +288,7 @@ class ReplyParser:
         self._functions = functions
         self._single = single
         self._lists = [f'[{{"name":"{name}"' for name in functions] if fmt.listed else []
-        self._decode = json.JSONDecoder(parse_constant=_refuse).raw_decode
+        self._decode = json.JSONDecoder().raw_decode
         self._buffer = ""
         self._in_call = False
         self._opened = False  # by its marker, with nothing of the call seen yet
@@ -374,10 +374,15 @@ class ReplyParser:
             self._buffer = rest[1:]
             self._closing = rest[0] == "]"
             return True
+        broken_at = 0
         if rest[0] == "{":
             try:
                 call, end = self._decode(rest)
-            except (ValueError, RecursionError):
+            except json.JSONDecodeError as exc:
+                # What comes before this place is sound, so a close marker there is part of a string. So is one in a
+                # string that has not ended yet.
+                broken_at = len(rest) if exc.msg.startswith("Unterminated string") else exc.pos
+            except (ValueError, RecursionError):  # a number or a nesting that Python does not take
                 pass
             else:
                 self._buffer = rest[end:]
@@ -385,9 +390,9 @@ class ReplyParser:
                     self.calls += 1
                     yield "call", valid
                 return True
-        if close in rest:
+        if (at := rest.find(close, broken_at)) != -1:
             log.warning("dropped a malformed tool call: %.200r", rest)
-            self._buffer = rest.partition(close)[2]
+            self._buffer = rest[at + len(close) :]
             self._in_call = False
             return True
         if final:

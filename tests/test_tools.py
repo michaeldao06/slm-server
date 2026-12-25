@@ -158,6 +158,7 @@ def collect(stream) -> tuple[str, list[dict], str]:
 # --- replies with calls in them ---
 
 MARKED, BARE = "<|tool_call|>[{}]<|/tool_call|>", "[{}]"  # control tokens are invisible, so an engine's text is BARE
+MENTION = '{"name": "get_weather", "arguments": {"city": "what does <|/tool_call|> mean?"}}'
 REPLIES = [
     # reply, text, calls, finish_reason
     ("Hello there.", "Hello there.", [], "stop"),
@@ -176,6 +177,8 @@ REPLIES = [
     (f"[ {{\n\"name\" : \"get_time\",\n\"arguments\":{{}} }} ]", None, [("get_time", {})], "tool_calls"),
     ('[{"name": "get_weather", "arguments": "{\\"city\\": \\"Rome\\"}"}]', None, [("get_weather", {"city": "Rome"})], "tool_calls"),
     (MARKED.format('{"name": "get_weather", "arguments": {"city": "]}, [{ <|x|>"}}'), None, [("get_weather", {"city": "]}, [{ <|x|>"})], "tool_calls"),
+    (MARKED.format(MENTION), None, [("get_weather", {"city": "what does <|/tool_call|> mean?"})], "tool_calls"),
+    (BARE.format(f"{MENTION}, {OSLO}") + " Done.", " Done.", [("get_weather", {"city": "what does <|/tool_call|> mean?"}), ("get_weather", {"city": "Oslo", "unit": "celsius"})], "tool_calls"),
     (MARKED.format('{"name": "get_weather", "arguments": {"city": "Zürich 漢"}}'), None, [("get_weather", {"city": "Zürich 漢"})], "tool_calls"),
     # Not calls: these are answers.
     ("<|tool_call|>I can't do that.", "I can't do that.", [], "stop"),
@@ -197,6 +200,10 @@ REPLIES = [
     ("<|tool_call|>[" + PARIS[:-9], "", [], "stop"),
     ('Wait.[{"name": "get_weather", "arg', "Wait.", [], "stop"),
     ("<|tool_call|>[oops]<|/tool_call|>Sorry.", "Sorry.", [], "stop"),
+    (BARE.format(MENTION)[:-12], "", [], "stop"),
+    (MARKED.format('{"name": "get_weather", "arguments": {"city": "a <|/tool_call|> b", "unit": oops}}') + "Sorry.", "Sorry.", [], "stop"),
+    (MARKED.format('{"name": "get_weather", "arguments": {"city": "a <|/tool_call|> b", "n": NaN}}') + "Sorry.", "Sorry.", [], "stop"),
+    (MARKED.format('{"name": "get_weather, "arguments": {"city": "Rome"}}') + "Sorry.", "Sorry.", [], "stop"),
     (MARKED.format(f'{PARIS}, {{"name": "get_weather", "arguments": {{'), None, [("get_weather", {"city": "Paris"})], "tool_calls"),
 ]
 
@@ -287,6 +294,22 @@ def test_only_calls_that_match_the_parameters_reach_the_client(scripted, written
             assert called(choice.message) == wanted == [(c["name"], json.loads(c["arguments"])) for c in calls], arguments
             assert choice.finish_reason == reason == ("tool_calls" if wanted else "stop")
             assert (choice.message.content or "") == text and "book" not in text
+
+
+@pytest.mark.parametrize("choice", ["auto", "required"])
+def test_an_argument_may_mention_the_close_marker(scripted, choice):
+    engine, client = scripted
+    for size in (1, 5, 1000):
+        engine.reply = pieces_of(BARE.format(MENTION), size)
+        text, calls, reason = collect(ask(client, tools=TOOLS, tool_choice=choice, stream=True))
+        assert (text, [json.loads(c["arguments"]) for c in calls], reason) == ("", [{"city": "what does <|/tool_call|> mean?"}], "tool_calls")
+
+
+@pytest.mark.parametrize("value", ["1" * 5000, "[" * 100_000], ids=["digits", "nesting"])
+def test_json_that_python_does_not_read_is_a_broken_call(value):
+    parser = ReplyParser(PHI, {"f": {}})
+    reply = MARKED.format('{"name": "f", "arguments": {"x": ' + value + "}}") + "Sorry."
+    assert [*parser.feed(reply), *parser.finish()] == [("text", "Sorry.")]
 
 
 def test_a_function_without_parameters_takes_no_arguments(scripted):
