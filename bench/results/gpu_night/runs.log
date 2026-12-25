@@ -304,3 +304,47 @@
 2026-12-24 20:14:00 waiting: 389 WindowServer is using 53% of a core; 41651 Code Helper is using 49% of a core; 47835 Steam Helper is using 36% of a core
 2026-12-24 20:15:03 waiting: 389 WindowServer is using 48% of a core; 41651 Code Helper is using 46% of a core; 47840 Steam Helper is using 27% of a core
 2026-12-24 20:16:06 waiting: 389 WindowServer is using 50% of a core; 41651 Code Helper is using 47% of a core
+2026-12-24 22:20:44 overload: cache_off, result 1 of 3
+2026-12-24 22:20:50 waiting: 389 WindowServer is using 33% of a core; 21197 duetexpertd is using 63% of a core; 63623 PerfPowerServices is using 40% of a core
+2026-12-24 22:21:08 overload: cache_off, result 1 of 3
+2026-12-24 22:21:14 waiting: 63654 PerfPowerServices is using 119% of a core
+2026-12-24 22:22:24 waiting: 27403 mediaanalysisd is using 49% of a core; 27405 photoanalysisd is using 40% of a core
+2026-12-24 22:23:34 waiting: 27403 mediaanalysisd is using 63% of a core; 63791 XProtectRemediatorPirrit is using 62% of a core
+2026-12-24 22:24:37 waiting: 1125 trustd is using 26% of a core; 27403 mediaanalysisd is using 96% of a core; 63840 XProtectRemediatorBundlore is using 69% of a core
+2026-12-24 22:25:40 waiting: 41651 Code Helper is using 26% of a core; 63885 XProtectRemediatorAdload is using 90% of a core
+2026-12-24 22:26:43 waiting: 41651 Code Helper is using 27% of a core; 63948 XProtectRemediatorWaterNet is using 98% of a core; 63958 XProtectRemediatorSheepSwap is using 96% of a core
+2026-12-24 22:27:46 waiting: 41651 Code Helper is using 27% of a core; 63948 XProtectRemediatorWaterNet is using 78% of a core; 63992 XProtectRemediatorSnowBeagle is using 90% of a core
+2026-12-24 22:28:49 waiting: 41651 Code Helper is using 26% of a core; 64039 XProtectRemediatorSnowBeagle is using 74% of a core
+2026-12-24 22:29:52 waiting: 41651 Code Helper is using 28% of a core; 64046 XProtectRemediatorPirrit is using 79% of a core
+2026-12-24 22:30:55 waiting: 41651 Code Helper is using 29% of a core; 64046 XProtectRemediatorPirrit is using 90% of a core
+2026-12-24 22:31:58 waiting: 41651 Code Helper is using 29% of a core; 64046 XProtectRemediatorPirrit is using 93% of a core
+2026-12-24 22:33:01 waiting: 41651 Code Helper is using 28% of a core
+2026-12-24 22:34:10 waiting: 389 WindowServer is using 41% of a core
+2026-12-24 22:35:12 waiting: 389 WindowServer is using 40% of a core
+2026-12-24 22:36:15 waiting: 389 WindowServer is using 40% of a core
+2026-12-24 22:37:18 waiting: 389 WindowServer is using 42% of a core
+2026-12-24 22:38:21 waiting: 389 WindowServer is using 42% of a core
+2026-12-24 22:39:24 waiting: 389 WindowServer is using 41% of a core
+2026-12-24 22:40:27 waiting: 389 WindowServer is using 43% of a core
+2026-12-24 22:41:30 waiting: 389 WindowServer is using 43% of a core
+2026-12-24 22:42:33 waiting: 389 WindowServer is using 42% of a core
+2026-12-24 22:43:36 waiting: 389 WindowServer is using 32% of a core; 21197 duetexpertd is using 97% of a core; 41651 Code Helper is using 26% of a core
+2026-12-24 22:44:38 waiting: 389 WindowServer is using 37% of a core
+2026-12-24 22:45:57 before the run: memory pressure normal, 36% free, swap used 1689.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:46:50 after the run: memory pressure normal, 36% free, swap used 1689.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:46:51 overload: cache_on, result 1 of 3
+2026-12-24 22:47:42 before the run: memory pressure normal, 18% free, swap used 1689.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:48:43 after the run: memory pressure warn, 19% free, swap used 1681.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:48:44 overload: cache_off, result 2 of 3
+2026-12-24 22:49:35 before the run: memory pressure normal, 35% free, swap used 1681.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:50:24 after the run: memory pressure normal, 35% free, swap used 1681.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:50:24 overload: cache_on, result 2 of 3
+2026-12-24 22:51:16 before the run: memory pressure normal, 20% free, swap used 1681.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:52:11 after the run: memory pressure normal, 18% free, swap used 1681.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:52:11 overload: cache_off, result 3 of 3
+2026-12-24 22:53:02 before the run: memory pressure normal, 34% free, swap used 1681.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:53:57 after the run: memory pressure normal, 34% free, swap used 1681.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:53:57 overload: cache_on, result 3 of 3
+2026-12-24 22:54:48 before the run: memory pressure normal, 20% free, swap used 1681.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:55:33 after the run: memory pressure normal, 18% free, swap used 1681.56 MB, 28179322 pages swapped out since boot
+2026-12-24 22:55:33 overload: done

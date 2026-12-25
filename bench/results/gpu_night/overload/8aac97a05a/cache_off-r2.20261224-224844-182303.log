@@ -1,0 +1,115 @@
+INFO:     Started server process [65051]
+INFO:     Waiting for application startup.
+2026-12-24 22:49:20,487 slm.api loading engine=llama-continuous model=phi-4-mini-q4km
+load_arch_hparams: Phi SWA is currently disabled - results might be suboptimal for some models (see https://github.com/ggml-org/llama.cpp/pull/13676)
+2026-12-24 22:49:21,077 slm.api engine ready n_ctx=4096
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8005 (Press CTRL+C to quit)
+INFO:     127.0.0.1:58708 - "GET /healthz HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58709 - "GET /v1/models HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58710 - "GET /metrics HTTP/1.1" 200 OK
+2026-12-24 22:49:35,328 slm.engine step 1: admitted 1, 1 running, 0 waiting
+INFO:     127.0.0.1:58718 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58722 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58712 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58720 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58724 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58728 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58714 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58726 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58736 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58723 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58739 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58716 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58734 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58732 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58735 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58731 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58730 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58742 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58741 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58738 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58743 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58740 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58727 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58725 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58737 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58729 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58723 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58725 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58726 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58729 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58727 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58725 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58723 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58726 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58730 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58729 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58727 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58725 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58726 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58723 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58730 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58731 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58725 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58729 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58726 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58725 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58723 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58730 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58729 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58727 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58726 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58725 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58729 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58723 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58731 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58726 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58727 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+INFO:     127.0.0.1:58730 - "POST /v1/chat/completions HTTP/1.1" 503 Service Unavailable
+2026-12-24 22:49:35,491 slm.engine step 2: admitted 7, 8 running, 8 waiting
+2026-12-24 22:49:48,662 slm.api chatcmpl-a5a434642f9a41e89b7c365774b25009 done finish=length prompt_tokens=538 completion_tokens=32 queued_ms=170 ttft_ms=2187 total_ms=13340
+INFO:     127.0.0.1:58715 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 22:49:48,662 slm.api chatcmpl-6ae5d5e8d9dc4dc3a42d5d7b2dd35fc0 done finish=length prompt_tokens=64 completion_tokens=32 queued_ms=172 ttft_ms=2309 total_ms=13343
+2026-12-24 22:49:48,662 slm.api chatcmpl-b1903a26b43d4b6593fe0e6e081c1cdf done finish=length prompt_tokens=1609 completion_tokens=32 queued_ms=172 ttft_ms=5227 total_ms=13343
+INFO:     127.0.0.1:58713 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 22:49:48,663 slm.api chatcmpl-9df1459a2967476489eb9e0b5005f43f done finish=length prompt_tokens=1596 completion_tokens=32 queued_ms=171 ttft_ms=8087 total_ms=13342
+2026-12-24 22:49:48,664 slm.engine step 34: admitted 4, 8 running, 4 waiting
+2026-12-24 22:50:00,746 slm.api chatcmpl-b68318ed64c14d3cbbb74ad49ec3b70e done finish=length prompt_tokens=1602 completion_tokens=32 queued_ms=13339 ttft_ms=18173 total_ms=25421
+2026-12-24 22:50:00,747 slm.engine step 66: admitted 1, 8 running, 3 waiting
+2026-12-24 22:50:09,620 slm.api chatcmpl-72ad1c809e5a40abaeb13fb16b8eab0f done finish=length prompt_tokens=62 completion_tokens=128 queued_ms=23 ttft_ms=140 total_ms=34300
+2026-12-24 22:50:09,621 slm.engine step 129: admitted 1, 8 running, 2 waiting
+2026-12-24 22:50:10,708 slm.api chatcmpl-197aa7473b19443191d515adc09a2dc4 done finish=length prompt_tokens=533 completion_tokens=128 queued_ms=171 ttft_ms=9033 total_ms=35388
+INFO:     127.0.0.1:58719 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 22:50:10,709 slm.engine step 130: admitted 1, 8 running, 1 waiting
+2026-12-24 22:50:15,115 slm.api chatcmpl-4145449489cf427cb2f920d173d0da27 done finish=length prompt_tokens=535 completion_tokens=32 queued_ms=34300 ttft_ms=35259 total_ms=39793
+2026-12-24 22:50:15,116 slm.engine step 161: admitted 1, 8 running, 0 waiting
+2026-12-24 22:50:15,374 slm.api chatcmpl-7a6b9788a6714a28974e087f0ff98034 done finish=length prompt_tokens=534 completion_tokens=128 queued_ms=13339 ttft_ms=14309 total_ms=40050
+2026-12-24 22:50:15,375 slm.api chatcmpl-f507ce77d85f44df94b5cac655f21c53 done finish=length prompt_tokens=1593 completion_tokens=128 queued_ms=13342 ttft_ms=21037 total_ms=40053
+2026-12-24 22:50:18,288 slm.api chatcmpl-58cdd759805f4599b0d9bd4c5177454e done finish=length prompt_tokens=64 completion_tokens=32 queued_ms=39790 ttft_ms=39922 total_ms=42962
+2026-12-24 22:50:18,395 slm.api chatcmpl-85580bcd78424711a1d172f286d50562 done finish=length prompt_tokens=66 completion_tokens=128 queued_ms=25426 ttft_ms=25614 total_ms=43073
+INFO:     127.0.0.1:58721 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 22:50:22,861 slm.api chatcmpl-fcb273e8b4794dfdb7276c7bb576aa28 done finish=length prompt_tokens=544 completion_tokens=256 queued_ms=170 ttft_ms=1118 total_ms=47539
+2026-12-24 22:50:22,861 slm.api chatcmpl-4e7f4d63bf504e22b7655d6ed7fe8398 done finish=length prompt_tokens=63 completion_tokens=256 queued_ms=172 ttft_ms=1241 total_ms=47542
+INFO:     127.0.0.1:58717 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 22:50:22,862 slm.api chatcmpl-034a7128deac47ac9e982be8046620fa done finish=length prompt_tokens=63 completion_tokens=128 queued_ms=35382 ttft_ms=35516 total_ms=47535
+2026-12-24 22:50:23,558 slm.api chatcmpl-fbad0d6533c04a0c825562567e0d36c7 done finish=length prompt_tokens=534 completion_tokens=256 queued_ms=13338 ttft_ms=15254 total_ms=48231
+2026-12-24 22:50:23,558 slm.engine idle after 16 requests: longest pause between two tokens of a request 8915 ms
+INFO:     127.0.0.1:58733 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 22:50:23,560 slm.engine step 291: admitted 1, 1 running, 0 waiting
+2026-12-24 22:50:23,784 slm.api chatcmpl-ae91701dba4747f4b3c8b685fd24b2a4 done finish=length prompt_tokens=6 completion_tokens=8 queued_ms=1 ttft_ms=80 total_ms=225
+INFO:     127.0.0.1:58717 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+2026-12-24 22:50:23,784 slm.engine idle after 1 requests: longest pause between two tokens of a request 21 ms
+INFO:     127.0.0.1:58717 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58717 - "GET /healthz HTTP/1.1" 200 OK
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+2026-12-24 22:50:24,398 slm.engine decode steps of 1 sequences: 40, mean 21.6 ms
+2026-12-24 22:50:24,398 slm.engine decode steps of 4 sequences: 65, mean 69.8 ms
+2026-12-24 22:50:24,398 slm.engine decode steps of 5 sequences: 1, mean 105.9 ms
+2026-12-24 22:50:24,398 slm.engine decode steps of 6 sequences: 31, mean 94.0 ms
+2026-12-24 22:50:24,398 slm.engine decode steps of 7 sequences: 4, mean 127.5 ms
+2026-12-24 22:50:24,398 slm.engine decode steps of 8 sequences: 154, mean 138.4 ms
+2026-12-24 22:50:24,398 slm.engine prefill: 10006 prompt tokens in 18.2 s
+INFO:     Application shutdown complete.
+INFO:     Finished server process [65051]
