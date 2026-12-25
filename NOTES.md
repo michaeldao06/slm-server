@@ -1262,10 +1262,20 @@ Full suite: 1293 passed, none skipped (1181 before the work). On Phi-4-mini, unt
 
 Written and committed before the run. The command is `python -m bench.gpu_night --only overload`, once: six bursts of 64 requests from 32 clients, each against a server of its own, cache off and on.
 
-**The bar** (Michael's, set before measuring): every 503 arrives within 1 second. It is read from `latency_s` of the requests with the outcome `rejected`, all six bursts together. On the night 115 of 307 missed it.
+**The bar** (proposed by Claude in the project chat, given to the agent by Michael, set before measuring): every 503 arrives within 1 second. It is read from `latency_s` of the requests with the outcome `rejected`, all six bursts together. On the night 115 of 307 missed it.
 
 Claude's prediction: it is met, with the slowest 503 at about 0.1 s and none over 0.3 s. Each burst completes 16 and refuses 48, since an idle server now takes 8 for its slots and 8 for the queue before it refuses, and the clients that were refused use up the rest of the 64 before a slot comes free. On the night the bursts completed 9 to 16. The gate's own clause (each request completes or gets a clean 503, the server survives) passes.
 
 ## 2026-12-24 — The overload run after the fixes: not measured yet
 
 Started once by Claude at 19:57 and stopped at 20:16 at Michael's request, before any measurement: the Mac was in use, with Steam, VS Code and WindowServer each at 25 to 53% of a core. Michael will run it later. The prediction and the bar above (every 503 within 1 second) stand as written.
+
+## 2026-12-24 — The overload run after the fixes: the bar is met
+
+Run by Michael at 22:46 to 22:55 on 26942fc, six bursts, each against a server of its own. The slowest 503 took 0.05 s with the cache off and 0.06 s with it on (the bar: 1 s; on the night: 11.8 s). 96 requests completed and 288 got a clean 503, none ended any other way, and the server survived every burst.
+
+Claude's prediction held: about 0.1 s and none over 0.3 s, with 16 of 64 completed per burst on average (77 of 384 on the night, 96 now).
+
+This also settles the cause. The slow refusals went away with the change that scans the vocabulary once, at load. The change to the queue bound came in the same run, but it decides which requests are refused, not how long a refusal takes.
+
+Memory: with the cache on 18 to 20% of the Mac's memory was free, against 34 to 36% without, and macOS reported pressure "warn" after one of the six bursts, with VS Code still open. Nothing was swapped out.

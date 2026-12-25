@@ -21,7 +21,7 @@ GPU night of 2026-12-24, commit f63c1b6: Phi-4-mini Q4_K_M, M3 Pro, AC power, co
 
 **Overload:** 64 requests from 32 clients against a 1 GiB KV budget and a queue of 8, six times. 77 requests completed, 307 got a clean 503, none ended any other way, and the server survived every burst. All 307 were refused because the queue was full, not by the budget.
 
-**Not every refusal was quick:** 115 of the 307 refusals took over 11 s, all in the first burst after startup. The other 192 took under 0.03 s. The gate counts outcomes and did not ask how long a refusal takes. The cause was a scan of the vocabulary that every request of the first burst did for itself ([code review 3](../../docs/code-review-2026-12-24.md), finding 1). It is done once now, while the model loads, and the numbers on this page are from before that.
+**Not every refusal was quick:** 115 of the 307 refusals took over 11 s, all in the first burst after startup. The other 192 took under 0.03 s. The gate counts outcomes and did not ask how long a refusal takes. The cause was a scan of the vocabulary that every request of the first burst did for itself ([code review 3](../../docs/code-review-2026-12-24.md), finding 1). It is done once now, while the model loads. The same six bursts after that change: 96 completed, 288 clean 503s, the slowest after 0.06 s (NOTES.md, 2026-12-24). The other numbers on this page are from before it.
 
 ## The gate, set before measuring
 
