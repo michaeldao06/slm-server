@@ -20,16 +20,17 @@ class Config:
     # 0 = a joiner's whole prompt at once while the running requests pause (the default: Phase 5.5's gate
     # failed, see NOTES.md). 512 bounds the pause and allows cancelling a prefill, at a cost to short requests.
     prefill_chunk: int = 0
-    # "continuous" only: all sequences share one KV buffer of n_ctx x max_seqs cells (llama.cpp's kv_unified)
-    # instead of holding a stream of n_ctx cells each. A request's limit stays n_ctx. A step that carries a
-    # prefill chunk is then one pass over the model instead of two. Off by default: see NOTES.md, Phase 6.
+    # "continuous" only: all sequences share one KV buffer (llama.cpp's kv_unified) instead of holding a stream
+    # of n_ctx cells each. It has n_ctx x max_seqs cells, or n_ctx x (max_seqs + prefix_cache_entries) with the
+    # prefix cache. A request's limit stays n_ctx. A step that carries a prefill chunk is then one pass over the
+    # model instead of two. Off by default: see NOTES.md, Phase 6.
     kv_unified: bool = False
     # "continuous" only: a request whose prompt begins like an earlier one starts from that one's KV cells
     # instead of decoding them again (server/prefix_cache.py). None = on under "continuous", off under the
     # other two, which have no such cache; __post_init__ puts the answer here, so this reads as a bool.
     prefix_cache: bool | None = None
     # With prefix_cache: seq ids beyond max_seqs for the prefixes the cache retains, each with room for
-    # n_ctx tokens. Without the shared buffer the context has one stream more than max_seqs plus these,
+    # n_ctx tokens. Idle slots retain prefixes too. Without the shared buffer the context has one stream more than max_seqs plus these,
     # kept free so that streams can be reordered (NOTES.md, 2026-12-24).
     prefix_cache_entries: int = 4
     # "static" and "continuous": the most KV cache the admitted requests and the prefix cache may hold
