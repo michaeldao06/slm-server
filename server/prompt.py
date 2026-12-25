@@ -10,7 +10,6 @@ characters in a message are tokenized as the ordinary text they are.
 
 import re
 from collections.abc import Iterable
-from weakref import WeakKeyDictionary
 
 
 class Marker(str):
@@ -30,21 +29,17 @@ class Marked(str):
         return text
 
 
-_spellings: WeakKeyDictionary = WeakKeyDictionary()  # chat format -> pattern of its model's control tokens
-
-
-def _spelling(lib, vocab, chat_format) -> re.Pattern:
-    """Matches the first character of every control token's text."""
-    if (pattern := _spellings.get(chat_format)) is None:
-        control = lib.LLAMA_TOKEN_ATTR_CONTROL | lib.LLAMA_TOKEN_ATTR_UNKNOWN
-        texts = [
-            lib.llama_vocab_get_text(vocab, token).decode("utf-8", errors="ignore")
-            for token in range(lib.llama_vocab_n_tokens(vocab))
-            if lib.llama_vocab_get_attr(vocab, token) & control
-        ]
-        options = "|".join(re.escape(text) for text in texts if text) or "(?!)"
-        pattern = _spellings[chat_format] = re.compile(f"(?={options}).", re.DOTALL)
-    return pattern
+def control_spelling(lib, vocab) -> re.Pattern:
+    """Matches the first character of every control token's text. An engine calls this once, in load(): it looks at
+    every token of the vocabulary, and requests that did so at the same time held each other up for seconds."""
+    control = lib.LLAMA_TOKEN_ATTR_CONTROL | lib.LLAMA_TOKEN_ATTR_UNKNOWN
+    texts = [
+        lib.llama_vocab_get_text(vocab, token).decode("utf-8", errors="ignore")
+        for token in range(lib.llama_vocab_n_tokens(vocab))
+        if lib.llama_vocab_get_attr(vocab, token) & control
+    ]
+    options = "|".join(re.escape(text) for text in texts if text) or "(?!)"
+    return re.compile(f"(?={options}).", re.DOTALL)
 
 
 def _broken(value, spelling: re.Pattern, mark: str):
@@ -60,14 +55,14 @@ def _broken(value, spelling: re.Pattern, mark: str):
     return value
 
 
-def chat_tokens(lib, vocab, chat_format, messages: list[dict]) -> list[int]:
-    """The chat template applied to the messages, as token ids."""
+def chat_tokens(lib, vocab, chat_format, spelling: re.Pattern, messages: list[dict]) -> list[int]:
+    """The chat template applied to the messages, as token ids. `spelling` is the vocabulary's control_spelling()."""
     formatted = chat_format(messages=messages)
     pieces = [formatted.prompt]
     # A private-use character the conversation does not contain. The prompt is cut wherever it comes out of the
     # template, so no piece holds the whole text of a control token from a message.
     mark = next(c for c in map(chr, range(0xE000, 0x110000)) if c not in formatted.prompt)
-    broken = _broken(messages, _spelling(lib, vocab, chat_format), mark)
+    broken = _broken(messages, spelling, mark)
     if broken != messages:  # rare; otherwise the prompt is tokenized in one go
         pieces = chat_format(messages=broken).prompt.split(mark)
 

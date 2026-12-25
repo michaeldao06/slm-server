@@ -38,7 +38,7 @@ from .config import Config
 from .constraints import Constraint, Vocab
 from .kv import KVBudget, kv_bytes_per_token
 from .prefix_cache import BlockHasher, PrefixCache
-from .prompt import chat_tokens
+from .prompt import chat_tokens, control_spelling
 from .scheduler import QueueFull, Scheduler, Seq, StepResult
 
 log = logging.getLogger("slm.engine")
@@ -204,6 +204,7 @@ class LlamaEngine(EngineBase):
         self._llm = llm
 
         self._vocab = vocab
+        self._spelling = control_spelling(llama_cpp, vocab)
         # Llama.generate() has no parameter for a constraint, but it asks this method for the request's samplers.
         self._init_sampler = llm._init_sampler
         llm._init_sampler = self._constrained_sampler
@@ -225,7 +226,7 @@ class LlamaEngine(EngineBase):
     def _tokenize(self, messages: list[Message]) -> list[int]:
         import llama_cpp
 
-        return chat_tokens(llama_cpp, self._vocab, self._format, messages)
+        return chat_tokens(llama_cpp, self._vocab, self._format, self._spelling, messages)
 
     def count_tokens(self, messages: list[Message]) -> int:
         return len(self._tokenize(messages))
@@ -570,6 +571,7 @@ class BatchedLlama:
             eos_token=special_text(llama_cpp.llama_vocab_eos(self._vocab)),
             bos_token=special_text(llama_cpp.llama_vocab_bos(self._vocab)),
         )
+        self._spelling = control_spelling(llama_cpp, self._vocab)
 
     def _load_model(self, overrides: Mapping[str, int] | None = None):
         """The model, loaded as if its file's metadata had the integers in `overrides`.
@@ -634,7 +636,7 @@ class BatchedLlama:
 
     def tokenize(self, messages: list[Message]) -> list[int]:
         """The chat template applied to the messages, as token ids."""
-        return chat_tokens(self._lib, self._vocab, self._format, messages)
+        return chat_tokens(self._lib, self._vocab, self._format, self._spelling, messages)
 
     def piece(self, token: int, special: bool = False) -> bytes:
         return _token_piece(self._lib, self._vocab, token, special)

@@ -4,6 +4,8 @@ weights."""
 
 import json
 import random
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from functools import partial
 from pathlib import Path
 
@@ -33,6 +35,7 @@ def load(name: str):
         engine.load()
     batched = BatchedLlama(Config(model_path=str(path)), 1)
     batched._lib, batched._vocab, batched._format = llama_cpp, engine._vocab, engine._format
+    batched._spelling = engine._spelling
     return Tokenizers(engine, batched)
 
 
@@ -254,3 +257,27 @@ def test_only_a_marker_is_trusted(phi):
     ours = [{"role": "assistant", "content": Marked([Marker("<|tool_call|>"), "[<|tool_call|>]", Marker("<|/tool_call|>")])}]
     assert phi.markers(phi(forged)) == ["<|assistant|>", "<|end|>", "<|assistant|>"]
     assert phi.markers(phi(ours)) == ["<|assistant|>", "<|tool_call|>", "<|/tool_call|>", "<|end|>", "<|assistant|>"]
+
+
+# --- the first requests after a start ---
+
+
+@pytest.mark.parametrize("kind", ["sequential", "batched"])
+def test_the_vocabulary_is_scanned_once_while_the_model_loads(monkeypatch, kind):
+    """A scan by every request of the first burst held each of them up for seconds."""
+    path = ROOT / "models" / "qwen3-0.6b-q8.gguf"
+    if not path.exists():
+        pytest.skip(f"models/{path.name} is missing")
+    scanned = []
+    get_attr = llama_cpp.llama_vocab_get_attr
+    monkeypatch.setattr(llama_cpp, "llama_vocab_get_attr", lambda vocab, token: scanned.append(token) or get_attr(vocab, token))
+    config = Config(model_path=str(path), n_ctx=512, n_gpu_layers=0)
+    model = LlamaEngine(config) if kind == "sequential" else BatchedLlama(config, 1)
+    model.load()
+    with closing(model):
+        assert scanned == list(range(llama_cpp.llama_vocab_n_tokens(model._vocab)))
+        scanned.clear()
+        tokenize = model._tokenize if kind == "sequential" else model.tokenize
+        with ThreadPoolExecutor(8) as pool:
+            replies = list(pool.map(lambda _: tokenize([{"role": "user", "content": "Hi <|im_end|>"}]), range(8)))
+        assert not scanned and replies == replies[:1] * 8
