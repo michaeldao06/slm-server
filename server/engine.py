@@ -321,15 +321,8 @@ def check_config(config: Config) -> None:
             raise ValueError(f"SLM_KV_BUDGET_MB must be > 0, got {config.kv_budget_mb}")
     if config.max_waiting < 0:
         raise ValueError(f"SLM_MAX_WAITING must be >= 0, got {config.max_waiting}")
-    if config.max_waiting:
-        if sequential:
-            raise ValueError("SLM_MAX_WAITING needs SLM_SCHEDULER=static or continuous: the sequential engine has no bounded queue")
-        if config.max_waiting < config.max_seqs:
-            # Requests that arrive between two steps all wait for the next one, free slots or not.
-            raise ValueError(
-                f"SLM_MAX_WAITING={config.max_waiting} is less than SLM_MAX_SEQS={config.max_seqs}: "
-                "an idle server would refuse part of a burst it has slots for"
-            )
+    if config.max_waiting and sequential:
+        raise ValueError("SLM_MAX_WAITING needs SLM_SCHEDULER=static or continuous: the sequential engine has no bounded queue")
 
 
 def build_engine(config: Config) -> "EngineBase | BatchedEngine":
@@ -1071,7 +1064,7 @@ class BatchedEngine:
     A KV budget (kv_budget_mb) admits a request only if its worst case,
     prompt plus max_tokens, fits beside what the running ones have reserved.
     A bounded queue (max_waiting) refuses a request when that many are
-    waiting already: start() raises QueueFull. And a prefix cache
+    waiting beyond the free slots: start() raises QueueFull. And a prefix cache
     (prefix_cache): the scheduler reports per step what the cache did, and
     the engine does it to the context before the step's decode. A retired
     request's cells are kept as an entry, cut down to whole blocks of
@@ -1153,9 +1146,9 @@ class BatchedEngine:
         self._seqs: list[BatchedGeneration] = []  # the running requests; the index is the seq id
         self._cache: PrefixCache | None = None  # set by load()
         self._kept: dict[BatchedGeneration, int] = {}  # the cache's entries, by the request that left them: seq id
-        # The event loop's side of stats(): requests not yet admitted, requests not yet retired, requests refused.
+        # The event loop's side of stats(): requests not yet admitted, requests with a slot, requests refused.
         self._waiting: set[BatchedGeneration] = set()
-        self._live: set[BatchedGeneration] = set()
+        self._running: set[BatchedGeneration] = set()
         self._rejected = 0
         self._kv_stats: dict | None = None  # the engine thread's copy of the budget's numbers, replaced after every step
         # For checks: called with (generation, logits row) before each token is chosen.
@@ -1192,7 +1185,7 @@ class BatchedEngine:
             budget,
             static=self._static,
             prefill_chunk=self._prefill_chunk,
-            max_waiting=self._max_waiting or None,
+            max_waiting=self._max_waiting + self.max_seqs if self._max_waiting else None,
         )
         self._kv_stats = budget.stats()
         if self._cache is not None:
@@ -1231,19 +1224,29 @@ class BatchedEngine:
     def start(self, messages: list[Message], params: GenParams) -> BatchedGeneration:
         """Queue a request. Call from the event loop.
 
-        Raises QueueFull when max_waiting requests are waiting for a slot
-        already. The count is the event loop's own, of requests started and
-        not yet admitted, so the refusal does not wait for the engine thread.
-        It is never under the scheduler's queue, whose own bound therefore
+        Raises QueueFull when max_waiting requests are waiting already, not
+        counting as many as there are free slots: those only wait for the
+        engine's next step, which can be a long prefill away. The counts are
+        the event loop's own, so the refusal does not wait for the engine
+        thread. The scheduler's bound is the most that can pass here, so it
         does not come into play."""
-        if self._max_waiting and len(self._waiting) >= self._max_waiting:
+        # A static batch takes nobody in before it has ended.
+        free = 0 if self._static and self._running else self.max_seqs - len(self._running)
+        if self._max_waiting and len(self._waiting) >= self._max_waiting + free:
             self._rejected += 1
-            raise QueueFull(f"{len(self._waiting)} requests are waiting already (max_waiting={self._max_waiting})")
+            raise QueueFull(
+                f"{len(self._waiting)} requests are waiting already and {free} slots are free (max_waiting={self._max_waiting})"
+            )
         generation = BatchedGeneration(self, messages, params)
         self._waiting.add(generation)
-        self._live.add(generation)
-        generation.admitted.add_done_callback(lambda _: self._waiting.discard(generation))
-        generation.finished.add_done_callback(lambda _: self._live.discard(generation))
+
+        def admitted(future: asyncio.Future) -> None:
+            self._waiting.discard(generation)
+            if not (future.cancelled() or generation.finished.done()):
+                self._running.add(generation)
+
+        generation.admitted.add_done_callback(admitted)
+        generation.finished.add_done_callback(lambda _: self._running.discard(generation))
         self._inbox.put(("submit", generation))
         return generation
 
@@ -1254,7 +1257,7 @@ class BatchedEngine:
         yet admitted. rejected: requests start() refused with QueueFull. kv:
         KVBudget.stats() as of the engine's last step, None before load()."""
         return {
-            "running": len(self._live) - len(self._waiting),
+            "running": len(self._running),
             "max_seqs": self.max_seqs,
             "waiting": len(self._waiting),
             "rejected": self._rejected,

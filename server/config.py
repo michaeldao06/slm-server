@@ -35,8 +35,8 @@ class Config:
     # "static" and "continuous": the most KV cache the admitted requests and the prefix cache may hold
     # between them, in MiB. A request is admitted only if its worst case fits. None = what the context has.
     kv_budget_mb: float | None = None
-    # "static" and "continuous": the most requests that may wait for a slot. One more is refused with a
-    # 503. 0 = no bound.
+    # "static" and "continuous": the most requests that may wait beyond the free slots. One more is refused
+    # with a 503. 0 = no bound.
     max_waiting: int = 0
     verbose: bool = False  # llama.cpp load/perf logs on stderr
     host: str = "127.0.0.1"

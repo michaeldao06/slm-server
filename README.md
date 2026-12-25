@@ -48,7 +48,7 @@ Configuration is by `SLM_*` environment variables (see `server/config.py`), e.g.
 
 `SLM_PREFIX_CACHE` (on by default under `continuous`, the only mode that has it) keeps the KV cells of finished requests, so a prompt that begins like an earlier one, behind the same system prompt or as the next turn of a chat, decodes only the part that is new. `usage.prompt_tokens_details.cached_tokens` says how much was reused. `SLM_PREFIX_CACHE_ENTRIES` (default 4) is how many finished requests can be kept. Without `SLM_KV_UNIFIED` each costs a stream of `SLM_N_CTX` cells (512 MiB on Phi-4-mini), plus one that stays free: 8 slots and 4 entries are 13 streams, 6.5 GiB. `SLM_PREFIX_CACHE=0` brings that down to 4 GiB, and `SLM_SCHEDULER=sequential` to 0.5. With `SLM_MAX_SEQS=16` the cache would make it 10.5 GiB, so lower the entries or turn it off there.
 
-`SLM_KV_BUDGET_MB` (default none) admits a request only if its prompt plus `max_tokens` fits in that much KV memory beside the running ones. `SLM_MAX_WAITING` (default 0, unbounded) limits the queue: past it a request gets HTTP 503 with `Retry-After` and code `server_overloaded`. Both are for the batching modes.
+`SLM_KV_BUDGET_MB` (default none) admits a request only if its prompt plus `max_tokens` fits in that much KV memory beside the running ones. `SLM_MAX_WAITING` (default 0, unbounded) is how many requests may wait beyond the free slots: past it a request gets HTTP 503 with `Retry-After` and code `server_overloaded`. Both are for the batching modes.
 
 Tool calls (`tools`, `tool_choice`) and structured output (`response_format` with `json_object` or `json_schema`) follow OpenAI's format; [docs/client-guide.md](docs/client-guide.md) has examples and limits. The server is text only.
 

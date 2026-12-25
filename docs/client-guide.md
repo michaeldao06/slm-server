@@ -27,7 +27,7 @@ The server is ready when `GET /healthz` answers. Up to 8 requests run at once (`
 - **Text only.** Images, audio and files are a 400.
 - **One choice** (`n=1`) and at most 4 `stop` sequences.
 - **Refused with a 400:** `logit_bias`, `frequency_penalty`, `presence_penalty`, and the old `functions` and `function_call`. Other unknown parameters are ignored.
-- **It can be slow when busy.** Requests wait in a queue without an error, however long it is. The openai client gives up after 10 minutes and then retries twice, so set `timeout` and `max_retries` yourself. Closing the connection cancels the request.
+- **It can be slow when busy.** Requests wait in a queue without an error, however long it is, unless the server runs with `SLM_MAX_WAITING`: then a request that finds the queue full is a 503 with code `server_overloaded` and `Retry-After`. The openai client gives up after 10 minutes and then retries twice, so set `timeout` and `max_retries` yourself. Closing the connection cancels the request.
 
 Errors have OpenAI's shape (`{"error": {"message", "type", "param", "code"}}`), so the client raises its usual exceptions, such as `openai.BadRequestError`.
 

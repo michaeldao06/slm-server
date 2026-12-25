@@ -192,7 +192,7 @@ class Scheduler:
 
     max_waiting is the most sequences the queue may hold; None is no bound.
     Sequences submitted between two steps all wait for the next one, so the
-    bound has to leave room for a burst: at least max_seqs is sensible.
+    bound has to leave room for a burst: BatchedEngine adds max_seqs to its own.
     `rejected` counts the submissions the bound turned away."""
 
     def __init__(

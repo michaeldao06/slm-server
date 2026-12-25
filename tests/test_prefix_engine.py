@@ -81,7 +81,6 @@ def test_the_phase_6_settings_come_from_the_environment(monkeypatch):
         ({"kv_budget_mb": 1024, "scheduler": "sequential"}, "SLM_KV_BUDGET_MB needs SLM_SCHEDULER"),
         ({"max_waiting": -1}, "SLM_MAX_WAITING must be >= 0"),
         ({"max_waiting": 8, "scheduler": "sequential"}, "SLM_MAX_WAITING needs SLM_SCHEDULER"),
-        ({"max_waiting": 7, "max_seqs": 8}, "SLM_MAX_WAITING=7 is less than SLM_MAX_SEQS=8"),
     ],
 )
 @pytest.mark.parametrize("engine", ["mock", "llama"])
@@ -106,6 +105,7 @@ def test_settings_that_cannot_work_are_refused_before_anything_is_loaded(engine,
         {"kv_budget_mb": 0.5},
         {"kv_budget_mb": 1024, "scheduler": "static"},
         {"max_waiting": 8},
+        {"max_waiting": 1, "max_seqs": 8},
         {"max_waiting": 64, "scheduler": "static"},
         {"prefix_cache": True, "kv_budget_mb": 1024, "max_waiting": 16},
     ],
@@ -612,28 +612,86 @@ async def test_a_full_queue_refuses_the_next_request_at_once(cache):
         llm = Toy(1)
         engine = BatchedEngine(llm, "toy", llm.n_ctx_seq, manual=True, max_waiting=2)
         engine.load()
-    prompts = [list(range(10 * i + 1, 10 * i + 6)) for i in range(4)]
-    a, b = start(engine, prompts[0], 3), start(engine, prompts[1], 3)
-    with pytest.raises(QueueFull, match="2 requests are waiting already"):
-        start(engine, prompts[2], 3)  # nothing has been admitted yet: both are waiting
-    assert engine.stats() | {"kv": None} == {"running": 0, "max_seqs": 1, "waiting": 2, "rejected": 1, "kv": None}
+    prompts = [list(range(10 * i + 1, 10 * i + 6)) for i in range(5)]
+    a, b, c = (start(engine, prompts[i], 3) for i in range(3))
+    with pytest.raises(QueueFull, match="3 requests are waiting already and 1 slots are free"):
+        start(engine, prompts[3], 3)  # nothing has been admitted yet: one of the three has a slot to go to
+    assert engine.stats() | {"kv": None} == {"running": 0, "max_seqs": 1, "waiting": 3, "rejected": 1, "kv": None}
     engine.tick()
     await settle()
-    assert engine.stats() | {"kv": None} == {"running": 1, "max_seqs": 1, "waiting": 1, "rejected": 1, "kv": None}
-    c = start(engine, prompts[2], 3)  # a has its slot, so one place in the queue is free
-    with pytest.raises(QueueFull):
-        start(engine, prompts[3], 3)
+    assert engine.stats() | {"kv": None} == {"running": 1, "max_seqs": 1, "waiting": 2, "rejected": 1, "kv": None}
+    with pytest.raises(QueueFull, match="2 requests are waiting already and 0 slots are free"):
+        start(engine, prompts[3], 3)  # a took the slot, not a place in the queue
     b.cancel()  # a waiting request that gives up frees its place
     engine.tick()
     await settle()
     d = start(engine, prompts[3], 3)
+    with pytest.raises(QueueFull):
+        start(engine, prompts[4], 3)
     await drive(engine, a, b, c, d)
     await settle()
     assert [tokens_of((await reply(g))[0]) for g in (a, c, d)] == [alone(prompts[i], 3) for i in (0, 2, 3)]
     assert await reply(b) == ("", None)
-    assert engine.stats() | {"kv": None} == {"running": 0, "max_seqs": 1, "waiting": 0, "rejected": 2, "kv": None}
-    assert engine._scheduler.rejected == 0  # the scheduler's own bound is the same number and was never reached
-    assert engine._scheduler.max_waiting == 2
+    engine.tick()
+    await settle()
+    assert engine.stats() | {"kv": None} == {"running": 0, "max_seqs": 1, "waiting": 0, "rejected": 3, "kv": None}
+    e = [start(engine, prompts[i], 3) for i in range(3)]  # idle again: the slot and two places
+    with pytest.raises(QueueFull):
+        start(engine, prompts[3], 3)
+    await drive(engine, *e)
+    assert engine._scheduler.rejected == 0  # the scheduler's own bound is never under the engine's
+
+
+@pytest.mark.parametrize("static", [False, True])
+async def test_the_queue_bound_counts_the_slots_a_request_could_have(static):
+    llm = Toy(4)
+    engine = BatchedEngine(llm, "toy", llm.n_ctx_seq, manual=True, static=static, max_waiting=1)
+    engine.load()
+
+    def burst(n):
+        """How many of n requests at once are taken."""
+        before = engine.stats()["rejected"]
+        taken = []
+        for i in range(n):
+            with suppress(QueueFull):
+                taken.append(start(engine, [i + 1, 2, 3], 4))
+        assert engine.stats()["rejected"] - before == n - len(taken)
+        return taken
+
+    first = burst(2)
+    engine.tick()
+    await settle()
+    assert engine.stats()["running"] == 2
+    # Two slots are free. A static batch takes nobody until it has ended, so there they are of no use.
+    more = burst(8)
+    assert len(more) == (1 if static else 3)
+    await drive(engine, *first, *more)
+    engine.tick()
+    await settle()
+    assert engine.stats()["running"] == 0
+    last = burst(8)
+    assert len(last) == 5
+    await drive(engine, *last)
+    assert engine._scheduler.rejected == 0
+
+
+@pytest.mark.parametrize("cache", [False, True])
+async def test_a_burst_into_an_idle_server_fills_its_slots_before_anything_is_refused(cache):
+    async with serving(max_seqs=8, max_waiting=8, prefix_cache=cache, token_delay_s=0.005) as (app, client, engine, llm):
+        for n, refused in ((8, 0), (16, 0), (24, 8)):
+            replies = await asyncio.gather(*(chat(client, max_tokens=4, messages=user(f"q{i}")) for i in range(n)))
+            assert sorted(r.status_code for r in replies) == [200] * (n - refused) + [503] * refused
+            await until(lambda: engine.stats()["running"] == 0)
+
+
+async def test_requests_that_arrive_during_a_long_prefill_are_not_refused_while_slots_are_free():
+    async with serving(max_seqs=8, max_waiting=8, token_delay_s=0.05) as (app, client, engine, llm):
+        long = asyncio.create_task(chat(client, messages=user(words("t", 4000)), max_tokens=2))  # 8 llama_decode()s
+        await until(lambda: engine.stats()["running"] == 1)
+        replies = await asyncio.gather(*(chat(client, max_tokens=1, messages=user(f"q{i}")) for i in range(16)))
+        assert not long.done() or len(llm.calls) >= 8
+        assert sorted(r.status_code for r in replies) == [200] * 15 + [503]  # seven slots and eight places
+        assert (await long).status_code == 200
 
 
 async def test_stats_are_there_before_the_engine_is_loaded_and_without_a_budget_or_a_cache():
@@ -795,7 +853,7 @@ async def test_random_workloads_generate_what_each_request_generates_alone(unifi
 
 # --- through the API, on the mock ---
 
-from contextlib import asynccontextmanager, closing  # noqa: E402
+from contextlib import asynccontextmanager, closing, suppress  # noqa: E402
 
 import numpy as np  # noqa: E402
 
@@ -866,8 +924,9 @@ async def test_without_a_prefix_cache_usage_is_what_it_always_was():
 @pytest.mark.parametrize("stream", [True, False])
 async def test_a_full_queue_is_a_503_with_retry_after_before_any_of_the_response_is_sent(stream):
     async with serving(max_seqs=1, manual=True, prefix_cache=False, max_waiting=1) as (app, client, engine, llm):
-        waiting = asyncio.create_task(chat(client, max_tokens=2))
-        await until(lambda: engine.stats()["waiting"] == 1)  # no step has run: it is still in the queue
+        # No step has run: both are still in the queue, one for the slot and one for the place behind it.
+        waiting = asyncio.gather(chat(client, max_tokens=2), chat(client, max_tokens=2))
+        await until(lambda: engine.stats()["waiting"] == 2)
         resp = await chat(client, max_tokens=2, stream=stream)
         assert resp.status_code == 503
         assert resp.headers["retry-after"] == "1"
@@ -885,7 +944,7 @@ async def test_a_full_queue_is_a_503_with_retry_after_before_any_of_the_response
         while not waiting.done():
             engine.tick()
             await asyncio.sleep(0)
-        assert waiting.result().json()["choices"][0]["message"]["content"] == "w0 w1"
+        assert [r.json()["choices"][0]["message"]["content"] for r in waiting.result()] == ["w0 w1"] * 2
         await until(lambda: engine.stats()["waiting"] == 0)
         accepted = asyncio.create_task(chat(client, max_tokens=1, stream=stream))  # the queue has room again
         while not accepted.done():
@@ -893,7 +952,7 @@ async def test_a_full_queue_is_a_503_with_retry_after_before_any_of_the_response
             await asyncio.sleep(0)
         assert accepted.result().status_code == 200
         metrics = (await client.get("/metrics")).json()
-        assert (metrics["requests_total"], metrics["requests_active"], metrics["queue_depth"]) == (4, 0, 0)
+        assert (metrics["requests_total"], metrics["requests_active"], metrics["queue_depth"]) == (5, 0, 0)
 
 
 async def test_a_request_larger_than_the_kv_budget_is_refused_as_too_long():
@@ -974,7 +1033,7 @@ def test_the_context_gets_seq_ids_and_cells_for_the_cache(monkeypatch):
     engine.load()
     kv = engine.stats()["kv"]
     assert kv["capacity_tokens"] == 2048 and kv["cache"]["layout"] == "streams" and engine.n_ctx == 2048
-    assert (engine._cache.seq_ids, engine._scheduler.max_waiting, engine._max_waiting) == (7, 5, 5)
+    assert (engine._cache.seq_ids, engine._scheduler.max_waiting, engine._max_waiting) == (7, 5 + 3, 5)
     engine.close()
     with pytest.raises(ValueError, match="static batching has no prefix cache"):
         BatchedEngine(MockBatched(4), "mock", 4096, static=True, prefix_cache=True, max_seqs=2)
