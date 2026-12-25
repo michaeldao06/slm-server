@@ -31,6 +31,7 @@ class Constraint:
     trigger: str | None = None
     markers: tuple[str, ...] = ()  # control tokens the reply may contain. The others are never sampled.
     banned: tuple[str, ...] = ()  # further tokens that are never sampled
+    spelled: bool = False  # the engine passes the markers on as their text, not as no text
 
 
 SHORTLIST = 1024  # tokens the grammar is asked about first
@@ -70,7 +71,7 @@ class Vocab:
         self.vocab = vocab
         tokens = range(lib.llama_vocab_n_tokens(vocab))
         self.eog = [t for t in tokens if lib.llama_vocab_is_eog(vocab, t)]
-        # They have no text, so the client would not see what the grammar took them for.
+        # They come out as no text, so the client would not see what the grammar took them for.
         self.control = {t for t in tokens if lib.llama_vocab_is_control(vocab, t)} - set(self.eog)
 
     def sampler(self, constraint: Constraint):

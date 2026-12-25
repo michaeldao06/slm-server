@@ -101,7 +101,7 @@ class ScriptedBatch(MockBatched):
     def is_eog(self, token):
         return token == -1
 
-    def piece(self, token):
+    def piece(self, token, special=False):
         return chr(token).encode()
 
     def clear(self, seq):
@@ -485,6 +485,50 @@ def test_the_model_is_shown_the_response_schema():
     assert both.trigger is None and "<|tool_call|>" in both.grammar
 
 
+SCORES = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "score": {"type": "integer"}, "arguments": {"type": "object"}},
+        "required": ["name"],
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '[{"name": "get_weather", "score": 1}]',
+        '[{"name": "get_weather", "arguments": {"city": "Paris"}}]',  # only the marker makes it a call
+        '[{"name": "get_weather", "arguments": {"city": "<|tool_call|>[{<|/tool_call|>"}}]',
+        '[{"name": "<|tool_call|>"}, {"name": "get_weather", "score": 2}]',
+        "[]",
+    ],
+)
+def test_a_json_reply_is_never_taken_for_a_call(scripted, reply):
+    engine, client = scripted
+    wanted = {"type": "json_schema", "json_schema": {"name": "scores", "schema": SCORES}}
+    for size in (1, 7, 1000):
+        engine.reply = pieces_of(reply, size)
+        choice = ask(client, tools=TOOLS, response_format=wanted).choices[0]
+        assert (choice.message.content, choice.message.tool_calls, choice.finish_reason) == (reply, None, "stop")
+        assert collect(ask(client, tools=TOOLS, response_format=wanted, stream=True)) == (reply, [], "stop")
+        engine.reply = pieces_of(MARKED.format(f"{PARIS}, {OSLO}"), size)
+        choice = ask(client, tools=TOOLS, response_format=wanted).choices[0]
+        assert choice.message.content is None and choice.finish_reason == "tool_calls"
+        assert [name for name, _ in called(choice.message)] == ["get_weather"] * 2
+
+
+def test_the_engines_spell_out_the_markers_where_they_tell_a_call_from_json():
+    engine = Scripted("{}")
+    with serving(engine) as client:
+        ask(client, response_format={"type": "json_object"}, tools=TOOLS)
+        ask(client, tools=TOOLS)
+        ask(client, tools=TOOLS, tool_choice="required")
+        ask(client, response_format={"type": "json_object"})
+    assert [params.constraint.spelled for _, params in engine.asked] == [True, False, False, False]
+
+
 # --- requests that are refused ---
 
 
@@ -663,7 +707,7 @@ ON_CPU = Config(model_path=str(TINY), n_ctx=1024, n_gpu_layers=0, max_seqs=4)
 
 
 @pytest.fixture(scope="module", params=["sequential", "continuous", "static", "chunked"])
-def tiny(request):
+def tiny_served(request):
     if not TINY.exists():
         pytest.skip(f"models/{TINY.name} is missing")
     if request.param == "sequential":
@@ -673,7 +717,12 @@ def tiny(request):
         chunk = 32 if request.param == "chunked" else 0
         engine = BatchedEngine(BatchedLlama(config, 4), "tiny", 1024, static=request.param == "static", prefill_chunk=chunk)
     with serving(engine, ON_CPU) as client:
-        yield client
+        yield engine, client
+
+
+@pytest.fixture(scope="module")
+def tiny(tiny_served):
+    return tiny_served[1]
 
 
 @needs_tiny_model
@@ -757,6 +806,25 @@ def test_tiny_different_grammars_at_once(tiny):
     assert [json.loads(a.message.content) for a in arrays] == [[n] * 6 for n in range(3)]
     assert called(call.message)
     assert free.message.content and free.message.tool_calls is None
+
+
+def test_tiny_control_tokens_have_text_only_where_it_is_asked_for(tiny_served):
+    """Phi-4-mini's markers are control tokens. This model has others."""
+    engine, _ = tiny_served
+
+    async def reply(spelled):
+        constraint = Constraint('root ::= <|fim_prefix|> "a" <|fim_suffix|>', markers=("<|fim_prefix|>", "<|fim_suffix|>"), spelled=spelled)
+        params = GenParams(max_tokens=20, temperature=0.0, constraint=constraint)
+        if isinstance(engine, LlamaEngine):
+            events = list(engine.generate_stream(ASK, params))
+        else:
+            generation = engine.start(ASK, params)
+            events = [event async for event in generation.events()]
+            await generation.finished  # the engine still reports to this loop, which is about to close
+        return "".join(payload for kind, payload in events if kind == "delta")
+
+    assert asyncio.run(reply(True)) == "<|fim_prefix|>a<|fim_suffix|>"
+    assert asyncio.run(reply(False)) == "a"
 
 
 @needs_tiny_model

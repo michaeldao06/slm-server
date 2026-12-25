@@ -198,7 +198,7 @@ class LlamaEngine(EngineBase):
         )
         vocab = llama_cpp.llama_model_get_vocab(llm.model)
         self._is_eog = lambda token: llama_cpp.llama_vocab_is_eog(vocab, token)
-        self._piece = lambda token: _token_piece(llama_cpp, vocab, token)
+        self._piece = lambda token, special=False: _token_piece(llama_cpp, vocab, token, special)
         self._random_seed = llama_cpp.LLAMA_DEFAULT_SEED
         self.n_ctx = llm.n_ctx()
         self._llm = llm
@@ -239,6 +239,7 @@ class LlamaEngine(EngineBase):
         llm = self._llm
         llm.set_seed(self._random_seed if params.seed is None else params.seed)
         self._constraint = params.constraint
+        spelled = params.constraint is not None and params.constraint.spelled
         # A token can end mid-way through a multi-byte character; the decoder
         # holds the partial bytes until the next token completes them.
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -246,7 +247,7 @@ class LlamaEngine(EngineBase):
             for token in tokens:
                 if self._is_eog(token):
                     return
-                yield decoder.decode(self._piece(token))
+                yield decoder.decode(self._piece(token, spelled))
 
 
 class MockEngine(EngineBase):
@@ -846,7 +847,7 @@ class MockBatched:
     def is_eog(self, token: int) -> bool:
         return token >= self.reply_tokens
 
-    def piece(self, token: int) -> bytes:
+    def piece(self, token: int, special: bool = False) -> bytes:
         return (f"w{token}" if token == 0 else f" w{token}").encode()
 
     def clear(self, seq: int) -> None:
@@ -1005,6 +1006,7 @@ class BatchedGeneration:
         self.token_at = 0.0  # when its last token was chosen
         self.ended = False  # its last event is sent; all that is left is to retire it
         self.hasher: BlockHasher | None = None  # with a prefix cache: the keys of its token blocks, as they fill
+        self.spelled = params.constraint is not None and params.constraint.spelled
         self.matcher = _StopMatcher(params.stop)
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
@@ -1537,7 +1539,7 @@ class BatchedEngine:
         if self._llm.is_eog(token):
             return self._finish(generation, "stop")
         generation.completion_tokens += 1
-        text, stopped = generation.matcher.feed(generation.decoder.decode(self._llm.piece(token)))
+        text, stopped = generation.matcher.feed(generation.decoder.decode(self._llm.piece(token, generation.spelled)))
         if text:
             generation._send(("delta", text))
         if stopped:

@@ -89,7 +89,7 @@ class Toy(FakeLlama):
     def sample(self, seq):
         return int(self.logits[seq].argmax())
 
-    def piece(self, token):
+    def piece(self, token, special=False):
         return f"{token} ".encode()
 
 

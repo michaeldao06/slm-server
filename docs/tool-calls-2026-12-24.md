@@ -42,7 +42,7 @@ With forced calls, the 23 prompts that need a call score 21 right with "required
 | `server/tools.py` | prompt format, choice of grammar, finding calls in the reply |
 
 - **"auto":** the grammar starts when the model writes `<|tool_call|>`. From there only a valid call to an offered function, or plain words, can follow.
-- **The markers are invisible.** They are control tokens, which both engines turn into no text, so the parser recognizes the list by `[{"name": "<one of the tools>"`.
+- **The markers are invisible.** They are control tokens, which both engines turn into no text, so the parser recognizes the list by `[{"name": "<one of the tools>"`. The exception, since code review 3 (finding 6), is a request with tools and a `response_format`: there the engine passes the markers on as text, and a reply that does not begin with one is the JSON answer, whatever it looks like.
 - **Broken calls are dropped** and logged: not returned as a call, not leaked as text. Since code review 3 (finding 2) that includes a call whose arguments do not match `parameters`: a list the model writes without the marker never passes through the grammar, so the parser checks every call with `matches()` in `server/json_schema.py`.
 
 Three things about llama.cpp that shaped the code:

@@ -11,8 +11,10 @@ with
     <|tool_call|>[{"name": "f", "arguments": {...}}, ...]<|/tool_call|>
 
 and the template renders a "tool" message as <|tool|>result<|end|>. Both
-markers are control tokens, which have no text, so a reply reaches this
-module without them; ReplyParser recognizes the list itself.
+markers are control tokens, which come out as no text, so a reply reaches this
+module without them; ReplyParser recognizes the list itself. Only where the
+reply may also be JSON (response_format) does the engine spell the markers out,
+because JSON can look like a list of calls.
 """
 
 import json
@@ -103,11 +105,12 @@ class ReplyPlan:
     callable: dict[str, dict | None]  # the functions the reply may call, and their parameters
     format: ToolFormat | None
     single: bool  # at most one call
+    or_json: bool  # the reply is calls or JSON, and only calls begin with the marker
     only_calls: bool  # the reply is calls and nothing else
     whole: bool  # the reply is all JSON or all calls, which cutting it at a stop sequence would break
 
     def parser(self) -> "ReplyParser | None":
-        return ReplyParser(self.format, self.callable, self.single) if self.callable else None
+        return ReplyParser(self.format, self.callable, self.single, self.or_json) if self.callable else None
 
 
 def plan(req: ChatCompletionRequest, tool_format) -> ReplyPlan:
@@ -161,13 +164,14 @@ def plan(req: ChatCompletionRequest, tool_format) -> ReplyPlan:
             if len(grammar) > MAX_GRAMMAR_CHARS or not check_grammar(compiler.text(checked)):
                 param = "response_format" if reply is not None else "tools"
                 raise SchemaError(param, "the schema is too large for llama.cpp's grammars")
-        constraint = Constraint(grammar, trigger, markers, banned)
+        constraint = Constraint(grammar, trigger, markers, banned, spelled=bool(usable) and reply is not None)
     return ReplyPlan(
         messages=_messages(req, offered, fmt, reply),
         constraint=constraint,
         callable={f.name: f.parameters for f in usable},
         format=fmt,
         single=single,
+        or_json=bool(usable) and reply is not None,
         only_calls=forced,
         whole=root is not None and trigger is None,
     )
@@ -281,15 +285,20 @@ class ReplyParser:
     starts at the marker, and a model can write the list without one.
 
     `functions` are those that may be called, with their parameters: a JSON Schema, or None for no arguments.
+    With `or_json` a reply that does not begin with the marker is JSON, and all of it is text.
     """
 
-    def __init__(self, fmt: ToolFormat, functions: dict[str, dict | None], single: bool = False) -> None:
+    def __init__(
+        self, fmt: ToolFormat, functions: dict[str, dict | None], single: bool = False, or_json: bool = False
+    ) -> None:
         self._format = fmt
         self._functions = functions
         self._single = single
         self._lists = [f'[{{"name":"{name}"' for name in functions] if fmt.listed else []
         self._decode = json.JSONDecoder().raw_decode
         self._buffer = ""
+        self._undecided = or_json
+        self._is_json = False
         self._in_call = False
         self._opened = False  # by its marker, with nothing of the call seen yet
         self._closing = False  # the list of calls has ended
@@ -307,6 +316,16 @@ class ReplyParser:
             yield "text", self._blank
 
     def _advance(self, final: bool) -> Iterator[tuple]:
+        if self._undecided:
+            if len(self._buffer) < len(self._format.open) and self._format.open.startswith(self._buffer):
+                return
+            self._undecided = False
+            self._is_json = not self._buffer.startswith(self._format.open)
+        if self._is_json:
+            text, self._buffer = self._buffer, ""
+            if text:
+                yield "text", text
+            return
         more = True
         while more:
             more = yield from self._call(final) if self._in_call else self._text(final)
