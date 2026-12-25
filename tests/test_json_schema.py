@@ -283,6 +283,11 @@ def test_a_level_of_nesting_adds_work_and_does_not_multiply_it(monkeypatch, wrap
     assert work(10) - work(9) == work(5) - work(4)
 
 
+def test_a_malformed_schema_is_refused_in_lenient_mode_too():
+    with pytest.raises(SchemaError, match="is not a valid JSON Schema"):
+        Compiler().compile({"oneOf": [STR, {"type": None, "minimum": 0}]}, lenient=True)
+
+
 LINKS = {f"d{i}": obj(next={"$ref": f"#/$defs/d{i + 1}"}, **{f"p{j}": STR for j in range(200)}) for i in range(80)}
 TOO_MUCH = {
     "oneOf of constants": {"oneOf": [{"const": i} for i in range(3000)]},

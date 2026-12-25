@@ -344,27 +344,22 @@ class Compiler:
         self._spend(10)
         key = id(schema), *self._open
         if key not in self._visited:
-            self._visited[key] = self._loosened(schema, path) if self._lenient else self._checked(schema, path)
+            self._visited[key] = self._compiled(schema, path)
         return self._visited[key]
 
-    def _checked(self, schema, path: str) -> str:
+    def _compiled(self, schema, path: str) -> str:
         try:
             return self._strict(schema, path)
         except (AttributeError, KeyError, TypeError) as exc:
             raise SchemaError(path, "is not a valid JSON Schema") from exc
-
-    def _loosened(self, schema, path: str) -> str:
-        try:
-            return self._checked(schema, path)
-        except TooMuchWork:
-            raise
-        except SchemaError:
-            pass
+        except SchemaError as exc:
+            if not self._lenient or isinstance(exc, TooMuchWork):
+                raise
         if isinstance(schema, dict):
             kept = {k: v for k, v in schema.items() if k in KNOWN}
             for attempt in (kept, {k: v for k, v in kept.items() if k in ("type", *OBJECT, "items")}):
                 try:
-                    return self._checked(attempt, path)
+                    return self._strict(attempt, path)
                 except TooMuchWork:
                     raise
                 except SchemaError:
